@@ -57,8 +57,39 @@ describe('Newsvendor Decision Engine & Malaysian Fixtures', () => {
       unitCostMyr: 1.5,
       salvageValueMyr: 2.0,
     });
+    expect(highSalvage.co).toBeGreaterThanOrEqual(0.01);
+    expect(highSalvage.co).toBe(0.01);
     expect(highSalvage.criticalRatio).toBe(0.99);
     expect(Number.isFinite(highSalvage.criticalRatio)).toBe(true);
+  });
+
+  it('guards NaN and non-finite numeric inputs without propagating NaN', () => {
+    const nanPrice = computeNewsvendorMetrics({
+      sellingPriceMyr: Number.NaN,
+      unitCostMyr: 1.0,
+    });
+    expect(Number.isFinite(nanPrice.cu)).toBe(true);
+    expect(Number.isFinite(nanPrice.co)).toBe(true);
+    expect(Number.isFinite(nanPrice.criticalRatio)).toBe(true);
+    expect(nanPrice.co).toBeGreaterThanOrEqual(0.01);
+    expect(nanPrice.criticalRatio).toBe(0.5);
+    expect(nanPrice.hasNegativeMargin).toBe(true);
+
+    const infSalvage = computeNewsvendorMetrics({
+      sellingPriceMyr: 3.5,
+      unitCostMyr: 1.1,
+      disposalCostMyr: Number.POSITIVE_INFINITY,
+      salvageValueMyr: Number.NaN,
+    });
+    expect(Number.isFinite(infSalvage.co)).toBe(true);
+    expect(Number.isFinite(infSalvage.criticalRatio)).toBe(true);
+    expect(infSalvage.criticalRatio).toBe(0.6857);
+
+    expect(interpolateNewsvendorQty(Number.NaN, 40, 56, 0.6857, 1)).toBe(0);
+    expect(interpolateNewsvendorQty(28, 40, 56, Number.NaN, 1)).toBe(0);
+    expect(interpolateNewsvendorQty(28, 40, Number.POSITIVE_INFINITY, 0.6857, 1)).toBe(0);
+    expect(interpolateNewsvendorQty(28, 40, 56, 0.6857, Number.NaN)).toBe(47);
+    expect(interpolateNewsvendorQty(28, 40, 56, 0.6857, 0)).toBe(47);
   });
 
   it('handles piecewise quantiles below P50, above P90, and batch rounding', () => {

@@ -28,10 +28,11 @@ describe('Motion Isolation & prefers-reduced-motion Guardrails', () => {
   });
 
   it('Squares halts requestAnimationFrame when prefers-reduced-motion: reduce is active', () => {
+    const clearRectMock = vi.fn();
     const getContextSpy = vi
       .spyOn(HTMLCanvasElement.prototype, 'getContext')
       .mockReturnValue({
-        clearRect: vi.fn(),
+        clearRect: clearRectMock,
         fillRect: vi.fn(),
         strokeRect: vi.fn(),
         fillStyle: '',
@@ -56,6 +57,12 @@ describe('Motion Isolation & prefers-reduced-motion Guardrails', () => {
     const canvas = container.querySelector('[data-slot="public-squares-canvas"]');
     expect(canvas).toHaveAttribute('data-reduced-motion', 'true');
     expect(getContextSpy).toHaveBeenCalledWith('2d');
+    expect(clearRectMock).toHaveBeenCalledTimes(1);
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    // Resizing window while reduced motion is active redraws the static grid without starting rAF
+    window.dispatchEvent(new Event('resize'));
+    expect(clearRectMock).toHaveBeenCalledTimes(2);
     expect(rafSpy).not.toHaveBeenCalled();
   });
 

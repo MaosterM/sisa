@@ -80,9 +80,23 @@ function QuantileFanChartInner({
   const isMultiDay = data.length > 24;
 
   const { xScale, yScale, peakPoint } = useMemo(() => {
-    const dates = data.map((d) => parseTs(d.tsMyt));
-    const minDate = dates[0] ?? new Date('2026-11-26T00:00:00+08:00');
-    const maxDate = dates[dates.length - 1] ?? new Date('2026-11-26T23:00:00+08:00');
+    const THIRTY_MIN_MS = 30 * 60 * 1000;
+    const defaultMinMs = new Date('2026-11-26T00:00:00+08:00').getTime();
+    const defaultMaxMs = new Date('2026-11-26T23:00:00+08:00').getTime();
+
+    let rawMinMs = Number.POSITIVE_INFINITY;
+    let rawMaxMs = Number.NEGATIVE_INFINITY;
+    for (const d of data) {
+      const ms = parseTs(d.tsMyt).getTime();
+      if (ms < rawMinMs) rawMinMs = ms;
+      if (ms > rawMaxMs) rawMaxMs = ms;
+    }
+
+    const hasDates = Number.isFinite(rawMinMs) && Number.isFinite(rawMaxMs);
+    const baseMinMs = hasDates ? rawMinMs : defaultMinMs;
+    const baseMaxMs = hasDates ? rawMaxMs : defaultMaxMs;
+    const minDate = new Date(baseMinMs === baseMaxMs ? baseMinMs - THIRTY_MIN_MS : baseMinMs);
+    const maxDate = new Date(baseMinMs === baseMaxMs ? baseMaxMs + THIRTY_MIN_MS : baseMaxMs);
 
     const yValues: number[] = [10];
     for (const pt of data) {
@@ -254,7 +268,7 @@ function QuantileFanChartInner({
                 .map((d) => {
                   const cx = xScale(parseTs(d.tsMyt)) ?? 0;
                   const cy = yScale(d.actual ?? 0) ?? innerHeight;
-                  const isHigh = (d.actual ?? 0) > d.p50;
+                  const isHigh = (d.actual ?? 0) > d.p90;
                   return (
                     <circle
                       key={`act-${d.tsMyt}`}
@@ -417,6 +431,11 @@ function QuantileFanChartInner({
                 <span className="text-marble/80">Actual Sold:</span>
                 <span className="text-right font-semibold">
                   {tooltipData.actual} {unitLabel}
+                  {tooltipData.actual > tooltipData.p90 && (
+                    <span className="ml-1.5 inline-block rounded bg-sambal px-1.5 py-0.5 text-[10px] font-bold text-marble">
+                      &gt; P90
+                    </span>
+                  )}
                 </span>
               </>
             )}
@@ -487,10 +506,16 @@ export function QuantileFanChart({
               P50 Median
             </span>
             {showActual && (
-              <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-0.5 w-4 border-t-2 border-dashed border-kopi" />
-                Actual Sold
-              </span>
+              <>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-0.5 w-4 border-t-2 border-dashed border-kopi" />
+                  Actual Sold
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2 w-2 rounded-full bg-sambal" />
+                  Actual &gt; P90
+                </span>
+              </>
             )}
             {showLastWeek && (
               <span className="inline-flex items-center gap-1.5">

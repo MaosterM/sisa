@@ -100,8 +100,16 @@ export function Squares({
     syncDimensions();
     drawGrid(0);
 
+    const handleResize = () => {
+      syncDimensions();
+      drawGrid(offset);
+    };
+    window.addEventListener('resize', handleResize);
+
     if (reducedMotion) {
-      return;
+      return () => {
+        window.removeEventListener('resize', handleResize);
+      };
     }
 
     const tick = () => {
@@ -111,12 +119,6 @@ export function Squares({
     };
 
     rafId = window.requestAnimationFrame(tick);
-
-    const handleResize = () => {
-      syncDimensions();
-      drawGrid(offset);
-    };
-    window.addEventListener('resize', handleResize);
 
     return () => {
       if (rafId) {

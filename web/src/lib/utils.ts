@@ -81,26 +81,38 @@ export function computeNewsvendorMetrics({
   disposalCostMyr = 0,
   salvageValueMyr = 0,
 }: NewsvendorMetricsInput): NewsvendorMetricsResult {
-  const rawCu = sellingPriceMyr - unitCostMyr;
-  const rawCo = unitCostMyr + disposalCostMyr - salvageValueMyr;
-  const hasNegativeMargin = rawCu <= 0;
-
-  if (hasNegativeMargin) {
+  if (!Number.isFinite(sellingPriceMyr) || !Number.isFinite(unitCostMyr)) {
     return {
-      cu: Number(rawCu.toFixed(2)),
-      co: Number(Math.max(0.01, rawCo).toFixed(2)),
+      cu: 0,
+      co: 0.01,
       criticalRatio: 0.5,
       hasNegativeMargin: true,
     };
   }
 
+  const safeDisposal = Number.isFinite(disposalCostMyr) ? disposalCostMyr : 0;
+  const safeSalvage = Number.isFinite(salvageValueMyr) ? salvageValueMyr : 0;
+
+  const rawCu = sellingPriceMyr - unitCostMyr;
+  const rawCo = unitCostMyr + safeDisposal - safeSalvage;
   const safeCo = Math.max(0.01, rawCo);
+  const hasNegativeMargin = rawCu <= 0;
+
+  if (hasNegativeMargin) {
+    return {
+      cu: Number(rawCu.toFixed(2)),
+      co: Number(safeCo.toFixed(2)),
+      criticalRatio: 0.5,
+      hasNegativeMargin: true,
+    };
+  }
+
   const unboundedCr = rawCu / (rawCu + safeCo);
   const clampedCr = Math.min(0.99, Math.max(0.01, unboundedCr));
 
   return {
     cu: Number(rawCu.toFixed(2)),
-    co: Number(rawCo.toFixed(2)),
+    co: Number(safeCo.toFixed(2)),
     criticalRatio: Number(clampedCr.toFixed(4)),
     hasNegativeMargin: false,
   };
@@ -113,6 +125,16 @@ export function interpolateNewsvendorQty(
   criticalRatio: number,
   batchSize = 1,
 ): number {
+  if (
+    !Number.isFinite(p10) ||
+    !Number.isFinite(p50) ||
+    !Number.isFinite(p90) ||
+    !Number.isFinite(criticalRatio)
+  ) {
+    return 0;
+  }
+
+  const safeBatchSize = Number.isFinite(batchSize) ? batchSize : 1;
   const cr = Math.min(1, Math.max(0, criticalRatio));
   const q10 = Math.max(0, p10);
   const q50 = Math.max(q10, p50);
@@ -131,11 +153,11 @@ export function interpolateNewsvendorQty(
     rawQ = q90 + ((cr - 0.9) / 0.4) * (q90 - q50);
   }
 
-  if (batchSize <= 1) {
+  if (safeBatchSize <= 1) {
     return Math.max(0, Math.round(rawQ));
   }
   if (rawQ <= 0.5) {
     return 0;
   }
-  return Math.max(batchSize, Math.round(rawQ / batchSize) * batchSize);
+  return Math.max(safeBatchSize, Math.round(rawQ / safeBatchSize) * safeBatchSize);
 }
