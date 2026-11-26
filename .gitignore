@@ -1,0 +1,55 @@
+# Node / Vite / TypeScript (/web)
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+coverage/
+
+# Playwright / Vitest
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+.vitest/
+
+# Environment & Secrets
+.env
+.env*
+!.env.example
+
+# Python / ML (target architecture cleanliness)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+mlruns/
+mlartifacts/
+
+# OS Junk (macOS & Windows)
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+desktop.ini
+$RECYCLE.BIN/
+
+# Editors & Logs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.eslintcache
