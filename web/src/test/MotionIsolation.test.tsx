@@ -1,0 +1,98 @@
+import { QueryClientProvider } from '@tanstack/react-query';
+import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
+import { render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Squares } from '@/components/public/Squares';
+import { createSisaQueryClient } from '@/lib/queries';
+import { createSisaRouter } from '@/router';
+
+const authModuleSources = import.meta.glob<string>(
+  [
+    '../components/layout/AppLayout.tsx',
+    '../routes/OnboardingPage.tsx',
+    '../routes/TodayPage.tsx',
+    '../routes/ForecastsPage.tsx',
+    '../routes/WastePage.tsx',
+    '../routes/ModelLabPage.tsx',
+    '../routes/SettingsPage.tsx',
+  ],
+  { query: '?raw', import: 'default', eager: true },
+);
+
+describe('Motion Isolation & prefers-reduced-motion Guardrails', () => {
+  const originalMatchMedia = window.matchMedia;
+
+  afterEach(() => {
+    window.matchMedia = originalMatchMedia;
+    vi.restoreAllMocks();
+  });
+
+  it('Squares halts requestAnimationFrame when prefers-reduced-motion: reduce is active', () => {
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({
+        clearRect: vi.fn(),
+        fillRect: vi.fn(),
+        strokeRect: vi.fn(),
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+      } as unknown as CanvasRenderingContext2D);
+
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    const { container } = render(<Squares />);
+    const canvas = container.querySelector('[data-slot="public-squares-canvas"]');
+    expect(canvas).toHaveAttribute('data-reduced-motion', 'true');
+    expect(getContextSpy).toHaveBeenCalledWith('2d');
+    expect(rafSpy).not.toHaveBeenCalled();
+  });
+
+  it('wraps authenticated /today route in [data-auth-shell] with zero public motion elements', async () => {
+    const queryClient = createSisaQueryClient();
+    const router = createSisaRouter();
+    router.update({
+      history: createMemoryHistory({ initialEntries: ['/today'] }),
+    });
+
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole('heading', { name: /Today's Kitchen Prep List/i }),
+    ).toBeInTheDocument();
+
+    expect(container.querySelector('[data-auth-shell="true"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-slot="public-squares-canvas"]')).toBeNull();
+    expect(container.querySelector('[data-slot="public-shiny-text"]')).toBeNull();
+    expect(container.querySelector('[data-slot="slanted-section"]')).toBeNull();
+  });
+
+  it('verifies AppLayout and authenticated routes never import from components/public', () => {
+    const entries = Object.entries(authModuleSources);
+    expect(entries).toHaveLength(7);
+
+    for (const [fileName, content] of entries) {
+      expect(content, `${fileName} must not import from components/public`).not.toMatch(
+        /from\s+['"][^'"]*components\/public/,
+      );
+      expect(content, `${fileName} must not use decorative animate-* utilities`).not.toMatch(
+        /animate-pulse|animate-bounce|animate-ping/,
+      );
+    }
+  });
+});

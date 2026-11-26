@@ -1,0 +1,289 @@
+export type WeekendPattern = 'SAT_SUN' | 'FRI_SAT';
+export type SchoolGroup = 'A' | 'B';
+export type HalalStatus = 'halal_certified' | 'muslim_friendly' | 'non_halal';
+export type PosProvider = 'storehub' | 'feedme' | 'qashier' | 'loyverse' | 'csv';
+export type MenuItemUnit = 'pcs' | 'cups' | 'portions' | 'bowls';
+export type PrepTaskStatus = 'pending' | 'completed' | 'skipped';
+export type WasteReason =
+  | 'end_of_day_unsold'
+  | 'burnt_spoiled'
+  | 'over_prepped'
+  | 'quality_reject'
+  | 'other';
+export type ModelAlgorithm = 'seasonal_naive' | 'ets' | 'lgbm_quantile';
+export type ModelStatus = 'champion' | 'challenger' | 'archived';
+export type FreshnessStatus =
+  | 'READY'
+  | 'FALLBACK_PRIOR_HORIZON'
+  | 'FALLBACK_SHIFTED_DAY'
+  | 'CLIENT_OFFLINE_CACHE';
+export type UserRole = 'supervisor' | 'hq_ops' | 'ds_admin';
+
+export interface OutletLocation {
+  lat: number;
+  lon: number;
+  weatherGridId: string;
+}
+
+export interface OperatingHours {
+  openHour: number;
+  closeHour: number;
+  is24h: boolean;
+}
+
+export interface Outlet {
+  outletId: string;
+  chainId: string;
+  code: string;
+  name: string;
+  state: string;
+  weekendPattern: WeekendPattern;
+  schoolGroup: SchoolGroup;
+  timezone: 'Asia/Kuala_Lumpur';
+  businessDayCutoffHour: 0 | 4;
+  halalStatus: HalalStatus;
+  operatingHours: OperatingHours;
+  location?: OutletLocation;
+  stations: string[];
+  posProvider: PosProvider;
+  isActive: boolean;
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export interface OutletItemOverride {
+  sellingPriceMyr?: number;
+  unitCostMyr?: number;
+  disposalCostMyr?: number;
+  salvageValueMyr?: number;
+  marginCuMyr?: number;
+  wasteCostCoMyr?: number;
+  criticalRatio?: number;
+  batchSize?: number;
+  isActive?: boolean;
+}
+
+export interface MenuItem {
+  itemId: string;
+  chainId: string;
+  skuCode: string;
+  name: string;
+  category: string;
+  station: string;
+  unit: MenuItemUnit;
+  unitWeightKg: number;
+  batchSize: number;
+  shelfLifeHours: number;
+  unitCostMyr: number;
+  sellingPriceMyr: number;
+  disposalCostMyr: number;
+  salvageValueMyr: number;
+  marginCuMyr: number;
+  wasteCostCoMyr: number;
+  criticalRatio: number;
+  posAliases: string[];
+  outletOverrides: Record<string, OutletItemOverride>;
+  isActive: boolean;
+  updatedAt: string;
+}
+
+export interface HourlyForecastPoint {
+  hour: number;
+  tsMyt: string;
+  p10: number;
+  p50: number;
+  p90: number;
+  actual: number | null;
+  lastWeekActual: number | null;
+  recommendedPrepQty: number;
+  drivers?: string[];
+}
+
+export interface PrepTask {
+  taskId: string;
+  outletId: string;
+  itemId: string;
+  itemName: string;
+  station: string;
+  hour: number;
+  recommendedPrepQty: number;
+  p10: number;
+  p50: number;
+  p90: number;
+  criticalRatio: number;
+  drivers: string[];
+  status: PrepTaskStatus;
+  actualPreppedQty: number | null;
+  updatedAt?: string;
+  idempotencyKey?: string;
+}
+
+export interface WasteLogEntry {
+  wasteLogId: string;
+  outletId: string;
+  itemId: string;
+  itemName?: string;
+  station?: string;
+  businessDate: string;
+  kg: number;
+  qtyUnits: number;
+  unitCostMyrSnapshot?: number;
+  myrLoss: number;
+  reason: WasteReason;
+  notes?: string;
+  loggedAt: string;
+  idempotencyKey?: string;
+}
+
+export interface BacktestWindow {
+  startDate: string;
+  endDate: string;
+  folds: number;
+}
+
+export interface ModelMetricsDetail {
+  pinballP10: number;
+  pinballP50: number;
+  pinballP90: number;
+  coverage80: number;
+}
+
+export interface ModelVersion {
+  modelVersionId: string;
+  chainId: string;
+  name: string;
+  algorithm: ModelAlgorithm;
+  mlflowRunId: string;
+  artifactUri: string;
+  featureSchemaVersion: string;
+  trainedAt: string;
+  backtestWindow: BacktestWindow;
+  wape: number;
+  bias: number;
+  pinballLoss: number;
+  metricsDetail: ModelMetricsDetail;
+  status: ModelStatus;
+  promotedAt: string | null;
+  promotedBy: string | null;
+}
+
+export interface BacktestFoldResult {
+  fold: number;
+  foldOriginDate: string;
+  seasonalNaiveWape: number;
+  etsWape: number;
+  lgbmWape: number;
+  seasonalNaivePinball: number;
+  etsPinball: number;
+  lgbmPinball: number;
+  bias: number;
+  coverage80: number;
+}
+
+export interface DataQualityReport {
+  totalRows: number;
+  validRows: number;
+  invalidRows: number;
+  duplicateRows: number;
+  dateSpanDays: number;
+  timezoneAssumed: 'Asia/Kuala_Lumpur' | 'naive_tz_assumed_myt';
+  unmappedSkus: string[];
+  posProvider?: PosProvider;
+  columnMapping: Record<string, string>;
+}
+
+export interface FreshnessBanner {
+  severity: 'warning' | 'info';
+  title: string;
+  message: string;
+}
+
+export interface FreshnessMeta {
+  status: FreshnessStatus;
+  sourceRunDate: string;
+  generatedAtMyt: string;
+  banner: FreshnessBanner | null;
+}
+
+export interface PageInfo {
+  nextCursor: string | null;
+  hasMore: boolean;
+  limit: number;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  pageInfo: PageInfo;
+}
+
+export interface PrepTodayResponse {
+  outletId: string;
+  businessDate: string;
+  timezone: 'Asia/Kuala_Lumpur';
+  modelVersionId: string;
+  isFallback: boolean;
+  freshness: FreshnessMeta;
+  tasks: PrepTask[];
+}
+
+export interface ForecastSeriesResponse {
+  outletId: string;
+  itemId: string;
+  timezone: 'Asia/Kuala_Lumpur';
+  modelVersionId: string;
+  criticalRatio: number;
+  isFallback: boolean;
+  freshness: FreshnessMeta;
+  points: HourlyForecastPoint[];
+}
+
+export interface PendingMutation {
+  idempotencyKey: string;
+  endpoint: string;
+  payload: unknown;
+  createdAtMyt: string;
+}
+
+export interface OnboardingState {
+  signedInRole: UserRole;
+  chainName: string;
+  connectionMode: 'pos' | 'csv';
+  posProvider: PosProvider;
+  columnMapping: Record<string, string>;
+  dataQualityReport: DataQualityReport | null;
+  completedAtMyt: string | null;
+}
+
+export interface TodayPrepPersistedState {
+  selectedOutletId: string;
+  businessDate: string;
+  simulateFallback: boolean;
+  tasksByOutlet: Record<string, PrepTask[]>;
+  pendingMutations: PendingMutation[];
+  lastSyncedAtMyt: string;
+}
+
+export interface TeamMember {
+  userId: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  assignedOutlets: string[];
+}
+
+export interface SettingsPersistedState {
+  outlets: Outlet[];
+  items: MenuItem[];
+  teamMembers: TeamMember[];
+  updatedAtMyt: string;
+}
+
+export interface ModelChampionPersistedState {
+  championModelId: string;
+  versions: ModelVersion[];
+  promotedHistory: Array<{
+    modelVersionId: string;
+    promotedAtMyt: string;
+    promotedBy: string;
+  }>;
+}

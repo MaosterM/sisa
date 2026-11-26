@@ -1,0 +1,96 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-marble: #F6F2E9;
+  --color-kopi: #1E1714;
+  --color-pass: #475156;
+  --color-pandan: #195A3C;
+  --color-sambal: #B4361E;
+  --color-amber: #E8A838;
+  --color-porcelain: #FFFFFF;
+
+  --font-display: 'Fraunces', Georgia, 'Times New Roman', serif;
+  --font-sans: 'Plus Jakarta Sans', Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', 'Cascadia Code', Consolas, monospace;
+}
+
+:root {
+  --border-hairline: color-mix(in srgb, #1E1714 14%, #F6F2E9);
+  --surface-fan-pandan: rgba(25, 90, 60, 0.15);
+}
+
+html {
+  background-color: var(--color-marble);
+  color: var(--color-kopi);
+  font-family: var(--font-sans);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--color-marble);
+  color: var(--color-kopi);
+  font-family: var(--font-sans);
+}
+
+.font-tabular,
+table,
+td[data-numeric="true"],
+[data-chart-tick] {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}
+
+/* React Bits #2/2: ShinyText pure CSS sheen anchored to Marble Kopitiam (#F6F2E9) on Kopi Kaw (#1E1714) */
+@keyframes sisa-shine {
+  0% {
+    background-position: 150% 0;
+  }
+  100% {
+    background-position: -150% 0;
+  }
+}
+
+.sisa-shiny-text {
+  display: inline-block;
+  color: #F6F2E9;
+  background-image: linear-gradient(
+    115deg,
+    #F6F2E9 35%,
+    #E8A838 50%,
+    #F6F2E9 65%
+  );
+  background-size: 240% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: sisa-shine 5.5s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sisa-shiny-text {
+    animation: none !important;
+    background: none !important;
+    -webkit-text-fill-color: #F6F2E9 !important;
+    color: #F6F2E9 !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Strict zero-decorative-animation enforcement inside all 6 authenticated routes */
+[data-auth-shell],
+[data-auth-shell] *,
+[data-auth-shell] *::before,
+[data-auth-shell] *::after {
+  animation: none !important;
+  transition-duration: 0ms !important;
+}
