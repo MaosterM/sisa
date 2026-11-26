@@ -12,7 +12,7 @@ All operational timestamps use `Asia/Kuala_Lumpur` (**MYT**, UTC+8) and all fina
 |---|---|---|---|
 | **Phase 1** | Product Brief (5-line restatement, users/cadence, out-of-scope, 3 riskiest assumptions & cheapest tests) | [`docs/01-product-brief.md`](docs/01-product-brief.md) | Delivered (M1) |
 | **Phase 2** | System Design (NFRs, back-of-the-envelope math, Mermaid sync/async architecture, MongoDB/Redis/ML/Newsvendor deep dive, 10× scale, ADRs) | [`docs/02-system-design.md`](docs/02-system-design.md) | Delivered (M2) |
-| **Phase 3A** | Frontend Design Plan (hex palette, typography, ASCII wireframes, kopitiam/kitchen principles, anti-generic review) | [`docs/03-frontend-design.md`](docs/03-frontend-design.md) | Planned (M3) |
+| **Phase 3A** | Frontend Design Plan (hex palette, typography, ASCII wireframes, kopitiam/kitchen principles, anti-generic review) | [`docs/03-frontend-design.md`](docs/03-frontend-design.md) | Delivered (M3) |
 | **Phase 3B–C** | `/web` React 19 SPA (all 9 routes, offline `/today`, `visx` quantile fan chart, virtualised `TanStack Table`, Vitest & Playwright suite) | [`web/`](web/) | Planned (M4–M6) |
 
 ---
@@ -68,6 +68,6 @@ sisa/
 ├── docs/
 │   ├── 01-product-brief.md           # [M1 — present] Phase 1 Product Brief
 │   ├── 02-system-design.md           # [M2 — present] Phase 2 System Design
-│   └── 03-frontend-design.md         # [M3] Phase 3 Frontend Design Plan
+│   └── 03-frontend-design.md         # [M3 — present] Phase 3 Frontend Design Plan
 └── web/                              # [M4–M6] Phase 3 React 19 SPA + Vitest/Playwright tests
 ```
