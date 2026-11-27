@@ -15,6 +15,11 @@ const authModuleSources = import.meta.glob<string>(
     '../routes/WastePage.tsx',
     '../routes/ModelLabPage.tsx',
     '../routes/SettingsPage.tsx',
+    '../components/charts/WasteBarChart.tsx',
+    '../components/charts/BacktestChart.tsx',
+    '../components/charts/DriftChart.tsx',
+    '../components/tables/ForecastGrid.tsx',
+    '../components/tables/WasteGrid.tsx',
   ],
   { query: '?raw', import: 'default', eager: true },
 );
@@ -89,16 +94,16 @@ describe('Motion Isolation & prefers-reduced-motion Guardrails', () => {
     expect(container.querySelector('[data-slot="slanted-section"]')).toBeNull();
   });
 
-  it('verifies AppLayout and authenticated routes never import from components/public', () => {
+  it('verifies AppLayout, authenticated routes, and new charts/tables never import from components/public', () => {
     const entries = Object.entries(authModuleSources);
-    expect(entries).toHaveLength(7);
+    expect(entries).toHaveLength(12);
 
     for (const [fileName, content] of entries) {
       expect(content, `${fileName} must not import from components/public`).not.toMatch(
         /from\s+['"][^'"]*components\/public/,
       );
       expect(content, `${fileName} must not use decorative animate-* utilities`).not.toMatch(
-        /animate-pulse|animate-bounce|animate-ping/,
+        /animate-pulse|animate-bounce|animate-ping|animate-spin/,
       );
     }
   });

@@ -1,20 +1,31 @@
-import { QueryClient, useQuery } from '@tanstack/react-query';
+import { useSyncExternalStore } from 'react';
+import {
+  QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import {
   buildForecastSeries,
+  buildInitialPrepTasksForOutlet,
   DEFAULT_FRESHNESS_READY,
   FALLBACK_PRIOR_FRESHNESS,
   FIXTURE_BACKTEST_FOLDS,
+  FIXTURE_DRIFT_SERIES,
   FIXTURE_INITIAL_WASTE_LOGS,
   getDefaultModelChampionState,
   getDefaultOnboardingState,
   getDefaultSettingsState,
   getDefaultTodayPrepState,
   LANDING_SAMPLE_FORECAST,
+  resolveItemForOutlet,
   SAMPLE_BUSINESS_DATE,
 } from '@/data/fixtures';
-import { readStorage, STORAGE_KEYS } from '@/lib/storage';
+import { readStorage, STORAGE_KEYS, updateStorage, writeStorage } from '@/lib/storage';
+import { computeNewsvendorMetrics, interpolateNewsvendorQty } from '@/lib/utils';
 import type {
   BacktestFoldResult,
+  DriftPoint,
   ForecastSeriesResponse,
   HourlyForecastPoint,
   MenuItem,
@@ -22,11 +33,42 @@ import type {
   ModelVersion,
   OnboardingState,
   Outlet,
+  PendingMutation,
+  PrepTask,
   PrepTodayResponse,
   SettingsPersistedState,
   TodayPrepPersistedState,
   WasteLogEntry,
+  WasteReason,
 } from '@/types/domain';
+
+export function getNowMytIsoString(date: Date = new Date()): string {
+  const utcPlus8 = new Date(date.getTime() + 8 * 60 * 60 * 1000);
+  return `${utcPlus8.toISOString().slice(0, 19)}+08:00`;
+}
+
+function subscribeOnlineStatus(callback: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener('online', callback);
+  window.addEventListener('offline', callback);
+  return () => {
+    window.removeEventListener('online', callback);
+    window.removeEventListener('offline', callback);
+  };
+}
+
+function getOnlineSnapshot(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  return navigator.onLine;
+}
+
+export function useOnlineStatus(): boolean {
+  return useSyncExternalStore(
+    subscribeOnlineStatus,
+    getOnlineSnapshot,
+    () => true,
+  );
+}
 
 export function createSisaQueryClient(): QueryClient {
   return new QueryClient({
@@ -50,6 +92,7 @@ export const sisaQueryKeys = {
   publicModelCard: ['public', 'model-card'] as const,
   onboarding: ['app', 'onboarding'] as const,
   settings: ['app', 'settings'] as const,
+  todayMeta: ['app', 'today-meta'] as const,
   todayPrep: (outletId: string) => ['app', 'today-prep', outletId] as const,
   forecasts: (outletId: string, itemId: string, days: number) =>
     ['app', 'forecasts', outletId, itemId, days] as const,
@@ -148,31 +191,155 @@ export function useSettingsState() {
   });
 }
 
-export function useTodayPrep(outletId = 'out_bangsar_01') {
-  return useQuery<PrepTodayResponse>({
-    queryKey: sisaQueryKeys.todayPrep(outletId),
+export interface TodayPersistedMeta {
+  selectedOutletId: string;
+  businessDate: string;
+  simulateFallback: boolean;
+  pendingMutations: PendingMutation[];
+  lastSyncedAtMyt: string;
+}
+
+export function useTodayMeta() {
+  return useQuery<TodayPersistedMeta>({
+    queryKey: sisaQueryKeys.todayMeta,
     queryFn: () => {
       const stored = readStorage<TodayPrepPersistedState>(
         STORAGE_KEYS.TODAY_PREP_STATE,
         getDefaultTodayPrepState(),
       );
-      const modelState = readStorage<ModelChampionPersistedState>(
-        STORAGE_KEYS.MODEL_CHAMPION,
-        getDefaultModelChampionState(),
-      );
-      const tasks = stored.tasksByOutlet[outletId] ?? [];
-      const isFallback = stored.simulateFallback;
       return {
-        outletId,
+        selectedOutletId: stored.selectedOutletId,
         businessDate: stored.businessDate || SAMPLE_BUSINESS_DATE,
-        timezone: 'Asia/Kuala_Lumpur',
-        modelVersionId: modelState.championModelId,
-        isFallback,
-        freshness: isFallback ? FALLBACK_PRIOR_FRESHNESS : DEFAULT_FRESHNESS_READY,
-        tasks,
+        simulateFallback: stored.simulateFallback,
+        pendingMutations: stored.pendingMutations ?? [],
+        lastSyncedAtMyt: stored.lastSyncedAtMyt,
+      };
+    },
+    initialData: () => {
+      const stored = readStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+      );
+      return {
+        selectedOutletId: stored.selectedOutletId,
+        businessDate: stored.businessDate || SAMPLE_BUSINESS_DATE,
+        simulateFallback: stored.simulateFallback,
+        pendingMutations: stored.pendingMutations ?? [],
+        lastSyncedAtMyt: stored.lastSyncedAtMyt,
       };
     },
   });
+}
+
+function projectTasksWithLiveSettings(
+  outletId: string,
+  storedTasks: PrepTask[] | undefined,
+  settings: SettingsPersistedState,
+  modelVersionId: string,
+): PrepTask[] {
+  const generated = buildInitialPrepTasksForOutlet(
+    outletId,
+    settings.items,
+    settings.outlets,
+    modelVersionId,
+  );
+  if (!storedTasks || storedTasks.length === 0) {
+    return generated;
+  }
+
+  const storedMap = new Map(storedTasks.map((t) => [t.taskId, t]));
+  return generated.map((freshTask) => {
+    const prev = storedMap.get(freshTask.taskId);
+    if (!prev) return freshTask;
+    return {
+      ...freshTask,
+      status: prev.status,
+      actualPreppedQty: prev.actualPreppedQty,
+      updatedAt: prev.updatedAt,
+      idempotencyKey: prev.idempotencyKey,
+    };
+  });
+}
+
+function loadTodayPrepResponse(outletId: string): PrepTodayResponse {
+  const stored = readStorage<TodayPrepPersistedState>(
+    STORAGE_KEYS.TODAY_PREP_STATE,
+    getDefaultTodayPrepState(),
+  );
+  const settings = readStorage<SettingsPersistedState>(
+    STORAGE_KEYS.SETTINGS,
+    getDefaultSettingsState(),
+  );
+  const modelState = readStorage<ModelChampionPersistedState>(
+    STORAGE_KEYS.MODEL_CHAMPION,
+    getDefaultModelChampionState(),
+  );
+  const tasks = projectTasksWithLiveSettings(
+    outletId,
+    stored.tasksByOutlet[outletId],
+    settings,
+    modelState.championModelId,
+  );
+  const isFallback = stored.simulateFallback;
+  return {
+    outletId,
+    businessDate: stored.businessDate || SAMPLE_BUSINESS_DATE,
+    timezone: 'Asia/Kuala_Lumpur',
+    modelVersionId: modelState.championModelId,
+    isFallback,
+    freshness: isFallback ? FALLBACK_PRIOR_FRESHNESS : DEFAULT_FRESHNESS_READY,
+    tasks,
+  };
+}
+
+export function useTodayPrep(outletId = 'out_bangsar_01') {
+  return useQuery<PrepTodayResponse>({
+    queryKey: sisaQueryKeys.todayPrep(outletId),
+    queryFn: () => loadTodayPrepResponse(outletId),
+    initialData: () => loadTodayPrepResponse(outletId),
+  });
+}
+
+function loadForecastSeriesResponse(
+  outletId: string,
+  itemId: string,
+  days: number,
+): ForecastSeriesResponse {
+  const settings = readStorage<SettingsPersistedState>(
+    STORAGE_KEYS.SETTINGS,
+    getDefaultSettingsState(),
+  );
+  const modelState = readStorage<ModelChampionPersistedState>(
+    STORAGE_KEYS.MODEL_CHAMPION,
+    getDefaultModelChampionState(),
+  );
+  const todayState = readStorage<TodayPrepPersistedState>(
+    STORAGE_KEYS.TODAY_PREP_STATE,
+    getDefaultTodayPrepState(),
+  );
+  const rawItem =
+    settings.items.find((it) => it.itemId === itemId) ?? settings.items[0];
+  const item = resolveItemForOutlet(rawItem, outletId);
+  const points = buildForecastSeries(
+    outletId,
+    item.itemId,
+    days,
+    settings.items,
+    settings.outlets,
+    SAMPLE_BUSINESS_DATE,
+    modelState.championModelId,
+  );
+  const isFallback = Boolean(todayState.simulateFallback);
+  return {
+    outletId,
+    itemId: item.itemId,
+    timezone: 'Asia/Kuala_Lumpur',
+    modelVersionId: modelState.championModelId,
+    criticalRatio: item.criticalRatio,
+    isFallback,
+    freshness: isFallback ? FALLBACK_PRIOR_FRESHNESS : DEFAULT_FRESHNESS_READY,
+    points,
+  };
 }
 
 export function useForecastSeries(
@@ -182,35 +349,8 @@ export function useForecastSeries(
 ) {
   return useQuery<ForecastSeriesResponse>({
     queryKey: sisaQueryKeys.forecasts(outletId, itemId, days),
-    queryFn: () => {
-      const settings = readStorage<SettingsPersistedState>(
-        STORAGE_KEYS.SETTINGS,
-        getDefaultSettingsState(),
-      );
-      const modelState = readStorage<ModelChampionPersistedState>(
-        STORAGE_KEYS.MODEL_CHAMPION,
-        getDefaultModelChampionState(),
-      );
-      const item =
-        settings.items.find((it) => it.itemId === itemId) ?? settings.items[0];
-      const points = buildForecastSeries(
-        outletId,
-        item.itemId,
-        days,
-        settings.items,
-        settings.outlets,
-      );
-      return {
-        outletId,
-        itemId: item.itemId,
-        timezone: 'Asia/Kuala_Lumpur',
-        modelVersionId: modelState.championModelId,
-        criticalRatio: item.criticalRatio,
-        isFallback: false,
-        freshness: DEFAULT_FRESHNESS_READY,
-        points,
-      };
-    },
+    queryFn: () => loadForecastSeriesResponse(outletId, itemId, days),
+    initialData: () => loadForecastSeriesResponse(outletId, itemId, days),
   });
 }
 
@@ -228,4 +368,476 @@ export function useModelVersions() {
     queryFn: () => readStorage(STORAGE_KEYS.MODEL_CHAMPION, getDefaultModelChampionState()),
     initialData: () => readStorage(STORAGE_KEYS.MODEL_CHAMPION, getDefaultModelChampionState()),
   });
+}
+
+export function useModelBacktests() {
+  return useQuery<{ folds: BacktestFoldResult[]; drift: DriftPoint[] }>({
+    queryKey: sisaQueryKeys.backtests,
+    queryFn: () => ({
+      folds: FIXTURE_BACKTEST_FOLDS,
+      drift: FIXTURE_DRIFT_SERIES,
+    }),
+    initialData: () => ({
+      folds: FIXTURE_BACKTEST_FOLDS,
+      drift: FIXTURE_DRIFT_SERIES,
+    }),
+  });
+}
+
+export function useSaveOnboardingMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (next: OnboardingState) => {
+      return writeStorage<OnboardingState>(STORAGE_KEYS.ONBOARDING_STATE, next);
+    },
+    onSuccess: (saved) => {
+      queryClient.setQueryData(sisaQueryKeys.onboarding, saved);
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.onboarding });
+    },
+  });
+}
+
+export function useSelectTodayOutletMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (outletId: string) => {
+      return updateStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+        (prev) => {
+          const settings = readStorage<SettingsPersistedState>(
+            STORAGE_KEYS.SETTINGS,
+            getDefaultSettingsState(),
+          );
+          const modelState = readStorage<ModelChampionPersistedState>(
+            STORAGE_KEYS.MODEL_CHAMPION,
+            getDefaultModelChampionState(),
+          );
+          const existingTasks = prev.tasksByOutlet[outletId];
+          return {
+            ...prev,
+            selectedOutletId: outletId,
+            tasksByOutlet: {
+              ...prev.tasksByOutlet,
+              [outletId]:
+                existingTasks && existingTasks.length > 0
+                  ? existingTasks
+                  : buildInitialPrepTasksForOutlet(
+                      outletId,
+                      settings.items,
+                      settings.outlets,
+                      modelState.championModelId,
+                    ),
+            },
+          };
+        },
+      );
+    },
+    onSuccess: (_saved, outletId) => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayPrep(outletId) });
+    },
+  });
+}
+
+export function useTogglePrepTaskMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (vars: {
+      outletId: string;
+      taskId: string;
+      isOffline?: boolean;
+    }) => {
+      const nowMyt = getNowMytIsoString();
+      const idempotencyKey = `prep_${vars.taskId}_${Date.now()}`;
+      const isOffline =
+        vars.isOffline ?? (typeof navigator !== 'undefined' ? !navigator.onLine : false);
+
+      return updateStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+        (prev) => {
+          const settings = readStorage<SettingsPersistedState>(
+            STORAGE_KEYS.SETTINGS,
+            getDefaultSettingsState(),
+          );
+          const modelState = readStorage<ModelChampionPersistedState>(
+            STORAGE_KEYS.MODEL_CHAMPION,
+            getDefaultModelChampionState(),
+          );
+          const currentList = projectTasksWithLiveSettings(
+            vars.outletId,
+            prev.tasksByOutlet[vars.outletId],
+            settings,
+            modelState.championModelId,
+          );
+          const updatedList: PrepTask[] = currentList.map((task) => {
+            if (task.taskId !== vars.taskId) return task;
+            const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
+            const nextQty =
+              nextStatus === 'completed'
+                ? (task.actualPreppedQty ?? task.recommendedPrepQty)
+                : task.actualPreppedQty;
+            return {
+              ...task,
+              status: nextStatus,
+              actualPreppedQty: nextQty,
+              updatedAt: nowMyt,
+              idempotencyKey,
+            };
+          });
+
+          const targetTask = updatedList.find((t) => t.taskId === vars.taskId);
+          const nextPending = isOffline
+            ? [
+                ...(prev.pendingMutations ?? []),
+                {
+                  idempotencyKey,
+                  endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                  payload: {
+                    status: targetTask?.status,
+                    actualPreppedQty: targetTask?.actualPreppedQty,
+                  },
+                  createdAtMyt: nowMyt,
+                },
+              ]
+            : prev.pendingMutations ?? [];
+
+          return {
+            ...prev,
+            tasksByOutlet: {
+              ...prev.tasksByOutlet,
+              [vars.outletId]: updatedList,
+            },
+            pendingMutations: nextPending,
+            lastSyncedAtMyt: isOffline ? prev.lastSyncedAtMyt : nowMyt,
+          };
+        },
+      );
+    },
+    onSuccess: (_saved, vars) => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayPrep(vars.outletId) });
+    },
+  });
+}
+
+export function useOverridePrepQtyMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (vars: {
+      outletId: string;
+      taskId: string;
+      delta?: number;
+      absoluteQty?: number;
+      isOffline?: boolean;
+    }) => {
+      const nowMyt = getNowMytIsoString();
+      const idempotencyKey = `qty_${vars.taskId}_${Date.now()}`;
+      const isOffline =
+        vars.isOffline ?? (typeof navigator !== 'undefined' ? !navigator.onLine : false);
+
+      return updateStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+        (prev) => {
+          const settings = readStorage<SettingsPersistedState>(
+            STORAGE_KEYS.SETTINGS,
+            getDefaultSettingsState(),
+          );
+          const modelState = readStorage<ModelChampionPersistedState>(
+            STORAGE_KEYS.MODEL_CHAMPION,
+            getDefaultModelChampionState(),
+          );
+          const currentList = projectTasksWithLiveSettings(
+            vars.outletId,
+            prev.tasksByOutlet[vars.outletId],
+            settings,
+            modelState.championModelId,
+          );
+          const updatedList: PrepTask[] = currentList.map((task) => {
+            if (task.taskId !== vars.taskId) return task;
+            const baseline = task.actualPreppedQty ?? task.recommendedPrepQty;
+            const computed =
+              typeof vars.absoluteQty === 'number'
+                ? vars.absoluteQty
+                : baseline + (vars.delta ?? 0);
+            const nextQty = Math.max(0, Math.round(computed));
+            return {
+              ...task,
+              actualPreppedQty: nextQty,
+              updatedAt: nowMyt,
+              idempotencyKey,
+            };
+          });
+
+          const targetTask = updatedList.find((t) => t.taskId === vars.taskId);
+          const nextPending = isOffline
+            ? [
+                ...(prev.pendingMutations ?? []),
+                {
+                  idempotencyKey,
+                  endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                  payload: { actualPreppedQty: targetTask?.actualPreppedQty },
+                  createdAtMyt: nowMyt,
+                },
+              ]
+            : prev.pendingMutations ?? [];
+
+          return {
+            ...prev,
+            tasksByOutlet: {
+              ...prev.tasksByOutlet,
+              [vars.outletId]: updatedList,
+            },
+            pendingMutations: nextPending,
+            lastSyncedAtMyt: isOffline ? prev.lastSyncedAtMyt : nowMyt,
+          };
+        },
+      );
+    },
+    onSuccess: (_saved, vars) => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayPrep(vars.outletId) });
+    },
+  });
+}
+
+export function useToggleFallbackMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (nextVal?: boolean) => {
+      return updateStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+        (prev) => ({
+          ...prev,
+          simulateFallback:
+            typeof nextVal === 'boolean' ? nextVal : !prev.simulateFallback,
+        }),
+      );
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'today-prep'] });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'forecasts'] });
+    },
+  });
+}
+
+export function useSyncTodayNowMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async () => {
+      const nowMyt = getNowMytIsoString();
+      return updateStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+        (prev) => ({
+          ...prev,
+          pendingMutations: [],
+          lastSyncedAtMyt: nowMyt,
+        }),
+      );
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
+    },
+  });
+}
+
+export function useCreateWasteLogMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (vars: {
+      outletId: string;
+      itemId: string;
+      qtyUnits: number;
+      kg?: number;
+      reason: WasteReason;
+      notes?: string;
+      businessDate?: string;
+    }) => {
+      const settings = readStorage<SettingsPersistedState>(
+        STORAGE_KEYS.SETTINGS,
+        getDefaultSettingsState(),
+      );
+      const rawItem =
+        settings.items.find((it) => it.itemId === vars.itemId) ?? settings.items[0];
+      const item = resolveItemForOutlet(rawItem, vars.outletId);
+
+      const safeQty = Math.max(0, Math.round(vars.qtyUnits));
+      const computedKg =
+        typeof vars.kg === 'number' && Number.isFinite(vars.kg) && vars.kg > 0
+          ? Number(vars.kg.toFixed(2))
+          : Number((safeQty * item.unitWeightKg).toFixed(2));
+      const computedMyr = Number((safeQty * item.wasteCostCoMyr).toFixed(2));
+      const nowMyt = getNowMytIsoString();
+
+      const newEntry: WasteLogEntry = {
+        wasteLogId: `wst_${Date.now().toString(36).toUpperCase()}`,
+        outletId: vars.outletId,
+        itemId: item.itemId,
+        itemName: item.name,
+        station: item.station,
+        businessDate: vars.businessDate ?? SAMPLE_BUSINESS_DATE,
+        kg: computedKg,
+        qtyUnits: safeQty,
+        unitCostMyrSnapshot: item.wasteCostCoMyr,
+        myrLoss: computedMyr,
+        reason: vars.reason,
+        notes: vars.notes?.trim() ? vars.notes.trim() : undefined,
+        loggedAt: nowMyt,
+        idempotencyKey: `waste_${vars.outletId}_${item.itemId}_${Date.now()}`,
+      };
+
+      const updated = updateStorage<WasteLogEntry[]>(
+        STORAGE_KEYS.WASTE_LOGS,
+        FIXTURE_INITIAL_WASTE_LOGS,
+        (prev) => [newEntry, ...prev],
+      );
+      return { newEntry, updated };
+    },
+    onSuccess: (res) => {
+      queryClient.setQueryData(sisaQueryKeys.wasteLogs, res.updated);
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.wasteLogs });
+    },
+  });
+}
+
+export function usePromoteModelMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (vars: { modelVersionId: string; promotedBy?: string }) => {
+      const nowMyt = getNowMytIsoString();
+      const promotedBy = vars.promotedBy ?? 'usr_ds_admin';
+
+      const nextModelState = updateStorage<ModelChampionPersistedState>(
+        STORAGE_KEYS.MODEL_CHAMPION,
+        getDefaultModelChampionState(),
+        (prev) => ({
+          championModelId: vars.modelVersionId,
+          versions: prev.versions.map((v) => {
+            if (v.modelVersionId === vars.modelVersionId) {
+              return {
+                ...v,
+                status: 'champion',
+                promotedAt: nowMyt,
+                promotedBy,
+              };
+            }
+            if (v.status === 'champion') {
+              return {
+                ...v,
+                status: 'archived',
+              };
+            }
+            return v;
+          }),
+          promotedHistory: [
+            {
+              modelVersionId: vars.modelVersionId,
+              promotedAtMyt: nowMyt,
+              promotedBy,
+            },
+            ...(prev.promotedHistory ?? []),
+          ],
+        }),
+      );
+
+      return nextModelState;
+    },
+    onSuccess: (saved) => {
+      queryClient.setQueryData(sisaQueryKeys.models, saved);
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.models });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'forecasts'] });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'today-prep'] });
+    },
+  });
+}
+
+export function useUpdateSettingsMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (
+      updater: (current: SettingsPersistedState) => SettingsPersistedState,
+    ) => {
+      const nowMyt = getNowMytIsoString();
+      const current = readStorage<SettingsPersistedState>(
+        STORAGE_KEYS.SETTINGS,
+        getDefaultSettingsState(),
+      );
+      const draft = updater(current);
+      const normalizedItems: MenuItem[] = draft.items.map((item) => {
+        const econ = computeNewsvendorMetrics({
+          sellingPriceMyr: item.sellingPriceMyr,
+          unitCostMyr: item.unitCostMyr,
+          disposalCostMyr: item.disposalCostMyr,
+          salvageValueMyr: item.salvageValueMyr,
+        });
+        return {
+          ...item,
+          batchSize: Math.max(1, Math.round(item.batchSize || 1)),
+          unitWeightKg: Math.max(0.01, Number(item.unitWeightKg) || 0.05),
+          marginCuMyr: econ.cu,
+          wasteCostCoMyr: econ.co,
+          criticalRatio: econ.criticalRatio,
+          updatedAt: nowMyt,
+        };
+      });
+
+      const savedSettings = writeStorage<SettingsPersistedState>(STORAGE_KEYS.SETTINGS, {
+        ...draft,
+        items: normalizedItems,
+        updatedAtMyt: nowMyt,
+      });
+
+      const modelState = readStorage<ModelChampionPersistedState>(
+        STORAGE_KEYS.MODEL_CHAMPION,
+        getDefaultModelChampionState(),
+      );
+
+      // Re-project today's prep tasks in storage with updated Newsvendor Q* and CR
+      updateStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+        (prevToday) => {
+          const nextTasksByOutlet: Record<string, PrepTask[]> = {};
+          for (const outlet of savedSettings.outlets) {
+            nextTasksByOutlet[outlet.outletId] = projectTasksWithLiveSettings(
+              outlet.outletId,
+              prevToday.tasksByOutlet[outlet.outletId],
+              savedSettings,
+              modelState.championModelId,
+            );
+          }
+          return {
+            ...prevToday,
+            tasksByOutlet: nextTasksByOutlet,
+          };
+        },
+      );
+
+      // Keep waste logs consistent with updated live item wasteCostCoMyr?
+      // WastePage computes live MYR loss dynamically from settings, while keeping historical snapshot intact.
+      return savedSettings;
+    },
+    onSuccess: (saved) => {
+      queryClient.setQueryData(sisaQueryKeys.settings, saved);
+      void queryClient.invalidateQueries({ queryKey: ['app'] });
+    },
+  });
+}
+
+export function recomputePrepQuantityForTask(
+  task: PrepTask,
+  item: MenuItem,
+): number {
+  return interpolateNewsvendorQty(
+    task.p10,
+    task.p50,
+    task.p90,
+    item.criticalRatio,
+    item.batchSize,
+  );
 }

@@ -1,63 +1,459 @@
+import { useMemo, useState } from 'react';
 import { Link } from '@tanstack/react-router';
+import {
+  AlertTriangle,
+  Check,
+  Clock,
+  Minus,
+  Plus,
+  RefreshCw,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { useTodayPrep } from '@/lib/queries';
-import { formatMytHour } from '@/lib/utils';
+import { Progress } from '@/components/ui/progress';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  useOnlineStatus,
+  useOverridePrepQtyMutation,
+  useSelectTodayOutletMutation,
+  useSettingsState,
+  useSyncTodayNowMutation,
+  useTodayMeta,
+  useTodayPrep,
+  useToggleFallbackMutation,
+  useTogglePrepTaskMutation,
+} from '@/lib/queries';
+import { cn, formatMytDateTime, formatMytHour } from '@/lib/utils';
+import type { PrepTask } from '@/types/domain';
+
+const HOUR_WAVE_LABELS: Record<number, string> = {
+  6: 'Pre-Dawn Bake & Brew',
+  8: 'Morning Rush',
+  12: 'Lunch Service',
+  15: 'Minum Petang (Afternoon Tea)',
+};
 
 export function TodayPage() {
-  const { data } = useTodayPrep('out_bangsar_01');
-  const tasks = data?.tasks ?? [];
+  const isOnline = useOnlineStatus();
+  const { data: settings } = useSettingsState();
+  const { data: meta } = useTodayMeta();
+  const activeOutletId =
+    meta.selectedOutletId || settings.outlets[0]?.outletId || 'out_bangsar_01';
+
+  const { data: todayData } = useTodayPrep(activeOutletId);
+  const selectOutletMutation = useSelectTodayOutletMutation();
+  const toggleTaskMutation = useTogglePrepTaskMutation();
+  const overrideQtyMutation = useOverridePrepQtyMutation();
+  const toggleFallbackMutation = useToggleFallbackMutation();
+  const syncNowMutation = useSyncTodayNowMutation();
+
+  const [selectedStation, setSelectedStation] = useState<string>('ALL');
+
+  const activeOutlet =
+    settings.outlets.find((o) => o.outletId === activeOutletId) ?? settings.outlets[0];
+
+  const tasks = todayData?.tasks ?? [];
+  const isFallback = todayData?.isFallback ?? meta.simulateFallback;
+  const freshness = todayData?.freshness;
+  const pendingCount = meta.pendingMutations.length;
+
+  const itemById = useMemo(
+    () => new Map(settings.items.map((item) => [item.itemId, item])),
+    [settings.items],
+  );
+
+  const stations = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const task of tasks) {
+      counts.set(task.station, (counts.get(task.station) ?? 0) + 1);
+    }
+    return Array.from(counts.entries());
+  }, [tasks]);
+
+  const filteredTasks = useMemo(() => {
+    if (selectedStation === 'ALL') return tasks;
+    return tasks.filter((t) => t.station === selectedStation);
+  }, [selectedStation, tasks]);
+
+  const groupedByHour = useMemo(() => {
+    const groups = new Map<number, PrepTask[]>();
+    for (const task of filteredTasks) {
+      const existing = groups.get(task.hour);
+      if (existing) {
+        existing.push(task);
+      } else {
+        groups.set(task.hour, [task]);
+      }
+    }
+    return Array.from(groups.entries()).sort((a, b) => a[0] - b[0]);
+  }, [filteredTasks]);
+
+  const totalCount = tasks.length;
+  const completedCount = tasks.filter((t) => t.status === 'completed').length;
+  const remainingCount = totalCount - completedCount;
+  const completionPct = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+  const totalTargetUnits = tasks.reduce((acc, t) => acc + t.recommendedPrepQty, 0);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <Badge variant="outline" className="font-tabular">
-            Route 5 · /today
-          </Badge>
-          <h1 className="mt-2 font-display text-2xl font-bold text-kopi sm:text-3xl">
+    <div className="min-w-0 space-y-5 overflow-x-hidden">
+      {/* Header & Tablet-First Primary Actions (All >= 48x48px inside <main>) */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="font-tabular">
+              Route 5 · /today
+            </Badge>
+            <Badge
+              variant={isOnline ? 'default' : 'warning'}
+              className="font-tabular"
+              data-testid="online-status-badge"
+            >
+              {isOnline ? (
+                <>
+                  <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
+                  Online · Synced
+                </>
+              ) : (
+                <>
+                  <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
+                  Offline · Cached Locally
+                </>
+              )}
+            </Badge>
+            {pendingCount > 0 && (
+              <Badge variant="warning" className="font-tabular">
+                Pending Sync ({pendingCount})
+              </Badge>
+            )}
+          </div>
+
+          <h1 className="font-display text-2xl font-bold text-kopi sm:text-3xl">
             Today&apos;s Kitchen Prep List (MYT)
           </h1>
-          <p className="mt-1 font-tabular text-sm text-pass">
-            Outlet: Bangsar Kopitiam (out_bangsar_01) · Model: {data?.modelVersionId ?? 'lgbm_q_v2.4.0'} · Tasks loaded: {tasks.length}
+
+          <p className="font-tabular text-xs text-pass sm:text-sm">
+            {activeOutlet?.name} ({activeOutlet?.code}) · Model:{' '}
+            {todayData?.modelVersionId ?? 'lgbm_q_v2.4.0'} · Last MYT Sync:{' '}
+            {formatMytDateTime(meta.lastSyncedAtMyt)}
           </p>
         </div>
-        <div className="flex flex-wrap gap-2">
-          <Button asChild variant="outline" size="touch">
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button asChild variant="outline" size="touch" className="min-h-12 min-w-12">
             <Link to="/waste">Log Waste (10s)</Link>
           </Button>
-          <Button asChild size="touch">
+          <Button asChild size="touch" className="min-h-12 min-w-12">
             <Link to="/forecasts">View 7-Day Forecasts</Link>
           </Button>
         </div>
       </div>
 
+      {/* Tablet Operational Bar: Outlet Selector, Sync, Fallback Toggle (>=48px tap targets) */}
       <Card>
-        <CardHeader>
-          <CardTitle className="font-display text-xl">
-            Sample Prep Preview (Full Offline Tablet &amp; &gt;=44×44 px Steppers in M5)
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {tasks.slice(0, 4).map((task) => (
-            <div
-              key={task.taskId}
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-kopi/15 bg-marble px-4 py-3"
+        <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              value={activeOutletId}
+              onValueChange={(val) => {
+                setSelectedStation('ALL');
+                selectOutletMutation.mutate(val);
+              }}
             >
-              <div>
-                <p className="font-semibold text-kopi">{task.itemName}</p>
-                <p className="font-tabular text-xs text-pass">
-                  {task.station} · {formatMytHour(task.hour)} · CR {task.criticalRatio.toFixed(3)}
-                </p>
-              </div>
-              <Badge variant={task.status === 'completed' ? 'default' : 'warning'} className="font-tabular">
-                Q* {task.recommendedPrepQty} pcs ({task.status})
-              </Badge>
-            </div>
-          ))}
+              <SelectTrigger
+                aria-label="Select Outlet for Prep List"
+                className="min-h-12 min-w-[230px] text-sm font-semibold"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {settings.outlets.map((outlet) => (
+                  <SelectItem key={outlet.outletId} value={outlet.outletId}>
+                    {outlet.name} ({outlet.code})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              className="min-h-12 min-w-12 gap-2"
+              onClick={() => syncNowMutation.mutate()}
+              disabled={!isOnline || syncNowMutation.isPending}
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              <span>Sync Now{pendingCount > 0 ? ` (${pendingCount})` : ''}</span>
+            </Button>
+          </div>
+
+          <Button
+            type="button"
+            role="switch"
+            aria-checked={isFallback}
+            variant={isFallback ? 'amber' : 'outline'}
+            size="touch"
+            className="min-h-12 min-w-12 font-semibold"
+            onClick={() => toggleFallbackMutation.mutate(!isFallback)}
+            data-testid="toggle-fallback-switch"
+          >
+            <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {isFallback ? '04:00 Fallback Active' : 'Simulate 04:00 Fallback'}
+            </span>
+          </Button>
         </CardContent>
       </Card>
+
+      {/* Fallback Banner (Ticket Amber #E8A838 / Kopi Kaw #1E1714, 8.49:1) */}
+      {isFallback && freshness?.banner && (
+        <Alert
+          variant="warning"
+          role="status"
+          data-testid="fallback-banner"
+          className="border-2 border-kopi bg-amber text-kopi"
+        >
+          <AlertTriangle className="mt-0.5 h-5 w-5 text-kopi" aria-hidden="true" />
+          <AlertTitle className="text-base font-bold text-kopi">
+            {freshness.banner.title} ({freshness.status})
+          </AlertTitle>
+          <AlertDescription className="text-kopi">
+            <p>{freshness.banner.message}</p>
+            <p className="font-tabular mt-1 text-xs font-semibold">
+              Source Run Date: {freshness.sourceRunDate} · Generated:{' '}
+              {formatMytDateTime(freshness.generatedAtMyt)}
+            </p>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {/* Prep Progress & Summary Counters */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-xs font-semibold uppercase tracking-wide text-pass">
+              Remaining Tasks
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <p
+              className="font-tabular text-3xl font-bold text-kopi"
+              data-testid="today-remaining-count"
+            >
+              {remainingCount}
+            </p>
+            <p className="text-xs text-pass">Station batches still pending</p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-xs font-semibold uppercase tracking-wide text-pass">
+              Completed Tasks
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <p
+              className="font-tabular text-3xl font-bold text-pandan"
+              data-testid="today-completed-count"
+            >
+              {completedCount} / {totalCount}
+            </p>
+            <Progress
+              value={completionPct}
+              aria-label="Daily prep completion progress"
+              className="mt-2"
+            />
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-xs font-semibold uppercase tracking-wide text-pass">
+              Total Newsvendor Q* Target
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <p className="font-tabular text-3xl font-bold text-kopi">
+              {totalTargetUnits.toLocaleString()}
+            </p>
+            <p className="font-tabular text-xs text-pass">
+              {completionPct}% shift completion · MYT {todayData?.businessDate}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Station Filter Tabs (all >= 48px high, gap-2 >= 8px) */}
+      <Tabs value={selectedStation} onValueChange={setSelectedStation}>
+        <TabsList className="w-full justify-start gap-2 overflow-x-auto p-2">
+          <TabsTrigger value="ALL" className="min-h-12 min-w-12 px-4">
+            All Stations ({totalCount})
+          </TabsTrigger>
+          {stations.map(([stationName, count]) => (
+            <TabsTrigger
+              key={stationName}
+              value={stationName}
+              className="min-h-12 min-w-12 px-4"
+            >
+              {stationName} ({count})
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
+
+      {/* Station & Hour Grouped Prep List */}
+      <div className="space-y-6">
+        {groupedByHour.map(([hour, hourTasks]) => (
+          <section key={hour} className="space-y-3" aria-label={formatMytHour(hour)}>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-kopi/20 pb-2">
+              <div className="flex items-center gap-2">
+                <Clock className="h-4 w-4 text-pandan" aria-hidden="true" />
+                <h2 className="font-tabular text-lg font-bold text-kopi">
+                  {formatMytHour(hour)} — {HOUR_WAVE_LABELS[hour] ?? 'Service Wave'}
+                </h2>
+              </div>
+              <Badge variant="outline" className="font-tabular">
+                {hourTasks.filter((t) => t.status === 'completed').length} /{' '}
+                {hourTasks.length} Done
+              </Badge>
+            </div>
+
+            <div className="grid gap-3">
+              {hourTasks.map((task) => {
+                const itemMeta = itemById.get(task.itemId);
+                const unitLabel = itemMeta?.unit ?? 'pcs';
+                const stepSize = Math.max(1, itemMeta?.batchSize ?? 1);
+                const displayedQty = task.actualPreppedQty ?? task.recommendedPrepQty;
+                const isDone = task.status === 'completed';
+
+                return (
+                  <div
+                    key={task.taskId}
+                    data-testid={`prep-card-${task.taskId}`}
+                    className={cn(
+                      'flex flex-col gap-4 rounded-xl border p-4 md:flex-row md:items-center md:justify-between',
+                      isDone
+                        ? 'border-pandan/40 bg-pandan/5'
+                        : 'border-kopi/20 bg-porcelain',
+                    )}
+                  >
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-base font-bold text-kopi sm:text-lg">
+                          {task.itemName}
+                        </span>
+                        <Badge variant="secondary">{task.station}</Badge>
+                        {itemMeta?.skuCode && (
+                          <Badge variant="outline" className="font-tabular">
+                            {itemMeta.skuCode}
+                          </Badge>
+                        )}
+                      </div>
+
+                      <p className="font-tabular text-xs text-pass sm:text-sm">
+                        Target Q*:{' '}
+                        <strong className="text-kopi">
+                          {task.recommendedPrepQty} {unitLabel}
+                        </strong>{' '}
+                        · P10 {task.p10} / P50 {task.p50} / P90 {task.p90} · CR{' '}
+                        {task.criticalRatio.toFixed(3)}
+                        {stepSize > 1 ? ` · Batch ${stepSize}` : ''}
+                      </p>
+
+                      {task.drivers.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {task.drivers.map((drv) => (
+                            <Badge key={drv} variant="outline" className="text-[11px]">
+                              {drv}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Touch Controls: >= 48x48 px, gap-2 (>= 8px) */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="touch"
+                        className="min-h-12 min-w-12 px-3"
+                        aria-label={`Decrease ${task.itemName} at ${formatMytHour(task.hour)}`}
+                        onClick={() =>
+                          overrideQtyMutation.mutate({
+                            outletId: activeOutletId,
+                            taskId: task.taskId,
+                            delta: -stepSize,
+                            isOffline: !isOnline,
+                          })
+                        }
+                      >
+                        <Minus className="h-5 w-5" aria-hidden="true" />
+                      </Button>
+
+                      <div
+                        className="font-tabular flex min-h-12 min-w-[92px] items-center justify-center rounded-lg border border-kopi/20 bg-marble px-3 text-base font-bold text-kopi"
+                        data-testid={`prep-qty-${task.taskId}`}
+                      >
+                        {displayedQty} {unitLabel}
+                      </div>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="touch"
+                        className="min-h-12 min-w-12 px-3"
+                        aria-label={`Increase ${task.itemName} at ${formatMytHour(task.hour)}`}
+                        onClick={() =>
+                          overrideQtyMutation.mutate({
+                            outletId: activeOutletId,
+                            taskId: task.taskId,
+                            delta: stepSize,
+                            isOffline: !isOnline,
+                          })
+                        }
+                      >
+                        <Plus className="h-5 w-5" aria-hidden="true" />
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant={isDone ? 'default' : 'secondary'}
+                        size="touch"
+                        className="min-h-12 min-w-[152px] px-4"
+                        aria-pressed={isDone}
+                        data-testid={`prep-toggle-${task.taskId}`}
+                        onClick={() =>
+                          toggleTaskMutation.mutate({
+                            outletId: activeOutletId,
+                            taskId: task.taskId,
+                            isOffline: !isOnline,
+                          })
+                        }
+                      >
+                        <Check className="h-5 w-5" aria-hidden="true" />
+                        <span>{isDone ? 'Completed' : 'Mark Done'}</span>
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+      </div>
     </div>
   );
 }

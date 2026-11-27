@@ -108,6 +108,16 @@ export function writeStorage<T>(key: SisaStorageKey, value: T): T {
   return value;
 }
 
+export function updateStorage<T>(
+  key: SisaStorageKey,
+  fallback: T,
+  updater: (current: T) => T,
+): T {
+  const current = readStorage<T>(key, fallback);
+  const next = updater(current);
+  return writeStorage<T>(key, next);
+}
+
 export function removeStorage(key: SisaStorageKey): void {
   if (canUseLocalStorage()) {
     try {

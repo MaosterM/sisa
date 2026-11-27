@@ -13,7 +13,7 @@ All operational timestamps use `Asia/Kuala_Lumpur` (**MYT**, UTC+8) and all fina
 | **Phase 1** | Product Brief (5-line restatement, users/cadence, out-of-scope, 3 riskiest assumptions & cheapest tests) | [`docs/01-product-brief.md`](docs/01-product-brief.md) | Delivered (M1) |
 | **Phase 2** | System Design (NFRs, back-of-the-envelope math, Mermaid sync/async architecture, MongoDB/Redis/ML/Newsvendor deep dive, 10× scale, ADRs) | [`docs/02-system-design.md`](docs/02-system-design.md) | Delivered (M2) |
 | **Phase 3A** | Frontend Design Plan (hex palette, typography, ASCII wireframes, kopitiam/kitchen principles, anti-generic review) | [`docs/03-frontend-design.md`](docs/03-frontend-design.md) | Delivered (M3) |
-| **Phase 3B–C** | `/web` React 19 SPA (all 9 routes, offline `/today`, `visx` quantile fan chart, virtualised `TanStack Table`, Vitest & Playwright suite) | [`web/`](web/) | Planned (M4–M6) |
+| **Phase 3B–C** | `/web` React 19 SPA (all 9 routes, offline `/today`, `visx` quantile fan chart, virtualised `TanStack Table`, Vitest & Playwright suite) | [`web/`](web/) | Delivered (M4–M5; E2E in M6) |
 
 ---
 
@@ -58,13 +58,36 @@ This repository implements **Phases 1–3 only** as a portfolio and interview sh
 
 ---
 
-## Planned Repository Layout
+## Running `/web` Locally (Phase 3 Showcase)
+
+All 9 routes run 100% client-side in `/web` using realistic Malaysian kopitiam fixtures, `localStorage` + `IndexedDB` persistence (`sisa:*` keys), and a build-time precaching Service Worker (`web/public/sw.js`) for offline `/today`.
+
+```bash
+cd web
+npm ci
+npm run typecheck
+npm run test
+npm run build
+npm run preview
+```
+
+- **Dev server**: `npm run dev` serves `http://127.0.0.1:5173`.
+- **Production preview (with Service Worker offline `/today`)**: `npm run build && npm run preview` serves `http://127.0.0.1:4173`.
+- **Docker Compose (`/web`-only preview)**:
+  ```bash
+  docker compose up --build
+  ```
+  Serves the built `/web` SPA on `http://127.0.0.1:4173`. (No backend `/api` or `/ml` services are included in this Phases 1–3 repository.)
+
+---
+
+## Repository Layout
 
 ```text
 sisa/
 ├── .gitignore                        # [M1 — present]
-├── README.md                         # [M1 — present]
-├── docker-compose.yml                # [M6 — optional local runner for /web preview]
+├── README.md                         # [M1/M5 — present]
+├── docker-compose.yml                # [M5 — /web-only local preview runner]
 ├── docs/
 │   ├── 01-product-brief.md           # [M1 — present] Phase 1 Product Brief
 │   ├── 02-system-design.md           # [M2 — present] Phase 2 System Design

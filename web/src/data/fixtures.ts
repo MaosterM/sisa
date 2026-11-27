@@ -1,6 +1,7 @@
 import { computeNewsvendorMetrics, interpolateNewsvendorQty } from '@/lib/utils';
 import type {
   BacktestFoldResult,
+  DriftPoint,
   FreshnessMeta,
   HourlyForecastPoint,
   MenuItem,
@@ -9,13 +10,77 @@ import type {
   OnboardingState,
   Outlet,
   PrepTask,
+  SchoolGroup,
   SettingsPersistedState,
   TeamMember,
   TodayPrepPersistedState,
   WasteLogEntry,
+  WeekendPattern,
 } from '@/types/domain';
 
 export const SAMPLE_BUSINESS_DATE = '2026-11-26';
+
+export const MALAYSIAN_STATES: ReadonlyArray<{
+  state: string;
+  defaultSchoolGroup: SchoolGroup;
+  defaultWeekendPattern: WeekendPattern;
+}> = [
+  { state: 'WPKL', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Selangor', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Pulau Pinang', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Johor', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Kelantan', defaultSchoolGroup: 'A', defaultWeekendPattern: 'FRI_SAT' },
+  { state: 'Terengganu', defaultSchoolGroup: 'A', defaultWeekendPattern: 'FRI_SAT' },
+  { state: 'Kedah', defaultSchoolGroup: 'A', defaultWeekendPattern: 'FRI_SAT' },
+  { state: 'Perak', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Melaka', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Negeri Sembilan', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Pahang', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Perlis', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Sabah', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'Sarawak', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'WP Putrajaya', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+  { state: 'WP Labuan', defaultSchoolGroup: 'B', defaultWeekendPattern: 'SAT_SUN' },
+];
+
+export function getDefaultSchoolGroupForState(state: string): SchoolGroup {
+  return MALAYSIAN_STATES.find((s) => s.state === state)?.defaultSchoolGroup ?? 'B';
+}
+
+export function getDefaultWeekendPatternForState(state: string): WeekendPattern {
+  return MALAYSIAN_STATES.find((s) => s.state === state)?.defaultWeekendPattern ?? 'SAT_SUN';
+}
+
+export function resolveItemForOutlet(item: MenuItem, outletId: string): MenuItem {
+  const override = item.outletOverrides?.[outletId];
+  if (!override) return item;
+
+  const sellingPriceMyr = override.sellingPriceMyr ?? item.sellingPriceMyr;
+  const unitCostMyr = override.unitCostMyr ?? item.unitCostMyr;
+  const disposalCostMyr = override.disposalCostMyr ?? item.disposalCostMyr;
+  const salvageValueMyr = override.salvageValueMyr ?? item.salvageValueMyr;
+  const batchSize = override.batchSize ?? item.batchSize;
+
+  const econ = computeNewsvendorMetrics({
+    sellingPriceMyr,
+    unitCostMyr,
+    disposalCostMyr,
+    salvageValueMyr,
+  });
+
+  return {
+    ...item,
+    sellingPriceMyr,
+    unitCostMyr,
+    disposalCostMyr,
+    salvageValueMyr,
+    batchSize,
+    marginCuMyr: econ.cu,
+    wasteCostCoMyr: econ.co,
+    criticalRatio: econ.criticalRatio,
+    isActive: override.isActive ?? item.isActive,
+  };
+}
 
 export const FIXTURE_OUTLETS: Outlet[] = [
   {
@@ -366,9 +431,11 @@ export function buildForecastSeries(
   itemsSource: MenuItem[] = FIXTURE_MENU_ITEMS,
   outletsSource: Outlet[] = FIXTURE_OUTLETS,
   startDate = SAMPLE_BUSINESS_DATE,
+  modelVersionId = 'lgbm_q_v2.4.0',
 ): HourlyForecastPoint[] {
-  const item = itemsSource.find((it) => it.itemId === itemId) ?? itemsSource[0];
+  const baseItem = itemsSource.find((it) => it.itemId === itemId) ?? itemsSource[0];
   const outlet = outletsSource.find((out) => out.outletId === outletId) ?? outletsSource[0];
+  const item = resolveItemForOutlet(baseItem, outlet.outletId);
 
   const outletMultiplierMap: Record<string, number> = {
     out_bangsar_01: 1.0,
@@ -404,16 +471,47 @@ export function buildForecastSeries(
       const isExactWorkedExample =
         outlet.outletId === 'out_bangsar_01' &&
         item.itemId === 'itm_curry_puff' &&
-        dayIdx === 0;
+        dayIdx === 0 &&
+        modelVersionId === 'lgbm_q_v2.4.0';
 
       const scale = isExactWorkedExample ? 1 : outletFactor * itemFactor * dayFactor;
-      const p10 = Math.round(base.p10 * scale);
-      const p50 = Math.max(p10, Math.round(base.p50 * scale));
-      const p90 = Math.max(p50, Math.round(base.p90 * scale));
+      let p10 = Math.round(base.p10 * scale);
+      let p50 = Math.max(p10, Math.round(base.p50 * scale));
+      let p90 = Math.max(p50, Math.round(base.p90 * scale));
+
+      if (!isExactWorkedExample && p50 > 0) {
+        if (modelVersionId === 'lgbm_q_v2.5.0_rc1') {
+          const lowerSpread = p50 - p10;
+          const upperSpread = p90 - p50;
+          p50 = Math.max(1, Math.round(p50 * 1.02));
+          p10 = Math.max(0, Math.round(p50 - lowerSpread * 0.92));
+          p90 = Math.max(p50, Math.round(p50 + upperSpread * 0.91));
+        } else if (modelVersionId === 'ets_mstl_v1.4.0') {
+          p10 = Math.max(0, Math.round(p10 * 0.9));
+          p50 = Math.max(p10, Math.round(p50 * 0.97));
+          p90 = Math.max(p50, Math.round(p90 * 1.12));
+        } else if (modelVersionId === 'seasonal_naive_v1.0.0') {
+          p10 = Math.max(0, Math.round(p10 * 0.82));
+          p50 = Math.max(p10, Math.round(p50 * 0.94));
+          p90 = Math.max(p50, Math.round(p90 * 1.2));
+        }
+      }
+
       const lastWeekActual =
         base.lastWeekActual === null ? null : Math.round(base.lastWeekActual * scale);
-      const actual =
+
+      let actual =
         dayIdx === 0 && base.actual !== null ? Math.round(base.actual * scale) : null;
+
+      // Introduce realistic P90 exceedance on non-Landing-hero series for /forecasts visualization
+      if (
+        dayIdx === 0 &&
+        actual !== null &&
+        !(outlet.outletId === 'out_bangsar_01' && item.itemId === 'itm_curry_puff') &&
+        (base.hour === 12 || base.hour === 16)
+      ) {
+        actual = Math.max(actual, p90 + Math.max(3, Math.round(p90 * 0.1)));
+      }
 
       const hh = String(base.hour).padStart(2, '0');
       const drivers = [...(base.drivers ?? [])];
@@ -569,17 +667,67 @@ export const FIXTURE_BACKTEST_FOLDS: BacktestFoldResult[] = [
   { fold: 8, foldOriginDate: '2026-11-16', seasonalNaiveWape: 0.239, etsWape: 0.195, lgbmWape: 0.158, seasonalNaivePinball: 2.06, etsPinball: 1.70, lgbmPinball: 1.34, bias: 0.010, coverage80: 0.81 },
 ];
 
+export const FIXTURE_DRIFT_SERIES: DriftPoint[] = FIXTURE_BACKTEST_FOLDS.map(
+  (fold, idx) => ({
+    fold: fold.fold,
+    foldOriginDate: fold.foldOriginDate,
+    bias: fold.bias,
+    coverage80: fold.coverage80,
+    psi: Number((0.04 + idx * 0.009 + (idx === 4 ? 0.032 : 0)).toFixed(3)),
+  }),
+);
+
+export function generateSample90DayCsv(): string {
+  const header = 'receipt_time_myt,outlet_code,item_sku,qty,unit_price_myr';
+  const rows: string[] = [header];
+  const sampleOutlets = ['BGS-01', 'GTN-02', 'SS2-05'];
+  const sampleItems = [
+    { sku: 'PST-KRP-01', price: '3.50', baseQty: 34 },
+    { sku: 'TST-KYA-01', price: '4.80', baseQty: 42 },
+    { sku: 'HOT-NLK-01', price: '7.50', baseQty: 28 },
+    { sku: 'KPI-KPO-01', price: '3.40', baseQty: 58 },
+  ];
+
+  // 90 inclusive days ending on SAMPLE_BUSINESS_DATE (2026-08-29 .. 2026-11-26)
+  for (let offset = -89; offset <= 0; offset++) {
+    const dateStr = addDaysIso(SAMPLE_BUSINESS_DATE, offset);
+    const outletCode = sampleOutlets[Math.abs(offset) % sampleOutlets.length];
+    const hourSlots = ['08:00:00+08:00', '12:00:00+08:00'];
+
+    for (let sIdx = 0; sIdx < sampleItems.length; sIdx++) {
+      const itm = sampleItems[sIdx];
+      const slot = hourSlots[(Math.abs(offset) + sIdx) % hourSlots.length];
+      const qty = itm.baseQty + ((Math.abs(offset) * 3 + sIdx * 5) % 14);
+      rows.push(`${dateStr}T${slot},${outletCode},${itm.sku},${qty},${itm.price}`);
+    }
+  }
+
+  return rows.join('\n');
+}
+
 export function buildInitialPrepTasksForOutlet(
   outletId: string,
   items: MenuItem[] = FIXTURE_MENU_ITEMS,
+  outlets: Outlet[] = FIXTURE_OUTLETS,
+  modelVersionId = 'lgbm_q_v2.4.0',
 ): PrepTask[] {
-  const outlet = FIXTURE_OUTLETS.find((o) => o.outletId === outletId) ?? FIXTURE_OUTLETS[0];
+  const outlet = outlets.find((o) => o.outletId === outletId) ?? outlets[0];
   const keyHours = [6, 8, 12, 15];
   const tasks: PrepTask[] = [];
 
   for (const hour of keyHours) {
-    for (const item of items) {
-      const series = buildForecastSeries(outlet.outletId, item.itemId, 1, items, FIXTURE_OUTLETS);
+    for (const rawItem of items) {
+      const item = resolveItemForOutlet(rawItem, outlet.outletId);
+      if (!item.isActive) continue;
+      const series = buildForecastSeries(
+        outlet.outletId,
+        item.itemId,
+        1,
+        items,
+        outlets,
+        SAMPLE_BUSINESS_DATE,
+        modelVersionId,
+      );
       const pt = series.find((p) => p.hour === hour);
       if (!pt || pt.recommendedPrepQty <= 0) continue;
 
@@ -694,9 +842,16 @@ export const FIXTURE_TEAM_MEMBERS: TeamMember[] = [
 export function getDefaultOnboardingState(): OnboardingState {
   return {
     signedInRole: 'hq_ops',
+    signedInEmail: 'meiling@kopikawan.my',
+    signedInAtMyt: `${SAMPLE_BUSINESS_DATE}T08:00:00+08:00`,
     chainName: 'Kopi Kawan Malaysia Sdn Bhd',
     connectionMode: 'csv',
     posProvider: 'storehub',
+    posWebhookUrl: 'https://api.sisa.my/v1/ingest/pos-webhook/chn_kopi_kawan',
+    posConnectedAtMyt: null,
+    uploadedFileName: null,
+    csvHeaders: [],
+    csvPreviewRows: [],
     columnMapping: {
       timestamp: 'receipt_time_myt',
       outlet: 'outlet_code',

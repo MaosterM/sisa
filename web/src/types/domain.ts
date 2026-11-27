@@ -180,6 +180,16 @@ export interface BacktestFoldResult {
   coverage80: number;
 }
 
+export type CanonicalCsvField = 'timestamp' | 'outlet' | 'sku' | 'units_sold' | 'price';
+
+export interface DriftPoint {
+  fold: number;
+  foldOriginDate: string;
+  bias: number;
+  coverage80: number;
+  psi: number;
+}
+
 export interface DataQualityReport {
   totalRows: number;
   validRows: number;
@@ -190,6 +200,20 @@ export interface DataQualityReport {
   unmappedSkus: string[];
   posProvider?: PosProvider;
   columnMapping: Record<string, string>;
+  invalidReasons?: {
+    badDates: number;
+    badQuantities: number;
+    badPrices: number;
+    missingRequiredValues: number;
+  };
+  warnings?: string[];
+  errors?: string[];
+  mappedOutlets?: string[];
+  minDateMyt?: string | null;
+  maxDateMyt?: string | null;
+  totalUnitsSold?: number;
+  totalRevenueMyr?: number;
+  isReadyToComplete?: boolean;
 }
 
 export interface FreshnessBanner {
@@ -246,9 +270,16 @@ export interface PendingMutation {
 
 export interface OnboardingState {
   signedInRole: UserRole;
+  signedInEmail?: string;
+  signedInAtMyt?: string | null;
   chainName: string;
   connectionMode: 'pos' | 'csv';
   posProvider: PosProvider;
+  posWebhookUrl?: string;
+  posConnectedAtMyt?: string | null;
+  uploadedFileName?: string | null;
+  csvHeaders?: string[];
+  csvPreviewRows?: string[][];
   columnMapping: Record<string, string>;
   dataQualityReport: DataQualityReport | null;
   completedAtMyt: string | null;
