@@ -55,6 +55,14 @@ interface InnerChartProps {
   showLastWeek: boolean;
   showNewsvendorQ: boolean;
   unitLabel: string;
+  tooltipData?: HourlyForecastPoint;
+  tooltipOpen: boolean;
+  showTooltip: (args: {
+    tooltipData?: HourlyForecastPoint;
+    tooltipLeft?: number;
+    tooltipTop?: number;
+  }) => void;
+  hideTooltip: () => void;
 }
 
 function QuantileFanChartInner({
@@ -65,15 +73,11 @@ function QuantileFanChartInner({
   showLastWeek,
   showNewsvendorQ,
   unitLabel,
+  tooltipData,
+  tooltipOpen,
+  showTooltip,
+  hideTooltip,
 }: InnerChartProps) {
-  const {
-    tooltipData,
-    tooltipLeft,
-    tooltipTop,
-    tooltipOpen,
-    showTooltip,
-    hideTooltip,
-  } = useTooltip<HourlyForecastPoint>();
 
   const innerWidth = Math.max(width - MARGIN.left - MARGIN.right, 160);
   const innerHeight = Math.max(height - MARGIN.top - MARGIN.bottom, 120);
@@ -174,288 +178,223 @@ function QuantileFanChartInner({
     : 0;
 
   return (
-    <div className="relative w-full select-none">
-      <svg
-        data-testid="quantile-fan-chart-svg"
-        width="100%"
-        height={height}
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label="Hourly demand forecast P10 to P90 quantile fan chart"
-        className="block overflow-visible"
-      >
-        <Group left={MARGIN.left} top={MARGIN.top}>
-          <GridRows
-            scale={yScale}
-            width={innerWidth}
+    <svg
+      data-testid="quantile-fan-chart-svg"
+      width="100%"
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      role="img"
+      aria-label="Hourly demand forecast P10 to P90 quantile fan chart"
+      className="block overflow-visible"
+    >
+      <Group left={MARGIN.left} top={MARGIN.top}>
+        <GridRows
+          scale={yScale}
+          width={innerWidth}
+          stroke="#475156"
+          strokeOpacity={0.14}
+          strokeDasharray="2,3"
+          numTicks={5}
+        />
+
+        {/* P10 - P90 Uncertainty Fan Band */}
+        <AreaClosed<HourlyForecastPoint>
+          data={data}
+          x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
+          y0={(d) => yScale(d.p10) ?? innerHeight}
+          y1={(d) => yScale(d.p90) ?? innerHeight}
+          yScale={yScale}
+          curve={curveMonotoneX}
+          fill="rgba(25, 90, 60, 0.15)"
+          stroke="none"
+        />
+
+        {/* P90 & P10 crisp hairline envelopes */}
+        <LinePath<HourlyForecastPoint>
+          data={data}
+          x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
+          y={(d) => yScale(d.p90) ?? innerHeight}
+          curve={curveMonotoneX}
+          stroke="#195A3C"
+          strokeOpacity={0.35}
+          strokeWidth={1}
+        />
+        <LinePath<HourlyForecastPoint>
+          data={data}
+          x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
+          y={(d) => yScale(d.p10) ?? innerHeight}
+          curve={curveMonotoneX}
+          stroke="#195A3C"
+          strokeOpacity={0.35}
+          strokeWidth={1}
+        />
+
+        {/* Last Week Actual (dashed Stainless Pass) */}
+        {showLastWeek && (
+          <LinePath<HourlyForecastPoint>
+            data={data}
+            defined={(d) => d.lastWeekActual !== null}
+            x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
+            y={(d) => yScale(d.lastWeekActual ?? 0) ?? innerHeight}
+            curve={curveMonotoneX}
             stroke="#475156"
-            strokeOpacity={0.14}
-            strokeDasharray="2,3"
-            numTicks={5}
+            strokeWidth={1.75}
+            strokeDasharray="5,4"
           />
+        )}
 
-          {/* P10 - P90 Uncertainty Fan Band */}
-          <AreaClosed<HourlyForecastPoint>
-            data={data}
-            x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-            y0={(d) => yScale(d.p10) ?? innerHeight}
-            y1={(d) => yScale(d.p90) ?? innerHeight}
-            yScale={yScale}
-            curve={curveMonotoneX}
-            fill="rgba(25, 90, 60, 0.15)"
-            stroke="none"
-          />
+        {/* P50 Median Forecast (solid Pandan Leaf) */}
+        <LinePath<HourlyForecastPoint>
+          data={data}
+          x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
+          y={(d) => yScale(d.p50) ?? innerHeight}
+          curve={curveMonotoneX}
+          stroke="#195A3C"
+          strokeWidth={2.5}
+        />
 
-          {/* P90 & P10 crisp hairline envelopes */}
-          <LinePath<HourlyForecastPoint>
-            data={data}
-            x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-            y={(d) => yScale(d.p90) ?? innerHeight}
-            curve={curveMonotoneX}
-            stroke="#195A3C"
-            strokeOpacity={0.35}
-            strokeWidth={1}
-          />
-          <LinePath<HourlyForecastPoint>
-            data={data}
-            x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-            y={(d) => yScale(d.p10) ?? innerHeight}
-            curve={curveMonotoneX}
-            stroke="#195A3C"
-            strokeOpacity={0.35}
-            strokeWidth={1}
-          />
-
-          {/* Last Week Actual (dashed Stainless Pass) */}
-          {showLastWeek && (
+        {/* Observed Actuals (solid Kopi Kaw, with Sambal dots when actual > p90) */}
+        {showActual && (
+          <>
             <LinePath<HourlyForecastPoint>
               data={data}
-              defined={(d) => d.lastWeekActual !== null}
+              defined={(d) => d.actual !== null}
               x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-              y={(d) => yScale(d.lastWeekActual ?? 0) ?? innerHeight}
+              y={(d) => yScale(d.actual ?? 0) ?? innerHeight}
               curve={curveMonotoneX}
-              stroke="#475156"
-              strokeWidth={1.75}
-              strokeDasharray="5,4"
-            />
-          )}
-
-          {/* P50 Median Forecast (solid Pandan Leaf) */}
-          <LinePath<HourlyForecastPoint>
-            data={data}
-            x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-            y={(d) => yScale(d.p50) ?? innerHeight}
-            curve={curveMonotoneX}
-            stroke="#195A3C"
-            strokeWidth={2.5}
-          />
-
-          {/* Observed Actuals (solid Kopi Kaw, with Sambal dots when actual > p90) */}
-          {showActual && (
-            <>
-              <LinePath<HourlyForecastPoint>
-                data={data}
-                defined={(d) => d.actual !== null}
-                x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-                y={(d) => yScale(d.actual ?? 0) ?? innerHeight}
-                curve={curveMonotoneX}
-                stroke="#1E1714"
-                strokeWidth={2}
-                strokeDasharray="3,2"
-              />
-              {data
-                .filter((d) => d.actual !== null && d.actual > 0)
-                .map((d) => {
-                  const cx = xScale(parseTs(d.tsMyt)) ?? 0;
-                  const cy = yScale(d.actual ?? 0) ?? innerHeight;
-                  const isHigh = (d.actual ?? 0) > d.p90;
-                  return (
-                    <circle
-                      key={`act-${d.tsMyt}`}
-                      cx={cx}
-                      cy={cy}
-                      r={isHigh ? 3.5 : 2.5}
-                      fill={isHigh ? '#B4361E' : '#1E1714'}
-                      stroke="#FFFFFF"
-                      strokeWidth={1}
-                    />
-                  );
-                })}
-            </>
-          )}
-
-          {/* Newsvendor Q* Markers */}
-          {showNewsvendorQ &&
-            qStarPoints.map((d) => {
-              const cx = xScale(parseTs(d.tsMyt)) ?? 0;
-              const cy = yScale(d.recommendedPrepQty) ?? innerHeight;
-              const isPeak = peakPoint && d.tsMyt === peakPoint.tsMyt;
-              return (
-                <g key={`qstar-${d.tsMyt}`}>
-                  {isPeak && (
-                    <Line
-                      from={{ x: cx, y: cy }}
-                      to={{ x: cx, y: innerHeight }}
-                      stroke="#475156"
-                      strokeOpacity={0.45}
-                      strokeDasharray="2,2"
-                      strokeWidth={1}
-                    />
-                  )}
-                  <polygon
-                    points={diamondPoints(cx, cy, isPeak ? 6.5 : 4)}
-                    fill="#E8A838"
-                    stroke="#1E1714"
-                    strokeWidth={1.5}
-                  />
-                  {isPeak && (
-                    <g transform={`translate(${Math.min(cx + 8, innerWidth - 110)}, ${Math.max(cy - 18, 4)})`}>
-                      <rect
-                        x={0}
-                        y={0}
-                        width={106}
-                        height={22}
-                        rx={5}
-                        fill="#E8A838"
-                        stroke="#1E1714"
-                        strokeWidth={1.2}
-                      />
-                      <text
-                        x={53}
-                        y={15}
-                        textAnchor="middle"
-                        fill="#1E1714"
-                        fontSize={11}
-                        fontWeight={700}
-                        data-chart-tick="true"
-                      >
-                        {`Q* = ${d.recommendedPrepQty} ${unitLabel}`}
-                      </text>
-                    </g>
-                  )}
-                </g>
-              );
-            })}
-
-          {/* Axes */}
-          <Group data-chart-tick="true">
-            <AxisLeft
-              scale={yScale}
-              numTicks={5}
-              stroke="#475156"
-              tickStroke="#475156"
-              tickLabelProps={() => ({
-                fill: '#475156',
-                fontSize: 11,
-                fontFamily: 'var(--font-mono)',
-                textAnchor: 'end',
-                dy: '0.33em',
-              })}
-            />
-            <AxisBottom
-              top={innerHeight}
-              scale={xScale}
-              numTicks={isMultiDay ? 7 : 6}
-              tickFormat={(val) => formatTickMyt(val, isMultiDay)}
-              stroke="#475156"
-              tickStroke="#475156"
-              tickLabelProps={() => ({
-                fill: '#475156',
-                fontSize: 11,
-                fontFamily: 'var(--font-mono)',
-                textAnchor: 'middle',
-              })}
-            />
-          </Group>
-
-          {/* Active crosshair */}
-          {tooltipOpen && tooltipData && (
-            <Line
-              from={{ x: activeTooltipX, y: 0 }}
-              to={{ x: activeTooltipX, y: innerHeight }}
               stroke="#1E1714"
-              strokeWidth={1}
-              strokeDasharray="3,3"
-              pointerEvents="none"
+              strokeWidth={2}
+              strokeDasharray="3,2"
             />
-          )}
+            {data
+              .filter((d) => d.actual !== null && d.actual > 0)
+              .map((d) => {
+                const cx = xScale(parseTs(d.tsMyt)) ?? 0;
+                const cy = yScale(d.actual ?? 0) ?? innerHeight;
+                const isHigh = (d.actual ?? 0) > d.p90;
+                return (
+                  <circle
+                    key={`act-${d.tsMyt}`}
+                    cx={cx}
+                    cy={cy}
+                    r={isHigh ? 3.5 : 2.5}
+                    fill={isHigh ? '#B4361E' : '#1E1714'}
+                    stroke="#FFFFFF"
+                    strokeWidth={1}
+                  />
+                );
+              })}
+          </>
+        )}
 
-          {/* Pointer capture layer */}
-          <rect
-            x={0}
-            y={0}
-            width={innerWidth}
-            height={innerHeight}
-            fill="transparent"
-            onPointerMove={handlePointerMove}
-            onPointerLeave={hideTooltip}
+        {/* Newsvendor Q* Markers */}
+        {showNewsvendorQ &&
+          qStarPoints.map((d) => {
+            const cx = xScale(parseTs(d.tsMyt)) ?? 0;
+            const cy = yScale(d.recommendedPrepQty) ?? innerHeight;
+            const isPeak = peakPoint && d.tsMyt === peakPoint.tsMyt;
+            return (
+              <g key={`qstar-${d.tsMyt}`}>
+                {isPeak && (
+                  <Line
+                    from={{ x: cx, y: cy }}
+                    to={{ x: cx, y: innerHeight }}
+                    stroke="#475156"
+                    strokeOpacity={0.45}
+                    strokeDasharray="2,2"
+                    strokeWidth={1}
+                  />
+                )}
+                <polygon
+                  points={diamondPoints(cx, cy, isPeak ? 6.5 : 4)}
+                  fill="#E8A838"
+                  stroke="#1E1714"
+                  strokeWidth={1.5}
+                />
+                {isPeak && (
+                  <g transform={`translate(${Math.min(cx + 8, innerWidth - 110)}, ${Math.max(cy - 18, 4)})`}>
+                    <rect
+                      x={0}
+                      y={0}
+                      width={106}
+                      height={22}
+                      rx={5}
+                      fill="#E8A838"
+                      stroke="#1E1714"
+                      strokeWidth={1.2}
+                    />
+                    <text
+                      x={53}
+                      y={15}
+                      textAnchor="middle"
+                      fill="#1E1714"
+                      fontSize={11}
+                      fontWeight={700}
+                      data-chart-tick="true"
+                    >
+                      {`Q* = ${d.recommendedPrepQty} ${unitLabel}`}
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
+
+        {/* Axes */}
+        <Group data-chart-tick="true">
+          <AxisLeft
+            scale={yScale}
+            numTicks={5}
+            stroke="#475156"
+            tickStroke="#475156"
+            tickLabelProps={() => ({
+              fill: '#475156',
+              fontSize: 11,
+              fontFamily: 'var(--font-mono)',
+              textAnchor: 'end',
+              dy: '0.33em',
+            })}
+          />
+          <AxisBottom
+            top={innerHeight}
+            scale={xScale}
+            numTicks={isMultiDay ? 7 : 6}
+            tickFormat={(val) => formatTickMyt(val, isMultiDay)}
+            stroke="#475156"
+            tickStroke="#475156"
+            tickLabelProps={() => ({
+              fill: '#475156',
+              fontSize: 11,
+              fontFamily: 'var(--font-mono)',
+              textAnchor: 'middle',
+            })}
           />
         </Group>
-      </svg>
 
-      {tooltipOpen && tooltipData && (
-        <TooltipWithBounds
-          key={tooltipData.tsMyt}
-          top={tooltipTop}
-          left={tooltipLeft}
-          style={{
-            ...defaultStyles,
-            backgroundColor: '#1E1714',
-            color: '#F6F2E9',
-            border: '1px solid #475156',
-            borderRadius: '8px',
-            padding: '10px 12px',
-            fontSize: '12px',
-            boxShadow: '0 8px 20px rgba(30, 23, 20, 0.25)',
-            zIndex: 30,
-          }}
-        >
-          <div className="font-tabular font-semibold text-amber">
-            {formatMytHour(tooltipData.hour)}
-          </div>
-          <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 font-tabular text-xs">
-            <span className="text-marble/80">P10–P90:</span>
-            <span className="text-right font-semibold">
-              {tooltipData.p10}–{tooltipData.p90} {unitLabel}
-            </span>
-            <span className="text-marble/80">P50 Median:</span>
-            <span className="text-right font-semibold">
-              {tooltipData.p50} {unitLabel}
-            </span>
-            <span className="text-marble/80">Newsvendor Q*:</span>
-            <span className="text-right font-bold text-amber">
-              {tooltipData.recommendedPrepQty} {unitLabel}
-            </span>
-            {showActual && tooltipData.actual !== null && (
-              <>
-                <span className="text-marble/80">Actual Sold:</span>
-                <span className="text-right font-semibold">
-                  {tooltipData.actual} {unitLabel}
-                  {tooltipData.actual > tooltipData.p90 && (
-                    <span className="ml-1.5 inline-block rounded bg-sambal px-1.5 py-0.5 text-[10px] font-bold text-marble">
-                      &gt; P90
-                    </span>
-                  )}
-                </span>
-              </>
-            )}
-            {showLastWeek && tooltipData.lastWeekActual !== null && (
-              <>
-                <span className="text-marble/80">Last Week:</span>
-                <span className="text-right font-semibold">
-                  {tooltipData.lastWeekActual} {unitLabel}
-                </span>
-              </>
-            )}
-          </div>
-          {tooltipData.drivers && tooltipData.drivers.length > 0 && (
-            <div className="mt-1.5 border-t border-pass/40 pt-1 text-[11px] text-marble/85">
-              Drivers: {tooltipData.drivers.join(' · ')}
-            </div>
-          )}
-        </TooltipWithBounds>
-      )}
-    </div>
+        {/* Active crosshair */}
+        {tooltipOpen && tooltipData && (
+          <Line
+            from={{ x: activeTooltipX, y: 0 }}
+            to={{ x: activeTooltipX, y: innerHeight }}
+            stroke="#1E1714"
+            strokeWidth={1}
+            strokeDasharray="3,3"
+            pointerEvents="none"
+          />
+        )}
+
+        {/* Pointer capture layer */}
+        <rect
+          x={0}
+          y={0}
+          width={innerWidth}
+          height={innerHeight}
+          fill="transparent"
+          onPointerMove={handlePointerMove}
+          onPointerLeave={hideTooltip}
+        />
+      </Group>
+    </svg>
   );
 }
 
@@ -469,6 +408,15 @@ export function QuantileFanChart({
   subtitle,
   unitLabel = 'pcs',
 }: QuantileFanChartProps) {
+  const {
+    tooltipData,
+    tooltipLeft,
+    tooltipTop,
+    tooltipOpen,
+    showTooltip,
+    hideTooltip,
+  } = useTooltip<HourlyForecastPoint>();
+
   if (!data || data.length === 0) {
     return (
       <div className="flex h-64 items-center justify-center rounded-xl border border-kopi/20 bg-porcelain p-6 text-sm text-pass">
@@ -533,23 +481,96 @@ export function QuantileFanChart({
         </div>
       )}
 
-      <div style={{ minHeight: `${height}px` }}>
+      <div
+        className="relative w-full select-none"
+        style={{ height: `${height}px` }}
+        data-testid="quantile-fan-chart-container"
+      >
         <ParentSize debounceTime={50}>
-          {({ width }) => {
+          {({ width, height: measuredHeight }) => {
             const safeWidth = width > 0 ? width : 640;
+            const safeHeight = measuredHeight > 0 ? measuredHeight : height;
             return (
               <QuantileFanChartInner
                 width={safeWidth}
-                height={height}
+                height={safeHeight}
                 data={data}
                 showActual={showActual}
                 showLastWeek={showLastWeek}
                 showNewsvendorQ={showNewsvendorQ}
                 unitLabel={unitLabel}
+                tooltipData={tooltipData}
+                tooltipOpen={tooltipOpen}
+                showTooltip={showTooltip}
+                hideTooltip={hideTooltip}
               />
             );
           }}
         </ParentSize>
+
+        {tooltipOpen && tooltipData && (
+          <TooltipWithBounds
+            key={tooltipData.tsMyt}
+            top={tooltipTop}
+            left={tooltipLeft}
+            style={{
+              ...defaultStyles,
+              backgroundColor: '#1E1714',
+              color: '#F6F2E9',
+              border: '1px solid #475156',
+              borderRadius: '8px',
+              padding: '10px 12px',
+              fontSize: '12px',
+              boxShadow: '0 8px 20px rgba(30, 23, 20, 0.25)',
+              zIndex: 30,
+              pointerEvents: 'none',
+            }}
+          >
+            <div className="font-tabular font-semibold text-amber">
+              {formatMytHour(tooltipData.hour)}
+            </div>
+            <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 font-tabular text-xs">
+              <span className="text-marble/80">P10–P90:</span>
+              <span className="text-right font-semibold">
+                {tooltipData.p10}–{tooltipData.p90} {unitLabel}
+              </span>
+              <span className="text-marble/80">P50 Median:</span>
+              <span className="text-right font-semibold">
+                {tooltipData.p50} {unitLabel}
+              </span>
+              <span className="text-marble/80">Newsvendor Q*:</span>
+              <span className="text-right font-bold text-amber">
+                {tooltipData.recommendedPrepQty} {unitLabel}
+              </span>
+              {showActual && tooltipData.actual !== null && (
+                <>
+                  <span className="text-marble/80">Actual Sold:</span>
+                  <span className="text-right font-semibold">
+                    {tooltipData.actual} {unitLabel}
+                    {tooltipData.actual > tooltipData.p90 && (
+                      <span className="ml-1.5 inline-block rounded bg-sambal px-1.5 py-0.5 text-[10px] font-bold text-marble">
+                        &gt; P90
+                      </span>
+                    )}
+                  </span>
+                </>
+              )}
+              {showLastWeek && tooltipData.lastWeekActual !== null && (
+                <>
+                  <span className="text-marble/80">Last Week:</span>
+                  <span className="text-right font-semibold">
+                    {tooltipData.lastWeekActual} {unitLabel}
+                  </span>
+                </>
+              )}
+            </div>
+            {tooltipData.drivers && tooltipData.drivers.length > 0 && (
+              <div className="mt-1.5 border-t border-pass/40 pt-1 text-[11px] text-marble/85">
+                Drivers: {tooltipData.drivers.join(' · ')}
+              </div>
+            )}
+          </TooltipWithBounds>
+        )}
       </div>
     </div>
   );

@@ -2,10 +2,11 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FIXTURE_MENU_ITEMS, generateSample90DayCsv } from '@/data/fixtures';
 import {
   evaluateCsvDataQuality,
+  normalizeCsvHeaders,
   parseCsvText,
   suggestColumnMapping,
 } from '@/lib/csv';
@@ -134,6 +135,56 @@ describe('CSV Parser & Data Quality Engine (lib/csv.ts)', () => {
       missingRequiredValues: 0,
     });
   });
+
+  it('preserves positional column indices for blank middle headers and disambiguates duplicate raw headers', () => {
+    expect(
+      normalizeCsvHeaders(['timestamp', '', 'outlet', 'price', 'price', 'price']),
+    ).toEqual(['timestamp', 'Column 2', 'outlet', 'price', 'price (2)', 'price (3)']);
+
+    const raw = [
+      'timestamp,,outlet,sku,units_sold,price,price',
+      '2026-11-26T08:00:00+08:00,ignored_blank,BGS-01,PST-KRP-01,10,3.50,99.00',
+    ].join('\n');
+
+    const parsed = parseCsvText(raw);
+    expect(parsed.headers).toEqual([
+      'timestamp',
+      'Column 2',
+      'outlet',
+      'sku',
+      'units_sold',
+      'price',
+      'price (2)',
+    ]);
+
+    const mapping = suggestColumnMapping(parsed.headers);
+    expect(mapping).toEqual({
+      timestamp: 'timestamp',
+      outlet: 'outlet',
+      sku: 'sku',
+      units_sold: 'units_sold',
+      price: 'price',
+    });
+
+    const report = evaluateCsvDataQuality(
+      parsed.headers,
+      parsed.rows,
+      mapping,
+      FIXTURE_MENU_ITEMS,
+    );
+    expect(report.validRows).toBe(1);
+    expect(report.totalRevenueMyr).toBe(35);
+    expect(report.isReadyToComplete).toBe(true);
+
+    // Explicitly mapping the disambiguated second price column targets index 6 (99.00)
+    const secondPriceReport = evaluateCsvDataQuality(
+      parsed.headers,
+      parsed.rows,
+      { ...mapping, price: 'price (2)' },
+      FIXTURE_MENU_ITEMS,
+    );
+    expect(secondPriceReport.totalRevenueMyr).toBe(990);
+  });
 });
 
 describe('Route 4 — /onboarding Interactive Workflow', () => {
@@ -187,5 +238,47 @@ describe('Route 4 — /onboarding Interactive Workflow', () => {
     );
     expect(saved?.completedAtMyt).toMatch(/\+08:00$/);
     expect(saved?.dataQualityReport?.dateSpanDays).toBe(90);
+  });
+
+  it('renders uploaded CSVs with blank middle and duplicate raw headers cleanly without React key collisions', async () => {
+    const user = userEvent.setup();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const queryClient = createSisaQueryClient();
+    const router = createSisaRouter();
+    router.update({
+      history: createMemoryHistory({ initialEntries: ['/onboarding'] }),
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+
+    const csvFile = new File(
+      [
+        'timestamp,,outlet,sku,units_sold,price,price\n' +
+          '2026-11-26T08:00:00+08:00,meta_note,BGS-01,PST-KRP-01,10,3.50,4.00\n',
+      ],
+      'dup_and_blank_headers.csv',
+      { type: 'text/csv' },
+    );
+
+    const fileInput = await screen.findByLabelText(/Upload 90-day POS CSV/i);
+    await user.upload(fileInput, csvFile);
+
+    expect(await screen.findByText(/1 \/ 1/i)).toBeInTheDocument();
+    expect(screen.getByTestId('complete-onboarding-btn')).toBeEnabled();
+
+    await user.click(screen.getByRole('combobox', { name: /Map price column/i }));
+    expect(await screen.findByRole('option', { name: 'price' })).toBeInTheDocument();
+    expect(await screen.findByRole('option', { name: 'price (2)' })).toBeInTheDocument();
+    expect(await screen.findByRole('option', { name: 'Column 2' })).toBeInTheDocument();
+
+    const keyErrors = errorSpy.mock.calls.filter((args) =>
+      args.join(' ').toLowerCase().includes('same key'),
+    );
+    expect(keyErrors).toHaveLength(0);
+    errorSpy.mockRestore();
   });
 });

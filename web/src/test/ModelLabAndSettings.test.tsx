@@ -36,6 +36,12 @@ describe('Route 8 — /model-lab & Route 9 — /settings Cross-Route State', () 
     expect(
       await screen.findByRole('heading', { name: /Model Lab/i }),
     ).toBeInTheDocument();
+    expect(screen.getByTestId('backtest-chart-container')).toHaveStyle({
+      height: '270px',
+    });
+    expect(screen.getByTestId('drift-chart-container')).toHaveStyle({
+      height: '270px',
+    });
     expect(screen.getByTestId('backtest-chart-svg')).toBeInTheDocument();
     expect(screen.getByTestId('drift-chart-svg')).toBeInTheDocument();
     expect(screen.getByTestId('active-champion-badge')).toHaveTextContent(

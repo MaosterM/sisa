@@ -44,21 +44,20 @@ function WasteBarChartInner({
   height,
   buckets,
   metric,
+  showTooltip,
+  hideTooltip,
 }: {
   width: number;
   height: number;
   buckets: DailyWasteBucket[];
   metric: 'myr' | 'kg';
+  showTooltip: (args: {
+    tooltipData?: DailyWasteBucket;
+    tooltipLeft?: number;
+    tooltipTop?: number;
+  }) => void;
+  hideTooltip: () => void;
 }) {
-  const {
-    tooltipData,
-    tooltipLeft,
-    tooltipTop,
-    tooltipOpen,
-    showTooltip,
-    hideTooltip,
-  } = useTooltip<DailyWasteBucket>();
-
   const innerWidth = Math.max(width - MARGIN.left - MARGIN.right, 160);
   const innerHeight = Math.max(height - MARGIN.top - MARGIN.bottom, 120);
 
@@ -86,113 +85,86 @@ function WasteBarChartInner({
   const barFill = metric === 'myr' ? '#B4361E' : '#475156';
 
   return (
-    <div className="relative w-full">
-      <svg
-        width={width}
-        height={height}
-        role="img"
-        aria-label={`Daily waste loss chart in ${metric === 'myr' ? 'MYR' : 'kilograms'}`}
-        data-testid="waste-bar-chart-svg"
-        className="block overflow-visible"
-      >
-        <Group left={MARGIN.left} top={MARGIN.top}>
-          <GridRows
-            scale={yScale}
-            width={innerWidth}
-            stroke="#1E1714"
-            strokeOpacity={0.12}
-            strokeDasharray="2 3"
-          />
+    <svg
+      width={width}
+      height={height}
+      role="img"
+      aria-label={`Daily waste loss chart in ${metric === 'myr' ? 'MYR' : 'kilograms'}`}
+      data-testid="waste-bar-chart-svg"
+      className="block overflow-visible"
+    >
+      <Group left={MARGIN.left} top={MARGIN.top}>
+        <GridRows
+          scale={yScale}
+          width={innerWidth}
+          stroke="#1E1714"
+          strokeOpacity={0.12}
+          strokeDasharray="2 3"
+        />
 
-          {buckets.map((bucket) => {
-            const x = xScale(bucket.businessDate) ?? 0;
-            const barWidth = Math.max(xScale.bandwidth(), 12);
-            const value = metric === 'myr' ? bucket.totalMyr : bucket.totalKg;
-            const y = yScale(value);
-            const barHeight = Math.max(0, innerHeight - y);
+        {buckets.map((bucket) => {
+          const x = xScale(bucket.businessDate) ?? 0;
+          const barWidth = Math.max(xScale.bandwidth(), 12);
+          const value = metric === 'myr' ? bucket.totalMyr : bucket.totalKg;
+          const y = yScale(value);
+          const barHeight = Math.max(0, innerHeight - y);
 
-            return (
-              <Bar
-                key={bucket.businessDate}
-                x={x}
-                y={y}
-                width={barWidth}
-                height={barHeight}
-                rx={4}
-                fill={barFill}
-                onMouseMove={() =>
-                  showTooltip({
-                    tooltipData: bucket,
-                    tooltipLeft: x + MARGIN.left + barWidth / 2,
-                    tooltipTop: Math.max(12, y + MARGIN.top - 8),
-                  })
-                }
-                onMouseLeave={hideTooltip}
-              />
-            );
+          return (
+            <Bar
+              key={bucket.businessDate}
+              x={x}
+              y={y}
+              width={barWidth}
+              height={barHeight}
+              rx={4}
+              fill={barFill}
+              onMouseMove={() =>
+                showTooltip({
+                  tooltipData: bucket,
+                  tooltipLeft: x + MARGIN.left + barWidth / 2,
+                  tooltipTop: Math.max(12, y + MARGIN.top - 8),
+                })
+              }
+              onMouseLeave={hideTooltip}
+            />
+          );
+        })}
+
+        <AxisBottom
+          top={innerHeight}
+          scale={xScale}
+          tickFormat={(d) => formatDayShort(String(d))}
+          stroke="#475156"
+          tickStroke="#475156"
+          tickLabelProps={() => ({
+            fill: '#475156',
+            fontSize: 11,
+            fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+            textAnchor: 'middle',
+            'data-chart-tick': 'true',
           })}
+        />
 
-          <AxisBottom
-            top={innerHeight}
-            scale={xScale}
-            tickFormat={(d) => formatDayShort(String(d))}
-            stroke="#475156"
-            tickStroke="#475156"
-            tickLabelProps={() => ({
-              fill: '#475156',
-              fontSize: 11,
-              fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-              textAnchor: 'middle',
-              'data-chart-tick': 'true',
-            })}
-          />
-
-          <AxisLeft
-            scale={yScale}
-            numTicks={5}
-            tickFormat={(v) =>
-              metric === 'myr' ? `RM ${Number(v).toFixed(0)}` : `${Number(v).toFixed(1)}`
-            }
-            stroke="#475156"
-            tickStroke="#475156"
-            tickLabelProps={() => ({
-              fill: '#475156',
-              fontSize: 11,
-              fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-              textAnchor: 'end',
-              dx: -4,
-              dy: 3,
-              'data-chart-tick': 'true',
-            })}
-          />
-        </Group>
-      </svg>
-
-      {tooltipOpen && tooltipData && (
-        <TooltipWithBounds
-          left={tooltipLeft}
-          top={tooltipTop}
-          style={{
-            ...defaultStyles,
-            backgroundColor: '#1E1714',
-            color: '#F6F2E9',
-            borderRadius: '8px',
-            padding: '8px 10px',
-            fontSize: '12px',
-            border: '1px solid rgba(246, 242, 233, 0.2)',
-            boxShadow: '0 8px 24px rgba(30, 23, 20, 0.25)',
-          }}
-        >
-          <div className="font-tabular font-semibold">{tooltipData.label}</div>
-          <div className="font-tabular mt-1 text-xs">
-            Loss: {formatMyr(tooltipData.totalMyr)} · {formatKg(tooltipData.totalKg)}
-          </div>
-          <div className="text-[11px] text-marble/80">
-            {tooltipData.entries} logged {tooltipData.entries === 1 ? 'entry' : 'entries'}
-          </div>
-        </TooltipWithBounds>
-      )}
-    </div>
+        <AxisLeft
+          scale={yScale}
+          numTicks={5}
+          tickFormat={(v) =>
+            metric === 'myr' ? `RM ${Number(v).toFixed(0)}` : `${Number(v).toFixed(1)}`
+          }
+          stroke="#475156"
+          tickStroke="#475156"
+          tickLabelProps={() => ({
+            fill: '#475156',
+            fontSize: 11,
+            fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+            textAnchor: 'end',
+            dx: -4,
+            dy: 3,
+            'data-chart-tick': 'true',
+          })}
+        />
+      </Group>
+    </svg>
   );
 }
 
@@ -201,6 +173,15 @@ export function WasteBarChart({
   metric = 'myr',
   height = 260,
 }: WasteBarChartProps) {
+  const {
+    tooltipData,
+    tooltipLeft,
+    tooltipTop,
+    tooltipOpen,
+    showTooltip,
+    hideTooltip,
+  } = useTooltip<DailyWasteBucket>();
+
   const buckets = useMemo(() => {
     const grouped = new Map<string, DailyWasteBucket>();
     for (const row of logs) {
@@ -252,16 +233,51 @@ export function WasteBarChart({
         </div>
       </div>
 
-      <ParentSize debounceTime={0}>
-        {({ width }) => (
-          <WasteBarChartInner
-            width={width > 0 ? width : 640}
-            height={height}
-            buckets={buckets}
-            metric={metric}
-          />
+      <div
+        className="relative w-full select-none"
+        style={{ height: `${height}px` }}
+        data-testid="waste-bar-chart-container"
+      >
+        <ParentSize debounceTime={0}>
+          {({ width, height: measuredHeight }) => (
+            <WasteBarChartInner
+              width={width > 0 ? width : 640}
+              height={measuredHeight > 0 ? measuredHeight : height}
+              buckets={buckets}
+              metric={metric}
+              showTooltip={showTooltip}
+              hideTooltip={hideTooltip}
+            />
+          )}
+        </ParentSize>
+
+        {tooltipOpen && tooltipData && (
+          <TooltipWithBounds
+            left={tooltipLeft}
+            top={tooltipTop}
+            style={{
+              ...defaultStyles,
+              backgroundColor: '#1E1714',
+              color: '#F6F2E9',
+              borderRadius: '8px',
+              padding: '8px 10px',
+              fontSize: '12px',
+              border: '1px solid rgba(246, 242, 233, 0.2)',
+              boxShadow: '0 8px 24px rgba(30, 23, 20, 0.25)',
+              zIndex: 30,
+              pointerEvents: 'none',
+            }}
+          >
+            <div className="font-tabular font-semibold">{tooltipData.label}</div>
+            <div className="font-tabular mt-1 text-xs">
+              Loss: {formatMyr(tooltipData.totalMyr)} · {formatKg(tooltipData.totalKg)}
+            </div>
+            <div className="text-[11px] text-marble/80">
+              {tooltipData.entries} logged {tooltipData.entries === 1 ? 'entry' : 'entries'}
+            </div>
+          </TooltipWithBounds>
         )}
-      </ParentSize>
+      </div>
     </div>
   );
 }

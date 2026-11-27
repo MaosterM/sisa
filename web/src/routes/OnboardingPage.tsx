@@ -31,6 +31,7 @@ import { generateSample90DayCsv } from '@/data/fixtures';
 import {
   CSV_FIELD_LABELS,
   evaluateCsvDataQuality,
+  normalizeCsvHeaders,
   parseCsvText,
   REQUIRED_CSV_FIELDS,
   suggestColumnMapping,
@@ -104,7 +105,9 @@ export function OnboardingPage() {
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(
     persisted.uploadedFileName ?? null,
   );
-  const [csvHeaders, setCsvHeaders] = useState<string[]>(persisted.csvHeaders ?? []);
+  const [csvHeaders, setCsvHeaders] = useState<string[]>(() =>
+    normalizeCsvHeaders(persisted.csvHeaders ?? []),
+  );
   const [csvRows, setCsvRows] = useState<string[][]>(persisted.csvPreviewRows ?? []);
   const [columnMapping, setColumnMapping] = useState<Record<string, string>>(
     persisted.columnMapping,
@@ -509,8 +512,8 @@ export function OnboardingPage() {
                               <SelectItem value={UNMAPPED_SENTINEL}>
                                 -- Unmapped --
                               </SelectItem>
-                              {csvHeaders.map((header) => (
-                                <SelectItem key={header} value={header}>
+                              {csvHeaders.map((header, idx) => (
+                                <SelectItem key={`${idx}-${header}`} value={header}>
                                   {header}
                                 </SelectItem>
                               ))}
@@ -534,8 +537,8 @@ export function OnboardingPage() {
                     <table className="w-full border-collapse text-left text-xs">
                       <thead className="bg-marble text-pass">
                         <tr>
-                          {csvHeaders.map((h) => (
-                            <th key={h} className="border-b border-kopi/15 px-3 py-2 font-semibold">
+                          {csvHeaders.map((h, idx) => (
+                            <th key={`${idx}-${h}`} className="border-b border-kopi/15 px-3 py-2 font-semibold">
                               {h}
                             </th>
                           ))}

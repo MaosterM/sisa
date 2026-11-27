@@ -42,6 +42,35 @@ export interface ParsedCsvData {
 }
 
 /**
+ * Preserves positional column indices for blank headers (e.g. "Column 2") and
+ * disambiguates duplicate raw CSV header names (e.g. "price", "price (2)").
+ */
+export function normalizeCsvHeaders(rawHeaders: string[]): string[] {
+  const trimmed = rawHeaders.map((h) => h.trim());
+  if (trimmed.length === 0 || trimmed.every((h) => h.length === 0)) {
+    return [];
+  }
+
+  const used = new Set<string>();
+  return trimmed.map((cell, idx) => {
+    const base = cell.length > 0 ? cell : `Column ${idx + 1}`;
+    if (!used.has(base)) {
+      used.add(base);
+      return base;
+    }
+
+    let suffix = 2;
+    let candidate = `${base} (${suffix})`;
+    while (used.has(candidate)) {
+      suffix++;
+      candidate = `${base} (${suffix})`;
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
+/**
  * Zero-dependency RFC-4180 CSV parser handling BOM, CRLF/LF/CR, quoted fields,
  * embedded commas, and escaped double quotes ("").
  */
@@ -101,7 +130,7 @@ export function parseCsvText(rawText: string): ParsedCsvData {
     return { headers: [], rows: [] };
   }
 
-  const headers = records[0].map((h) => h.trim()).filter((h) => h.length > 0);
+  const headers = normalizeCsvHeaders(records[0]);
   if (headers.length === 0) {
     return { headers: [], rows: [] };
   }
@@ -345,7 +374,11 @@ export function evaluateCsvDataQuality(
   const missingFields: CanonicalCsvField[] = [];
   const assignedColumns: string[] = [];
   const headerIndexMap = new Map<string, number>();
-  headers.forEach((h, idx) => headerIndexMap.set(h, idx));
+  headers.forEach((h, idx) => {
+    if (!headerIndexMap.has(h)) {
+      headerIndexMap.set(h, idx);
+    }
+  });
 
   for (const field of REQUIRED_CSV_FIELDS) {
     const colName = (columnMapping[field] ?? '').trim();

@@ -36,6 +36,9 @@ describe('Route 6 — /forecasts Explorer & ForecastGrid', () => {
     expect(
       await screen.findByRole('heading', { name: /HQ Forecast Explorer/i }),
     ).toBeInTheDocument();
+    expect(screen.getByTestId('quantile-fan-chart-container')).toHaveStyle({
+      height: '340px',
+    });
     expect(screen.getByTestId('quantile-fan-chart-svg')).toBeInTheDocument();
     expect(screen.getByTestId('forecast-cr-value')).toHaveTextContent('0.6857');
     expect(screen.getByText(/Showing 168 virtualised hourly rows/i)).toBeInTheDocument();

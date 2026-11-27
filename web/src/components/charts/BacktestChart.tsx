@@ -23,21 +23,24 @@ function BacktestChartInner({
   height,
   folds,
   metric,
+  tooltipData,
+  tooltipOpen,
+  showTooltip,
+  hideTooltip,
 }: {
   width: number;
   height: number;
   folds: BacktestFoldResult[];
   metric: 'wape' | 'pinball';
+  tooltipData?: BacktestFoldResult;
+  tooltipOpen: boolean;
+  showTooltip: (args: {
+    tooltipData?: BacktestFoldResult;
+    tooltipLeft?: number;
+    tooltipTop?: number;
+  }) => void;
+  hideTooltip: () => void;
 }) {
-  const {
-    tooltipData,
-    tooltipLeft,
-    tooltipTop,
-    tooltipOpen,
-    showTooltip,
-    hideTooltip,
-  } = useTooltip<BacktestFoldResult>();
-
   const innerWidth = Math.max(width - MARGIN.left - MARGIN.right, 160);
   const innerHeight = Math.max(height - MARGIN.top - MARGIN.bottom, 120);
 
@@ -106,152 +109,119 @@ function BacktestChartInner({
   );
 
   return (
-    <div className="relative w-full">
-      <svg
-        width={width}
-        height={height}
-        role="img"
-        aria-label={`8-fold rolling-origin backtest ${metric === 'wape' ? 'WAPE percentage' : 'Pinball loss'}`}
-        data-testid="backtest-chart-svg"
-        className="block overflow-visible"
-      >
-        <Group left={MARGIN.left} top={MARGIN.top}>
-          <GridRows
-            scale={yScale}
-            width={innerWidth}
+    <svg
+      width={width}
+      height={height}
+      role="img"
+      aria-label={`8-fold rolling-origin backtest ${metric === 'wape' ? 'WAPE percentage' : 'Pinball loss'}`}
+      data-testid="backtest-chart-svg"
+      className="block overflow-visible"
+    >
+      <Group left={MARGIN.left} top={MARGIN.top}>
+        <GridRows
+          scale={yScale}
+          width={innerWidth}
+          stroke="#1E1714"
+          strokeOpacity={0.12}
+          strokeDasharray="2 3"
+        />
+
+        <LinePath
+          data={folds}
+          x={(d) => xScale(`F${d.fold}`) ?? 0}
+          y={(d) => yScale(getNaive(d))}
+          curve={curveMonotoneX}
+          stroke="#475156"
+          strokeWidth={1.75}
+          strokeDasharray="5 4"
+        />
+
+        <LinePath
+          data={folds}
+          x={(d) => xScale(`F${d.fold}`) ?? 0}
+          y={(d) => yScale(getEts(d))}
+          curve={curveMonotoneX}
+          stroke="#1E1714"
+          strokeWidth={1.75}
+          strokeDasharray="2 3"
+        />
+
+        <LinePath
+          data={folds}
+          x={(d) => xScale(`F${d.fold}`) ?? 0}
+          y={(d) => yScale(getLgbm(d))}
+          curve={curveMonotoneX}
+          stroke="#195A3C"
+          strokeWidth={2.75}
+        />
+
+        {folds.map((f) => (
+          <circle
+            key={f.fold}
+            cx={xScale(`F${f.fold}`) ?? 0}
+            cy={yScale(getLgbm(f))}
+            r={3.5}
+            fill="#195A3C"
+            stroke="#FFFFFF"
+            strokeWidth={1.2}
+          />
+        ))}
+
+        {tooltipOpen && tooltipData && (
+          <Line
+            from={{ x: xScale(`F${tooltipData.fold}`) ?? 0, y: 0 }}
+            to={{ x: xScale(`F${tooltipData.fold}`) ?? 0, y: innerHeight }}
             stroke="#1E1714"
-            strokeOpacity={0.12}
-            strokeDasharray="2 3"
+            strokeOpacity={0.35}
+            strokeDasharray="3 3"
+            pointerEvents="none"
           />
+        )}
 
-          <LinePath
-            data={folds}
-            x={(d) => xScale(`F${d.fold}`) ?? 0}
-            y={(d) => yScale(getNaive(d))}
-            curve={curveMonotoneX}
-            stroke="#475156"
-            strokeWidth={1.75}
-            strokeDasharray="5 4"
-          />
+        <AxisBottom
+          top={innerHeight}
+          scale={xScale}
+          stroke="#475156"
+          tickStroke="#475156"
+          tickLabelProps={() => ({
+            fill: '#475156',
+            fontSize: 11,
+            fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+            textAnchor: 'middle',
+            'data-chart-tick': 'true',
+          })}
+        />
 
-          <LinePath
-            data={folds}
-            x={(d) => xScale(`F${d.fold}`) ?? 0}
-            y={(d) => yScale(getEts(d))}
-            curve={curveMonotoneX}
-            stroke="#1E1714"
-            strokeWidth={1.75}
-            strokeDasharray="2 3"
-          />
+        <AxisLeft
+          scale={yScale}
+          numTicks={5}
+          tickFormat={(v) =>
+            metric === 'wape' ? `${Number(v).toFixed(0)}%` : Number(v).toFixed(2)
+          }
+          stroke="#475156"
+          tickStroke="#475156"
+          tickLabelProps={() => ({
+            fill: '#475156',
+            fontSize: 11,
+            fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+            textAnchor: 'end',
+            dx: -4,
+            dy: 3,
+            'data-chart-tick': 'true',
+          })}
+        />
 
-          <LinePath
-            data={folds}
-            x={(d) => xScale(`F${d.fold}`) ?? 0}
-            y={(d) => yScale(getLgbm(d))}
-            curve={curveMonotoneX}
-            stroke="#195A3C"
-            strokeWidth={2.75}
-          />
-
-          {folds.map((f) => (
-            <circle
-              key={f.fold}
-              cx={xScale(`F${f.fold}`) ?? 0}
-              cy={yScale(getLgbm(f))}
-              r={3.5}
-              fill="#195A3C"
-              stroke="#FFFFFF"
-              strokeWidth={1.2}
-            />
-          ))}
-
-          {tooltipOpen && tooltipData && (
-            <Line
-              from={{ x: xScale(`F${tooltipData.fold}`) ?? 0, y: 0 }}
-              to={{ x: xScale(`F${tooltipData.fold}`) ?? 0, y: innerHeight }}
-              stroke="#1E1714"
-              strokeOpacity={0.35}
-              strokeDasharray="3 3"
-              pointerEvents="none"
-            />
-          )}
-
-          <AxisBottom
-            top={innerHeight}
-            scale={xScale}
-            stroke="#475156"
-            tickStroke="#475156"
-            tickLabelProps={() => ({
-              fill: '#475156',
-              fontSize: 11,
-              fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-              textAnchor: 'middle',
-              'data-chart-tick': 'true',
-            })}
-          />
-
-          <AxisLeft
-            scale={yScale}
-            numTicks={5}
-            tickFormat={(v) =>
-              metric === 'wape' ? `${Number(v).toFixed(0)}%` : Number(v).toFixed(2)
-            }
-            stroke="#475156"
-            tickStroke="#475156"
-            tickLabelProps={() => ({
-              fill: '#475156',
-              fontSize: 11,
-              fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-              textAnchor: 'end',
-              dx: -4,
-              dy: 3,
-              'data-chart-tick': 'true',
-            })}
-          />
-
-          <rect
-            x={0}
-            y={0}
-            width={innerWidth}
-            height={innerHeight}
-            fill="transparent"
-            onMouseMove={handlePointerMove}
-            onMouseLeave={hideTooltip}
-          />
-        </Group>
-      </svg>
-
-      {tooltipOpen && tooltipData && (
-        <TooltipWithBounds
-          left={tooltipLeft}
-          top={tooltipTop}
-          style={{
-            ...defaultStyles,
-            backgroundColor: '#1E1714',
-            color: '#F6F2E9',
-            borderRadius: '8px',
-            padding: '8px 10px',
-            fontSize: '12px',
-            border: '1px solid rgba(246, 242, 233, 0.2)',
-          }}
-        >
-          <div className="font-tabular font-semibold">
-            Fold {tooltipData.fold} · {tooltipData.foldOriginDate}
-          </div>
-          <div className="font-tabular mt-1 space-y-0.5 text-xs">
-            <div className="text-amber">
-              LightGBM: {metric === 'wape' ? `${(tooltipData.lgbmWape * 100).toFixed(1)}%` : tooltipData.lgbmPinball.toFixed(2)}
-            </div>
-            <div>
-              AutoETS: {metric === 'wape' ? `${(tooltipData.etsWape * 100).toFixed(1)}%` : tooltipData.etsPinball.toFixed(2)}
-            </div>
-            <div>
-              SeasonalNaive: {metric === 'wape' ? `${(tooltipData.seasonalNaiveWape * 100).toFixed(1)}%` : tooltipData.seasonalNaivePinball.toFixed(2)}
-            </div>
-          </div>
-        </TooltipWithBounds>
-      )}
-    </div>
+        <rect
+          x={0}
+          y={0}
+          width={innerWidth}
+          height={innerHeight}
+          fill="transparent"
+          onMouseMove={handlePointerMove}
+          onMouseLeave={hideTooltip}
+        />
+      </Group>
+    </svg>
   );
 }
 
@@ -260,6 +230,15 @@ export function BacktestChart({
   metric = 'wape',
   height = 270,
 }: BacktestChartProps) {
+  const {
+    tooltipData,
+    tooltipLeft,
+    tooltipTop,
+    tooltipOpen,
+    showTooltip,
+    hideTooltip,
+  } = useTooltip<BacktestFoldResult>();
+
   if (folds.length === 0) {
     return (
       <div className="flex h-48 items-center justify-center rounded-xl border border-kopi/15 bg-porcelain p-6 text-sm text-pass">
@@ -292,16 +271,59 @@ export function BacktestChart({
         </div>
       </div>
 
-      <ParentSize debounceTime={0}>
-        {({ width }) => (
-          <BacktestChartInner
-            width={width > 0 ? width : 580}
-            height={height}
-            folds={folds}
-            metric={metric}
-          />
+      <div
+        className="relative w-full select-none"
+        style={{ height: `${height}px` }}
+        data-testid="backtest-chart-container"
+      >
+        <ParentSize debounceTime={0}>
+          {({ width, height: measuredHeight }) => (
+            <BacktestChartInner
+              width={width > 0 ? width : 580}
+              height={measuredHeight > 0 ? measuredHeight : height}
+              folds={folds}
+              metric={metric}
+              tooltipData={tooltipData}
+              tooltipOpen={tooltipOpen}
+              showTooltip={showTooltip}
+              hideTooltip={hideTooltip}
+            />
+          )}
+        </ParentSize>
+
+        {tooltipOpen && tooltipData && (
+          <TooltipWithBounds
+            left={tooltipLeft}
+            top={tooltipTop}
+            style={{
+              ...defaultStyles,
+              backgroundColor: '#1E1714',
+              color: '#F6F2E9',
+              borderRadius: '8px',
+              padding: '8px 10px',
+              fontSize: '12px',
+              border: '1px solid rgba(246, 242, 233, 0.2)',
+              zIndex: 30,
+              pointerEvents: 'none',
+            }}
+          >
+            <div className="font-tabular font-semibold">
+              Fold {tooltipData.fold} · {tooltipData.foldOriginDate}
+            </div>
+            <div className="font-tabular mt-1 space-y-0.5 text-xs">
+              <div className="text-amber">
+                LightGBM: {metric === 'wape' ? `${(tooltipData.lgbmWape * 100).toFixed(1)}%` : tooltipData.lgbmPinball.toFixed(2)}
+              </div>
+              <div>
+                AutoETS: {metric === 'wape' ? `${(tooltipData.etsWape * 100).toFixed(1)}%` : tooltipData.etsPinball.toFixed(2)}
+              </div>
+              <div>
+                SeasonalNaive: {metric === 'wape' ? `${(tooltipData.seasonalNaiveWape * 100).toFixed(1)}%` : tooltipData.seasonalNaivePinball.toFixed(2)}
+              </div>
+            </div>
+          </TooltipWithBounds>
         )}
-      </ParentSize>
+      </div>
     </div>
   );
 }

@@ -39,6 +39,9 @@ describe('Route 7 — /waste 10-Second Entry, WasteBarChart & WasteGrid', () => 
     expect(screen.getByTestId('waste-total-kg')).toHaveTextContent('4.38 kg');
     expect(screen.getByTestId('waste-entry-count')).toHaveTextContent('4');
 
+    expect(screen.getByTestId('waste-bar-chart-container')).toHaveStyle({
+      height: '260px',
+    });
     const chartSvg = screen.getByTestId('waste-bar-chart-svg');
     expect(chartSvg).toBeInTheDocument();
     for (const rect of chartSvg.querySelectorAll('rect')) {

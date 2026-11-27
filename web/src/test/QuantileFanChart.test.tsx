@@ -1,24 +1,37 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { QuantileFanChart } from '@/components/charts/QuantileFanChart';
 import { LANDING_SAMPLE_FORECAST } from '@/data/fixtures';
 import type { HourlyForecastPoint } from '@/types/domain';
 
 describe('QuantileFanChart (@visx/v4 primitives)', () => {
-  it('renders P10-P90 fan band, P50/actual paths, Q* diamond, axis ticks, and zero NaN paths', () => {
+  it('renders P10-P90 fan band, P50/actual paths, Q* diamond, axis ticks, explicit ParentSize height wrapper, and zero NaN paths', () => {
     const { container } = render(
       <QuantileFanChart
         data={LANDING_SAMPLE_FORECAST}
         showActual
         showNewsvendorQ
+        height={320}
         subtitle="Bangsar Kopitiam (BGS-01) · Pastry Counter"
         title="Curry Puff (Karipap) — Forecast vs Actual"
         unitLabel="pcs"
       />,
     );
 
+    const wrapper = screen.getByTestId('quantile-fan-chart-container');
+    expect(wrapper).toHaveStyle({ height: '320px' });
+
     const svg = screen.getByTestId('quantile-fan-chart-svg');
     expect(svg).toBeInTheDocument();
+
+    // Verify TooltipWithBounds renders outside ParentSize's overflow:hidden container on hover
+    const hitRect = svg.querySelector('rect[fill="transparent"]');
+    expect(hitRect).not.toBeNull();
+    fireEvent.pointerMove(hitRect!, { clientX: 200, clientY: 120 });
+    const tooltipText = screen.getByText(/P50 Median:/i);
+    expect(tooltipText).toBeInTheDocument();
+    expect(wrapper.contains(tooltipText)).toBe(true);
+    expect(svg.parentElement?.contains(tooltipText)).toBe(false);
 
     const paths = container.querySelectorAll('svg path');
     expect(paths.length).toBeGreaterThanOrEqual(4);

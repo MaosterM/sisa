@@ -24,21 +24,20 @@ function DriftChartInner({
   height,
   points,
   mode,
+  showTooltip,
+  hideTooltip,
 }: {
   width: number;
   height: number;
   points: DriftPoint[];
   mode: 'bias' | 'coverage' | 'psi';
+  showTooltip: (args: {
+    tooltipData?: DriftPoint;
+    tooltipLeft?: number;
+    tooltipTop?: number;
+  }) => void;
+  hideTooltip: () => void;
 }) {
-  const {
-    tooltipData,
-    tooltipLeft,
-    tooltipTop,
-    tooltipOpen,
-    showTooltip,
-    hideTooltip,
-  } = useTooltip<DriftPoint>();
-
   const innerWidth = Math.max(width - MARGIN.left - MARGIN.right, 160);
   const innerHeight = Math.max(height - MARGIN.top - MARGIN.bottom, 120);
 
@@ -115,149 +114,122 @@ function DriftChartInner({
   );
 
   return (
-    <div className="relative w-full">
-      <svg
-        width={width}
-        height={height}
-        role="img"
-        aria-label={`Model stability and drift chart (${mode})`}
-        data-testid="drift-chart-svg"
-        className="block overflow-visible"
-      >
-        <Group left={MARGIN.left} top={MARGIN.top}>
-          <GridRows
-            scale={yScale}
-            width={innerWidth}
-            stroke="#1E1714"
-            strokeOpacity={0.12}
-            strokeDasharray="2 3"
-          />
+    <svg
+      width={width}
+      height={height}
+      role="img"
+      aria-label={`Model stability and drift chart (${mode})`}
+      data-testid="drift-chart-svg"
+      className="block overflow-visible"
+    >
+      <Group left={MARGIN.left} top={MARGIN.top}>
+        <GridRows
+          scale={yScale}
+          width={innerWidth}
+          stroke="#1E1714"
+          strokeOpacity={0.12}
+          strokeDasharray="2 3"
+        />
 
-          <AreaClosed<DriftPoint>
-            data={points}
-            x={(d) => xScale(`F${d.fold}`) ?? 0}
-            y0={() => yScale(bandLow)}
-            y1={() => yScale(bandHigh)}
-            yScale={yScale}
-            fill="#195A3C"
-            fillOpacity={0.14}
-          />
+        <AreaClosed<DriftPoint>
+          data={points}
+          x={(d) => xScale(`F${d.fold}`) ?? 0}
+          y0={() => yScale(bandLow)}
+          y1={() => yScale(bandHigh)}
+          yScale={yScale}
+          fill="#195A3C"
+          fillOpacity={0.14}
+        />
 
-          {mode === 'psi' && (
-            <Line
-              from={{ x: 0, y: yScale(0.25) }}
-              to={{ x: innerWidth, y: yScale(0.25) }}
-              stroke="#B4361E"
-              strokeWidth={1.5}
-              strokeDasharray="5 4"
+        {mode === 'psi' && (
+          <Line
+            from={{ x: 0, y: yScale(0.25) }}
+            to={{ x: innerWidth, y: yScale(0.25) }}
+            stroke="#B4361E"
+            strokeWidth={1.5}
+            strokeDasharray="5 4"
+          />
+        )}
+
+        {mode === 'bias' && (
+          <Line
+            from={{ x: 0, y: yScale(0) }}
+            to={{ x: innerWidth, y: yScale(0) }}
+            stroke="#475156"
+            strokeWidth={1}
+            strokeDasharray="3 3"
+          />
+        )}
+
+        <LinePath
+          data={points}
+          x={(d) => xScale(`F${d.fold}`) ?? 0}
+          y={(d) => yScale(getValue(d))}
+          curve={curveMonotoneX}
+          stroke="#195A3C"
+          strokeWidth={2.5}
+        />
+
+        {points.map((pt) => {
+          const val = getValue(pt);
+          const outOfGate = val < bandLow || val > bandHigh;
+          return (
+            <circle
+              key={pt.fold}
+              cx={xScale(`F${pt.fold}`) ?? 0}
+              cy={yScale(val)}
+              r={4}
+              fill={outOfGate ? '#B4361E' : '#195A3C'}
+              stroke="#FFFFFF"
+              strokeWidth={1.2}
             />
-          )}
+          );
+        })}
 
-          {mode === 'bias' && (
-            <Line
-              from={{ x: 0, y: yScale(0) }}
-              to={{ x: innerWidth, y: yScale(0) }}
-              stroke="#475156"
-              strokeWidth={1}
-              strokeDasharray="3 3"
-            />
-          )}
-
-          <LinePath
-            data={points}
-            x={(d) => xScale(`F${d.fold}`) ?? 0}
-            y={(d) => yScale(getValue(d))}
-            curve={curveMonotoneX}
-            stroke="#195A3C"
-            strokeWidth={2.5}
-          />
-
-          {points.map((pt) => {
-            const val = getValue(pt);
-            const outOfGate = val < bandLow || val > bandHigh;
-            return (
-              <circle
-                key={pt.fold}
-                cx={xScale(`F${pt.fold}`) ?? 0}
-                cy={yScale(val)}
-                r={4}
-                fill={outOfGate ? '#B4361E' : '#195A3C'}
-                stroke="#FFFFFF"
-                strokeWidth={1.2}
-              />
-            );
+        <AxisBottom
+          top={innerHeight}
+          scale={xScale}
+          stroke="#475156"
+          tickStroke="#475156"
+          tickLabelProps={() => ({
+            fill: '#475156',
+            fontSize: 11,
+            fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+            textAnchor: 'middle',
+            'data-chart-tick': 'true',
           })}
+        />
 
-          <AxisBottom
-            top={innerHeight}
-            scale={xScale}
-            stroke="#475156"
-            tickStroke="#475156"
-            tickLabelProps={() => ({
-              fill: '#475156',
-              fontSize: 11,
-              fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-              textAnchor: 'middle',
-              'data-chart-tick': 'true',
-            })}
-          />
+        <AxisLeft
+          scale={yScale}
+          numTicks={5}
+          tickFormat={(v) =>
+            mode === 'psi' ? Number(v).toFixed(2) : `${Number(v).toFixed(0)}%`
+          }
+          stroke="#475156"
+          tickStroke="#475156"
+          tickLabelProps={() => ({
+            fill: '#475156',
+            fontSize: 11,
+            fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+            textAnchor: 'end',
+            dx: -4,
+            dy: 3,
+            'data-chart-tick': 'true',
+          })}
+        />
 
-          <AxisLeft
-            scale={yScale}
-            numTicks={5}
-            tickFormat={(v) =>
-              mode === 'psi' ? Number(v).toFixed(2) : `${Number(v).toFixed(0)}%`
-            }
-            stroke="#475156"
-            tickStroke="#475156"
-            tickLabelProps={() => ({
-              fill: '#475156',
-              fontSize: 11,
-              fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-              textAnchor: 'end',
-              dx: -4,
-              dy: 3,
-              'data-chart-tick': 'true',
-            })}
-          />
-
-          <rect
-            x={0}
-            y={0}
-            width={innerWidth}
-            height={innerHeight}
-            fill="transparent"
-            onMouseMove={handlePointerMove}
-            onMouseLeave={hideTooltip}
-          />
-        </Group>
-      </svg>
-
-      {tooltipOpen && tooltipData && (
-        <TooltipWithBounds
-          left={tooltipLeft}
-          top={tooltipTop}
-          style={{
-            ...defaultStyles,
-            backgroundColor: '#1E1714',
-            color: '#F6F2E9',
-            borderRadius: '8px',
-            padding: '8px 10px',
-            fontSize: '12px',
-            border: '1px solid rgba(246, 242, 233, 0.2)',
-          }}
-        >
-          <div className="font-tabular font-semibold">
-            Fold {tooltipData.fold} · {tooltipData.foldOriginDate}
-          </div>
-          <div className="font-tabular mt-1 space-y-0.5 text-xs">
-            <div>Bias: +{(tooltipData.bias * 100).toFixed(1)}%</div>
-            <div>80% Coverage: {(tooltipData.coverage80 * 100).toFixed(1)}%</div>
-            <div>Feature PSI: {tooltipData.psi.toFixed(3)}</div>
-          </div>
-        </TooltipWithBounds>
-      )}
-    </div>
+        <rect
+          x={0}
+          y={0}
+          width={innerWidth}
+          height={innerHeight}
+          fill="transparent"
+          onMouseMove={handlePointerMove}
+          onMouseLeave={hideTooltip}
+        />
+      </Group>
+    </svg>
   );
 }
 
@@ -267,6 +239,15 @@ export function DriftChart({
   mode = 'bias',
   height = 270,
 }: DriftChartProps) {
+  const {
+    tooltipData,
+    tooltipLeft,
+    tooltipTop,
+    tooltipOpen,
+    showTooltip,
+    hideTooltip,
+  } = useTooltip<DriftPoint>();
+
   const points: DriftPoint[] = useMemo(() => {
     if (driftPoints && driftPoints.length > 0) return driftPoints;
     return folds.map((f, idx) => ({
@@ -311,16 +292,51 @@ export function DriftChart({
         </div>
       </div>
 
-      <ParentSize debounceTime={0}>
-        {({ width }) => (
-          <DriftChartInner
-            width={width > 0 ? width : 580}
-            height={height}
-            points={points}
-            mode={mode}
-          />
+      <div
+        className="relative w-full select-none"
+        style={{ height: `${height}px` }}
+        data-testid="drift-chart-container"
+      >
+        <ParentSize debounceTime={0}>
+          {({ width, height: measuredHeight }) => (
+            <DriftChartInner
+              width={width > 0 ? width : 580}
+              height={measuredHeight > 0 ? measuredHeight : height}
+              points={points}
+              mode={mode}
+              showTooltip={showTooltip}
+              hideTooltip={hideTooltip}
+            />
+          )}
+        </ParentSize>
+
+        {tooltipOpen && tooltipData && (
+          <TooltipWithBounds
+            left={tooltipLeft}
+            top={tooltipTop}
+            style={{
+              ...defaultStyles,
+              backgroundColor: '#1E1714',
+              color: '#F6F2E9',
+              borderRadius: '8px',
+              padding: '8px 10px',
+              fontSize: '12px',
+              border: '1px solid rgba(246, 242, 233, 0.2)',
+              zIndex: 30,
+              pointerEvents: 'none',
+            }}
+          >
+            <div className="font-tabular font-semibold">
+              Fold {tooltipData.fold} · {tooltipData.foldOriginDate}
+            </div>
+            <div className="font-tabular mt-1 space-y-0.5 text-xs">
+              <div>Bias: +{(tooltipData.bias * 100).toFixed(1)}%</div>
+              <div>80% Coverage: {(tooltipData.coverage80 * 100).toFixed(1)}%</div>
+              <div>Feature PSI: {tooltipData.psi.toFixed(3)}</div>
+            </div>
+          </TooltipWithBounds>
         )}
-      </ParentSize>
+      </div>
     </div>
   );
 }
