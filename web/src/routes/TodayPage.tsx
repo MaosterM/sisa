@@ -7,6 +7,8 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Search,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -14,6 +16,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 import { Progress } from '@/components/ui/progress';
 import {
   Select,
@@ -59,6 +62,7 @@ export function TodayPage() {
   const syncNowMutation = useSyncTodayNowMutation();
 
   const [selectedStation, setSelectedStation] = useState<string>('ALL');
+  const [searchQuery, setSearchQuery] = useState<string>('');
 
   const activeOutlet =
     settings.outlets.find((o) => o.outletId === activeOutletId) ?? settings.outlets[0];
@@ -82,9 +86,23 @@ export function TodayPage() {
   }, [tasks]);
 
   const filteredTasks = useMemo(() => {
-    if (selectedStation === 'ALL') return tasks;
-    return tasks.filter((t) => t.station === selectedStation);
-  }, [selectedStation, tasks]);
+    const normalizedQuery = searchQuery.trim().toLowerCase();
+    return tasks.filter((task) => {
+      if (selectedStation !== 'ALL' && task.station !== selectedStation) {
+        return false;
+      }
+      if (!normalizedQuery) return true;
+      const itemMeta = itemById.get(task.itemId);
+      const haystacks = [
+        task.itemName,
+        task.station,
+        itemMeta?.skuCode ?? '',
+        ...(itemMeta?.posAliases ?? []),
+        ...task.drivers,
+      ];
+      return haystacks.some((value) => value.toLowerCase().includes(normalizedQuery));
+    });
+  }, [itemById, searchQuery, selectedStation, tasks]);
 
   const groupedByHour = useMemo(() => {
     const groups = new Map<number, PrepTask[]>();
@@ -295,6 +313,23 @@ export function TodayPage() {
         </Card>
       </div>
 
+      {/* Search / Filter Prep Tasks (>= 48px height, zero horizontal overflow) */}
+      <div className="relative min-w-0">
+        <Search
+          className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-pass"
+          aria-hidden="true"
+        />
+        <Input
+          type="search"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          aria-label="Search or filter prep tasks"
+          placeholder="Search menu item, SKU, station, or driver..."
+          data-testid="today-search-input"
+          className="min-h-12 w-full pl-10 pr-4 text-sm sm:text-base"
+        />
+      </div>
+
       {/* Station Filter Tabs (all >= 48px high, gap-2 >= 8px) */}
       <Tabs value={selectedStation} onValueChange={setSelectedStation}>
         <TabsList className="w-full justify-start gap-2 overflow-x-auto p-2">
@@ -315,7 +350,38 @@ export function TodayPage() {
 
       {/* Station & Hour Grouped Prep List */}
       <div className="space-y-6">
-        {groupedByHour.map(([hour, hourTasks]) => (
+        {groupedByHour.length === 0 ? (
+          <Card
+            data-testid="today-empty-state"
+            className="border-kopi/20 bg-porcelain"
+          >
+            <CardContent className="flex flex-col items-start gap-4 p-6 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <h2 className="font-display text-lg font-bold text-kopi">
+                  No matching prep tasks
+                </h2>
+                <p className="text-sm text-pass">
+                  No prep tasks match the current search or station filter.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="touch"
+                className="min-h-12 min-w-12 px-5"
+                data-testid="reset-prep-filter-btn"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSelectedStation('ALL');
+                }}
+              >
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                <span>Reset Filter</span>
+              </Button>
+            </CardContent>
+          </Card>
+        ) : (
+          groupedByHour.map(([hour, hourTasks]) => (
           <section key={hour} className="space-y-3" aria-label={formatMytHour(hour)}>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-kopi/20 pb-2">
               <div className="flex items-center gap-2">
@@ -452,7 +518,8 @@ export function TodayPage() {
               })}
             </div>
           </section>
-        ))}
+          ))
+        )}
       </div>
     </div>
   );

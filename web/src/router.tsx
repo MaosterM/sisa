@@ -10,6 +10,7 @@ import { ForecastsPage } from '@/routes/ForecastsPage';
 import { HowItWorksPage } from '@/routes/HowItWorksPage';
 import { LandingPage } from '@/routes/LandingPage';
 import { ModelLabPage } from '@/routes/ModelLabPage';
+import { NotFoundPage } from '@/routes/NotFoundPage';
 import { OnboardingPage } from '@/routes/OnboardingPage';
 import { PricingPage } from '@/routes/PricingPage';
 import { SettingsPage } from '@/routes/SettingsPage';
@@ -18,6 +19,7 @@ import { WastePage } from '@/routes/WastePage';
 
 const rootRoute = createRootRoute({
   component: () => <Outlet />,
+  notFoundComponent: NotFoundPage,
 });
 
 const publicLayoutRoute = createRoute({
@@ -102,6 +104,7 @@ export function createSisaRouter() {
   return createRouter({
     routeTree,
     defaultPreload: 'intent',
+    defaultNotFoundComponent: NotFoundPage,
   });
 }
 

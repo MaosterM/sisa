@@ -76,4 +76,25 @@ describe('Public Pages (Routes 1-3)', () => {
     // 19 outlets * RM 149 = RM 2,831
     expect(screen.getByText('RM 2,831')).toBeInTheDocument();
   });
+
+  it('renders 404 NotFoundPage fallback on unknown route with / and /today recovery links', async () => {
+    const user = userEvent.setup();
+    renderRoute('/nonexistent-sisa-page');
+
+    expect(
+      await screen.findByRole('heading', { name: /Page not found \(404\)/i }),
+    ).toBeInTheDocument();
+
+    const homeLink = screen.getByRole('link', { name: /Back to Home \(\/\)/i });
+    const todayLink = screen.getByRole('link', { name: /Open \/today Prep List/i });
+    expect(homeLink).toHaveAttribute('href', '/');
+    expect(todayLink).toHaveAttribute('href', '/today');
+
+    await user.click(homeLink);
+    expect(
+      await screen.findByRole('heading', {
+        name: /Prep the exact Karipap & Kopi batch before 05:00 AM/i,
+      }),
+    ).toBeInTheDocument();
+  });
 });

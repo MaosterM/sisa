@@ -102,4 +102,36 @@ describe('Route 5 — /today Tablet Prep List & Offline Persistence', () => {
     expect(screen.getAllByText(/Curry Puff \(Karipap\)/i).length).toBeGreaterThan(0);
     expect(screen.queryByText(/Nasi Lemak Bungkus/i)).not.toBeInTheDocument();
   });
+
+  it('filters prep tasks via search input, renders empty-state fallback, and resets search + station via min-h-12 Reset Filter button', async () => {
+    const user = userEvent.setup();
+    renderTodayRoute();
+
+    const searchInput = await screen.findByTestId('today-search-input');
+    expect(searchInput.className).toMatch(/min-h-12/);
+
+    // Narrow to Karipap
+    await user.type(searchInput, 'Karipap');
+    expect(screen.getAllByText(/Curry Puff \(Karipap\)/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Nasi Lemak Bungkus/i)).not.toBeInTheDocument();
+
+    // Select a non-matching station + bogus search to verify both reset together
+    await user.click(screen.getByRole('tab', { name: /Kopi Bar/i }));
+    await user.clear(searchInput);
+    await user.type(searchInput, '__no_matching_prep_task__');
+
+    const emptyState = await screen.findByTestId('today-empty-state');
+    expect(emptyState).toHaveTextContent(/No matching prep tasks/i);
+
+    const resetBtn = screen.getByRole('button', { name: /Reset Filter/i });
+    expect(resetBtn.className).toMatch(/min-h-12/);
+    expect(resetBtn.className).toMatch(/min-w-12/);
+
+    await user.click(resetBtn);
+    expect(
+      await screen.findByTestId('prep-card-tsk_out_bangsar_01_itm_curry_puff_08'),
+    ).toBeVisible();
+    expect(screen.getAllByText(/Nasi Lemak Bungkus/i).length).toBeGreaterThan(0);
+    expect(searchInput).toHaveValue('');
+  });
 });
