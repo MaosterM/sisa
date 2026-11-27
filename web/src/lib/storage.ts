@@ -16,6 +16,41 @@ function isFiniteNumber(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val);
 }
 
+function isStringArray(val: unknown): val is string[] {
+  return Array.isArray(val) && val.every((item) => typeof item === 'string');
+}
+
+function isStringRecord(val: unknown): val is Record<string, string> {
+  return isPlainObject(val) && Object.values(val).every((v) => typeof v === 'string');
+}
+
+function isOptionalString(val: unknown): boolean {
+  return val === undefined || typeof val === 'string';
+}
+
+function isOptionalNullableString(val: unknown): boolean {
+  return val === undefined || val === null || typeof val === 'string';
+}
+
+function isOptionalFiniteNumber(val: unknown): boolean {
+  return val === undefined || isFiniteNumber(val);
+}
+
+function isValidOutletOverride(val: unknown): boolean {
+  if (!isPlainObject(val)) return false;
+  return (
+    isOptionalFiniteNumber(val.sellingPriceMyr) &&
+    isOptionalFiniteNumber(val.unitCostMyr) &&
+    isOptionalFiniteNumber(val.disposalCostMyr) &&
+    isOptionalFiniteNumber(val.salvageValueMyr) &&
+    isOptionalFiniteNumber(val.marginCuMyr) &&
+    isOptionalFiniteNumber(val.wasteCostCoMyr) &&
+    isOptionalFiniteNumber(val.criticalRatio) &&
+    isOptionalFiniteNumber(val.batchSize) &&
+    (val.isActive === undefined || typeof val.isActive === 'boolean')
+  );
+}
+
 function isValidOnboardingState(val: unknown): boolean {
   if (!isPlainObject(val)) return false;
   if (
@@ -25,23 +60,23 @@ function isValidOnboardingState(val: unknown): boolean {
   ) {
     return false;
   }
+  if (!isOptionalString(val.signedInEmail)) return false;
+  if (!isOptionalNullableString(val.signedInAtMyt)) return false;
   if (typeof val.chainName !== 'string') return false;
   if (val.connectionMode !== 'pos' && val.connectionMode !== 'csv') return false;
   if (typeof val.posProvider !== 'string') return false;
-  if (!isPlainObject(val.columnMapping)) return false;
+  if (!isOptionalString(val.posWebhookUrl)) return false;
+  if (!isOptionalNullableString(val.posConnectedAtMyt)) return false;
+  if (!isOptionalNullableString(val.uploadedFileName)) return false;
+  if (!isStringRecord(val.columnMapping)) return false;
+  if (!isOptionalNullableString(val.completedAtMyt)) return false;
 
-  if (
-    val.csvHeaders !== undefined &&
-    (!Array.isArray(val.csvHeaders) || !val.csvHeaders.every((h) => typeof h === 'string'))
-  ) {
+  if (val.csvHeaders !== undefined && !isStringArray(val.csvHeaders)) {
     return false;
   }
   if (
     val.csvPreviewRows !== undefined &&
-    (!Array.isArray(val.csvPreviewRows) ||
-      !val.csvPreviewRows.every(
-        (r) => Array.isArray(r) && r.every((c) => typeof c === 'string'),
-      ))
+    (!Array.isArray(val.csvPreviewRows) || !val.csvPreviewRows.every(isStringArray))
   ) {
     return false;
   }
@@ -54,10 +89,32 @@ function isValidOnboardingState(val: unknown): boolean {
       !isFiniteNumber(r.invalidRows) ||
       !isFiniteNumber(r.duplicateRows) ||
       !isFiniteNumber(r.dateSpanDays) ||
-      !Array.isArray(r.unmappedSkus) ||
-      !isPlainObject(r.columnMapping)
+      (r.timezoneAssumed !== 'Asia/Kuala_Lumpur' &&
+        r.timezoneAssumed !== 'naive_tz_assumed_myt') ||
+      !isStringArray(r.unmappedSkus) ||
+      !isStringRecord(r.columnMapping) ||
+      (r.posProvider !== undefined && typeof r.posProvider !== 'string') ||
+      (r.errors !== undefined && !isStringArray(r.errors)) ||
+      (r.warnings !== undefined && !isStringArray(r.warnings)) ||
+      (r.mappedOutlets !== undefined && !isStringArray(r.mappedOutlets)) ||
+      !isOptionalNullableString(r.minDateMyt) ||
+      !isOptionalNullableString(r.maxDateMyt) ||
+      !isOptionalFiniteNumber(r.totalUnitsSold) ||
+      !isOptionalFiniteNumber(r.totalRevenueMyr) ||
+      (r.isReadyToComplete !== undefined && typeof r.isReadyToComplete !== 'boolean')
     ) {
       return false;
+    }
+    if (r.invalidReasons !== undefined) {
+      if (
+        !isPlainObject(r.invalidReasons) ||
+        !isFiniteNumber(r.invalidReasons.badDates) ||
+        !isFiniteNumber(r.invalidReasons.badQuantities) ||
+        !isFiniteNumber(r.invalidReasons.badPrices) ||
+        !isFiniteNumber(r.invalidReasons.missingRequiredValues)
+      ) {
+        return false;
+      }
     }
   }
   return true;
@@ -77,8 +134,21 @@ function isValidPrepTask(val: unknown): boolean {
     isFiniteNumber(val.p50) &&
     isFiniteNumber(val.p90) &&
     isFiniteNumber(val.criticalRatio) &&
-    Array.isArray(val.drivers) &&
-    typeof val.status === 'string'
+    isStringArray(val.drivers) &&
+    (val.status === 'pending' || val.status === 'completed' || val.status === 'skipped') &&
+    (val.actualPreppedQty === null || isFiniteNumber(val.actualPreppedQty)) &&
+    isOptionalString(val.updatedAt) &&
+    isOptionalString(val.idempotencyKey)
+  );
+}
+
+function isValidPendingMutation(val: unknown): boolean {
+  if (!isPlainObject(val)) return false;
+  return (
+    typeof val.idempotencyKey === 'string' &&
+    typeof val.endpoint === 'string' &&
+    'payload' in val &&
+    typeof val.createdAtMyt === 'string'
   );
 }
 
@@ -90,6 +160,7 @@ function isValidTodayPrepState(val: unknown): boolean {
     typeof val.simulateFallback !== 'boolean' ||
     !isPlainObject(val.tasksByOutlet) ||
     !Array.isArray(val.pendingMutations) ||
+    !val.pendingMutations.every(isValidPendingMutation) ||
     typeof val.lastSyncedAtMyt !== 'string'
   ) {
     return false;
@@ -99,6 +170,14 @@ function isValidTodayPrepState(val: unknown): boolean {
   );
 }
 
+const VALID_WASTE_REASONS = new Set([
+  'end_of_day_unsold',
+  'burnt_spoiled',
+  'over_prepped',
+  'quality_reject',
+  'other',
+]);
+
 function isValidWasteLogsState(val: unknown): boolean {
   if (!Array.isArray(val)) return false;
   return val.every(
@@ -107,12 +186,19 @@ function isValidWasteLogsState(val: unknown): boolean {
       typeof e.wasteLogId === 'string' &&
       typeof e.outletId === 'string' &&
       typeof e.itemId === 'string' &&
+      isOptionalString(e.itemName) &&
+      isOptionalString(e.station) &&
       typeof e.businessDate === 'string' &&
       isFiniteNumber(e.kg) &&
       isFiniteNumber(e.qtyUnits) &&
+      isOptionalFiniteNumber(e.unitCostMyrSnapshot) &&
       isFiniteNumber(e.myrLoss) &&
       typeof e.reason === 'string' &&
-      typeof e.loggedAt === 'string',
+      VALID_WASTE_REASONS.has(e.reason) &&
+      isOptionalString(e.notes) &&
+      typeof e.loggedAt === 'string' &&
+      isOptionalString(e.loggedBy) &&
+      isOptionalString(e.idempotencyKey),
   );
 }
 
@@ -127,18 +213,43 @@ function isValidModelChampionState(val: unknown): boolean {
   ) {
     return false;
   }
+  const historyOk = val.promotedHistory.every(
+    (h) =>
+      isPlainObject(h) &&
+      typeof h.modelVersionId === 'string' &&
+      typeof h.promotedAtMyt === 'string' &&
+      typeof h.promotedBy === 'string',
+  );
+  if (!historyOk) return false;
+
   return val.versions.every(
     (m) =>
       isPlainObject(m) &&
       typeof m.modelVersionId === 'string' &&
+      typeof m.chainId === 'string' &&
       typeof m.name === 'string' &&
-      typeof m.algorithm === 'string' &&
+      (m.algorithm === 'seasonal_naive' ||
+        m.algorithm === 'ets' ||
+        m.algorithm === 'lgbm_quantile') &&
+      typeof m.mlflowRunId === 'string' &&
+      typeof m.artifactUri === 'string' &&
+      typeof m.featureSchemaVersion === 'string' &&
+      typeof m.trainedAt === 'string' &&
+      isPlainObject(m.backtestWindow) &&
+      typeof m.backtestWindow.startDate === 'string' &&
+      typeof m.backtestWindow.endDate === 'string' &&
+      isFiniteNumber(m.backtestWindow.folds) &&
       isFiniteNumber(m.wape) &&
       isFiniteNumber(m.bias) &&
       isFiniteNumber(m.pinballLoss) &&
       isPlainObject(m.metricsDetail) &&
+      isFiniteNumber(m.metricsDetail.pinballP10) &&
+      isFiniteNumber(m.metricsDetail.pinballP50) &&
+      isFiniteNumber(m.metricsDetail.pinballP90) &&
       isFiniteNumber(m.metricsDetail.coverage80) &&
-      typeof m.status === 'string',
+      (m.status === 'champion' || m.status === 'challenger' || m.status === 'archived') &&
+      (m.promotedAt === null || typeof m.promotedAt === 'string') &&
+      (m.promotedBy === null || typeof m.promotedBy === 'string'),
   );
 }
 
@@ -149,7 +260,8 @@ function isValidSettingsState(val: unknown): boolean {
     val.outlets.length === 0 ||
     !Array.isArray(val.items) ||
     val.items.length === 0 ||
-    !Array.isArray(val.teamMembers)
+    !Array.isArray(val.teamMembers) ||
+    typeof val.updatedAtMyt !== 'string'
   ) {
     return false;
   }
@@ -157,11 +269,25 @@ function isValidSettingsState(val: unknown): boolean {
     (o) =>
       isPlainObject(o) &&
       typeof o.outletId === 'string' &&
+      typeof o.chainId === 'string' &&
       typeof o.name === 'string' &&
       typeof o.code === 'string' &&
       typeof o.state === 'string' &&
-      typeof o.weekendPattern === 'string' &&
-      typeof o.schoolGroup === 'string',
+      (o.weekendPattern === 'SAT_SUN' || o.weekendPattern === 'FRI_SAT') &&
+      (o.schoolGroup === 'A' || o.schoolGroup === 'B') &&
+      typeof o.posProvider === 'string' &&
+      typeof o.isActive === 'boolean' &&
+      isStringArray(o.stations) &&
+      isPlainObject(o.operatingHours) &&
+      isFiniteNumber(o.operatingHours.openHour) &&
+      isFiniteNumber(o.operatingHours.closeHour) &&
+      typeof o.operatingHours.is24h === 'boolean' &&
+      (o.location === undefined ||
+        (isPlainObject(o.location) &&
+          isFiniteNumber(o.location.lat) &&
+          isFiniteNumber(o.location.lon) &&
+          typeof o.location.weatherGridId === 'string')) &&
+      typeof o.updatedAt === 'string',
   );
   if (!outletsOk) return false;
 
@@ -169,17 +295,27 @@ function isValidSettingsState(val: unknown): boolean {
     (it) =>
       isPlainObject(it) &&
       typeof it.itemId === 'string' &&
+      typeof it.chainId === 'string' &&
       typeof it.skuCode === 'string' &&
       typeof it.name === 'string' &&
+      typeof it.category === 'string' &&
       typeof it.station === 'string' &&
       typeof it.unit === 'string' &&
       isFiniteNumber(it.unitWeightKg) &&
       isFiniteNumber(it.batchSize) &&
+      isFiniteNumber(it.shelfLifeHours) &&
       isFiniteNumber(it.unitCostMyr) &&
       isFiniteNumber(it.sellingPriceMyr) &&
+      isFiniteNumber(it.disposalCostMyr) &&
+      isFiniteNumber(it.salvageValueMyr) &&
       isFiniteNumber(it.marginCuMyr) &&
       isFiniteNumber(it.wasteCostCoMyr) &&
-      isFiniteNumber(it.criticalRatio),
+      isFiniteNumber(it.criticalRatio) &&
+      isStringArray(it.posAliases) &&
+      isPlainObject(it.outletOverrides) &&
+      Object.values(it.outletOverrides).every(isValidOutletOverride) &&
+      typeof it.isActive === 'boolean' &&
+      typeof it.updatedAt === 'string',
   );
   if (!itemsOk) return false;
 
@@ -189,7 +325,8 @@ function isValidSettingsState(val: unknown): boolean {
       typeof m.userId === 'string' &&
       typeof m.name === 'string' &&
       typeof m.email === 'string' &&
-      typeof m.role === 'string',
+      (m.role === 'supervisor' || m.role === 'hq_ops' || m.role === 'ds_admin') &&
+      isStringArray(m.assignedOutlets),
   );
 }
 

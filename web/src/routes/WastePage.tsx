@@ -82,11 +82,20 @@ export function WastePage() {
       const liveMyrLoss = liveItem
         ? Number((entry.qtyUnits * liveItem.wasteCostCoMyr).toFixed(2))
         : entry.myrLoss;
+      const safeEntryItemName =
+        typeof entry.itemName === 'string' && entry.itemName.trim().length > 0
+          ? entry.itemName
+          : undefined;
+      const safeEntryStation =
+        typeof entry.station === 'string' && entry.station.trim().length > 0
+          ? entry.station
+          : undefined;
 
       return {
         ...entry,
+        station: liveItem?.station ?? safeEntryStation,
         outletName: outlet ? `${outlet.name} (${outlet.code})` : entry.outletId,
-        resolvedItemName: liveItem?.name ?? entry.itemName ?? entry.itemId,
+        resolvedItemName: liveItem?.name ?? safeEntryItemName ?? entry.itemId,
         liveMyrLoss,
       };
     });

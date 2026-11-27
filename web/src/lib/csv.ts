@@ -392,7 +392,8 @@ export function evaluateCsvDataQuality(
   });
 
   for (const field of REQUIRED_CSV_FIELDS) {
-    const colName = (columnMapping[field] ?? '').trim();
+    const rawCol = columnMapping[field];
+    const colName = typeof rawCol === 'string' ? rawCol.trim() : '';
     if (!colName || !headerIndexMap.has(colName)) {
       missingFields.push(field);
     } else {
@@ -456,10 +457,18 @@ export function evaluateCsvDataQuality(
 
   const knownSkuLookup = new Set<string>();
   for (const item of knownItems) {
-    knownSkuLookup.add(item.skuCode.trim().toLowerCase());
-    knownSkuLookup.add(item.name.trim().toLowerCase());
-    for (const alias of item.posAliases) {
-      knownSkuLookup.add(alias.trim().toLowerCase());
+    if (typeof item.skuCode === 'string') {
+      knownSkuLookup.add(item.skuCode.trim().toLowerCase());
+    }
+    if (typeof item.name === 'string') {
+      knownSkuLookup.add(item.name.trim().toLowerCase());
+    }
+    if (Array.isArray(item.posAliases)) {
+      for (const alias of item.posAliases) {
+        if (typeof alias === 'string') {
+          knownSkuLookup.add(alias.trim().toLowerCase());
+        }
+      }
     }
   }
 

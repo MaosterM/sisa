@@ -86,9 +86,15 @@ export function OnboardingPage() {
   const { data: settings } = useSettingsState();
   const saveMutation = useSaveOnboardingMutation();
 
-  const [chainName, setChainName] = useState(persisted.chainName);
+  const [chainName, setChainName] = useState(
+    typeof persisted.chainName === 'string'
+      ? persisted.chainName
+      : 'Kopi Kawan Malaysia Sdn Bhd',
+  );
   const [signedInEmail, setSignedInEmail] = useState(
-    persisted.signedInEmail ?? 'meiling@kopikawan.my',
+    typeof persisted.signedInEmail === 'string'
+      ? persisted.signedInEmail
+      : 'meiling@kopikawan.my',
   );
   const [signedInRole, setSignedInRole] = useState<UserRole>(persisted.signedInRole);
   const [signedInAtMyt, setSignedInAtMyt] = useState<string | null>(
@@ -103,12 +109,14 @@ export function OnboardingPage() {
   );
 
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(
-    persisted.uploadedFileName ?? null,
+    typeof persisted.uploadedFileName === 'string' ? persisted.uploadedFileName : null,
   );
   const [csvHeaders, setCsvHeaders] = useState<string[]>(() =>
-    normalizeCsvHeaders(persisted.csvHeaders ?? []),
+    normalizeCsvHeaders(Array.isArray(persisted.csvHeaders) ? persisted.csvHeaders : []),
   );
-  const [csvRows, setCsvRows] = useState<string[][]>(persisted.csvPreviewRows ?? []);
+  const [csvRows, setCsvRows] = useState<string[][]>(
+    Array.isArray(persisted.csvPreviewRows) ? persisted.csvPreviewRows : [],
+  );
   const [columnMapping, setColumnMapping] = useState<Record<string, string>>(
     persisted.columnMapping,
   );
@@ -119,30 +127,35 @@ export function OnboardingPage() {
 
   const buildSnapshot = (
     overrides?: Partial<OnboardingState>,
-  ): OnboardingState => ({
-    signedInRole,
-    signedInEmail: signedInEmail.trim() || 'ops@kopikawan.my',
-    signedInAtMyt,
-    chainName: chainName.trim() || 'Kopi Kawan Malaysia Sdn Bhd',
-    connectionMode,
-    posProvider,
-    posWebhookUrl:
-      persisted.posWebhookUrl ??
-      'https://api.sisa.my/v1/ingest/pos-webhook/chn_kopi_kawan',
-    posConnectedAtMyt,
-    uploadedFileName,
-    csvHeaders,
-    csvPreviewRows: csvRows.slice(0, 5),
-    columnMapping,
-    dataQualityReport: report,
-    completedAtMyt: persisted.completedAtMyt,
-    ...overrides,
-  });
+  ): OnboardingState => {
+    const safeEmail = typeof signedInEmail === 'string' ? signedInEmail.trim() : '';
+    const safeChainName = typeof chainName === 'string' ? chainName.trim() : '';
+    return {
+      signedInRole,
+      signedInEmail: safeEmail || 'ops@kopikawan.my',
+      signedInAtMyt,
+      chainName: safeChainName || 'Kopi Kawan Malaysia Sdn Bhd',
+      connectionMode,
+      posProvider,
+      posWebhookUrl:
+        persisted.posWebhookUrl ??
+        'https://api.sisa.my/v1/ingest/pos-webhook/chn_kopi_kawan',
+      posConnectedAtMyt,
+      uploadedFileName,
+      csvHeaders,
+      csvPreviewRows: csvRows.slice(0, 5),
+      columnMapping,
+      dataQualityReport: report,
+      completedAtMyt: persisted.completedAtMyt,
+      ...overrides,
+    };
+  };
 
   const handleSaveProfile = () => {
     const nowMyt = getNowMytIsoString();
+    const safeEmail = typeof signedInEmail === 'string' ? signedInEmail.trim() : '';
     setSignedInAtMyt(nowMyt);
-    setProfileNotice(`Profile saved for ${signedInEmail.trim() || 'operator'} (${signedInRole}).`);
+    setProfileNotice(`Profile saved for ${safeEmail || 'operator'} (${signedInRole}).`);
     saveMutation.mutate(buildSnapshot({ signedInAtMyt: nowMyt }));
   };
 
@@ -263,13 +276,35 @@ export function OnboardingPage() {
     );
   };
 
+  const reportErrors = useMemo(
+    () =>
+      Array.isArray(report?.errors)
+        ? report.errors.filter((err): err is string => typeof err === 'string')
+        : [],
+    [report],
+  );
+  const reportWarnings = useMemo(
+    () =>
+      Array.isArray(report?.warnings)
+        ? report.warnings.filter((warn): warn is string => typeof warn === 'string')
+        : [],
+    [report],
+  );
+  const reportUnmappedSkus = useMemo(
+    () =>
+      Array.isArray(report?.unmappedSkus)
+        ? report.unmappedSkus.filter((sku): sku is string => typeof sku === 'string')
+        : [],
+    [report],
+  );
+
   const canComplete = useMemo(() => {
     if (!report) return false;
     if (typeof report.isReadyToComplete === 'boolean') {
       return report.isReadyToComplete;
     }
-    return report.validRows > 0 && (report.errors?.length ?? 0) === 0;
-  }, [report]);
+    return report.validRows > 0 && reportErrors.length === 0;
+  }, [report, reportErrors.length]);
 
   const handleCompleteOnboarding = async () => {
     if (!canComplete) return;
@@ -485,7 +520,8 @@ export function OnboardingPage() {
 
                   <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
                     {REQUIRED_CSV_FIELDS.map((field) => {
-                      const currentCol = columnMapping[field] ?? '';
+                      const rawCol = columnMapping?.[field];
+                      const currentCol = typeof rawCol === 'string' ? rawCol : '';
                       const meta = CSV_FIELD_LABELS[field];
                       return (
                         <div
@@ -651,13 +687,13 @@ export function OnboardingPage() {
             </p>
           ) : (
             <>
-              {(report.errors?.length ?? 0) > 0 && (
+              {reportErrors.length > 0 && (
                 <Alert variant="destructive" role="alert">
                   <AlertTriangle className="h-4 w-4" aria-hidden="true" />
                   <AlertTitle>Blocking Validation Errors</AlertTitle>
                   <AlertDescription>
                     <ul className="list-disc pl-4">
-                      {report.errors?.map((err) => (
+                      {reportErrors.map((err) => (
                         <li key={err}>{err}</li>
                       ))}
                     </ul>
@@ -665,13 +701,13 @@ export function OnboardingPage() {
                 </Alert>
               )}
 
-              {(report.warnings?.length ?? 0) > 0 && (
+              {reportWarnings.length > 0 && (
                 <Alert variant="warning" role="status">
                   <AlertTriangle className="h-4 w-4" aria-hidden="true" />
                   <AlertTitle>Data-Quality Notices</AlertTitle>
                   <AlertDescription>
                     <ul className="list-disc pl-4">
-                      {report.warnings?.map((warn) => (
+                      {reportWarnings.map((warn) => (
                         <li key={warn}>{warn}</li>
                       ))}
                     </ul>
@@ -718,12 +754,12 @@ export function OnboardingPage() {
                 <div className="rounded-lg border border-kopi/15 bg-marble p-3">
                   <p className="text-xs font-semibold uppercase text-pass">Unmapped SKUs</p>
                   <p className="font-tabular mt-1 text-xl font-bold text-kopi">
-                    {report.unmappedSkus.length}
+                    {reportUnmappedSkus.length}
                   </p>
                   <p className="text-xs text-pass">
-                    {report.unmappedSkus.length === 0
+                    {reportUnmappedSkus.length === 0
                       ? 'All SKUs matched to Menu Settings'
-                      : report.unmappedSkus.slice(0, 3).join(', ')}
+                      : reportUnmappedSkus.slice(0, 3).join(', ')}
                   </p>
                 </div>
               </div>

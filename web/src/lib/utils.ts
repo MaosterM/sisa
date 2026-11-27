@@ -22,6 +22,13 @@ export function formatMyr(
   return `${sign}RM ${absFormatted}`;
 }
 
+export function formatSignedPct(ratio: number, decimals = 1): string {
+  if (!Number.isFinite(ratio)) return '+0.0%';
+  const pct = Number((ratio * 100).toFixed(decimals));
+  const safePct = Math.abs(pct) === 0 ? 0 : pct;
+  return `${safePct >= 0 ? '+' : ''}${safePct.toFixed(decimals)}%`;
+}
+
 export function formatKg(kg: number, decimals = 2): string {
   return `${kg.toFixed(decimals)} kg`;
 }

@@ -23,6 +23,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { usePublicModelCard } from '@/lib/queries';
+import { formatSignedPct } from '@/lib/utils';
 
 const MALAYSIAN_DRIVERS = [
   {
@@ -96,7 +97,7 @@ export function HowItWorksPage() {
                 Forecast Bias
               </p>
               <p className="mt-1 font-tabular text-3xl font-bold text-kopi">
-                +{(champion.bias * 100).toFixed(1)}%
+                {formatSignedPct(champion.bias)}
               </p>
               <p className="mt-1 text-xs text-pass">
                 Within ±3.0% chain promotion gate
@@ -166,7 +167,7 @@ export function HowItWorksPage() {
                       {(m.wape * 100).toFixed(1)}%
                     </TableCell>
                     <TableCell data-numeric="true" className="text-right">
-                      {m.bias >= 0 ? `+${(m.bias * 100).toFixed(1)}%` : `${(m.bias * 100).toFixed(1)}%`}
+                      {formatSignedPct(m.bias)}
                     </TableCell>
                     <TableCell data-numeric="true" className="text-right font-semibold">
                       {m.pinballLoss.toFixed(2)}

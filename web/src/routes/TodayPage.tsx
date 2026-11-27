@@ -93,12 +93,18 @@ export function TodayPage() {
       }
       if (!normalizedQuery) return true;
       const itemMeta = itemById.get(task.itemId);
+      const safeAliases = Array.isArray(itemMeta?.posAliases)
+        ? itemMeta.posAliases.filter((alias): alias is string => typeof alias === 'string')
+        : [];
+      const safeDrivers = Array.isArray(task.drivers)
+        ? task.drivers.filter((drv): drv is string => typeof drv === 'string')
+        : [];
       const haystacks = [
-        task.itemName,
-        task.station,
-        itemMeta?.skuCode ?? '',
-        ...(itemMeta?.posAliases ?? []),
-        ...task.drivers,
+        typeof task.itemName === 'string' ? task.itemName : '',
+        typeof task.station === 'string' ? task.station : '',
+        typeof itemMeta?.skuCode === 'string' ? itemMeta.skuCode : '',
+        ...safeAliases,
+        ...safeDrivers,
       ];
       return haystacks.some((value) => value.toLowerCase().includes(normalizedQuery));
     });
@@ -438,13 +444,15 @@ export function TodayPage() {
                         {stepSize > 1 ? ` · Batch ${stepSize}` : ''}
                       </p>
 
-                      {task.drivers.length > 0 && (
+                      {Array.isArray(task.drivers) && task.drivers.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
-                          {task.drivers.map((drv) => (
-                            <Badge key={drv} variant="outline" className="text-[11px]">
-                              {drv}
-                            </Badge>
-                          ))}
+                          {task.drivers
+                            .filter((drv): drv is string => typeof drv === 'string')
+                            .map((drv) => (
+                              <Badge key={drv} variant="outline" className="text-[11px]">
+                                {drv}
+                              </Badge>
+                            ))}
                         </div>
                       )}
                     </div>
