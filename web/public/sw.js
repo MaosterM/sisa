@@ -19,8 +19,19 @@ self.addEventListener('install', (event) => {
       await Promise.allSettled(
         PRECACHE_URLS.map(async (url) => {
           try {
-            const response = await fetch(new Request(url, { cache: 'reload' }));
-            if (response.ok) {
+            let response;
+            try {
+              response = await fetch(
+                new Request(url, {
+                  cache: 'reload',
+                  mode: 'cors',
+                  credentials: 'same-origin',
+                }),
+              );
+            } catch {
+              response = await fetch(new Request(url, { cache: 'reload' }));
+            }
+            if (response && response.ok) {
               await cache.put(url, response.clone());
             }
           } catch {
@@ -48,7 +59,7 @@ self.addEventListener('activate', (event) => {
 
 async function handleFontRequest(request) {
   const cache = await caches.open(FONT_CACHE);
-  const cached = await cache.match(request);
+  const cached = await cache.match(request, { ignoreVary: true });
 
   const networkPromise = fetch(request)
     .then((response) => {
@@ -92,9 +103,9 @@ async function handleNavigateRequest(request) {
     return response;
   } catch {
     return (
-      (await cache.match(request, { ignoreSearch: true })) ||
-      (await cache.match('/index.html')) ||
-      (await cache.match('/')) ||
+      (await cache.match(request, { ignoreSearch: true, ignoreVary: true })) ||
+      (await cache.match('/index.html', { ignoreVary: true })) ||
+      (await cache.match('/', { ignoreVary: true })) ||
       new Response('Offline — open /today after first online load.', {
         status: 503,
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
@@ -105,7 +116,10 @@ async function handleNavigateRequest(request) {
 
 async function handleStaticAssetRequest(request) {
   const cache = await caches.open(SHELL_CACHE);
-  const cached = await cache.match(request, { ignoreSearch: true });
+  const url = new URL(request.url);
+  const cached =
+    (await cache.match(request, { ignoreSearch: true, ignoreVary: true })) ||
+    (await cache.match(url.pathname, { ignoreVary: true }));
   if (cached) {
     return cached;
   }
