@@ -474,7 +474,7 @@ A single pure-Python + **Polars** package (`packages/sisa_features`) is imported
 ### 4.4 Models (Progression, Backtest Protocol, Metrics & Promotion Gates)
 
 1. **Three-Stage Model Progression**:
-   - **Stage 1 — `seasonal_naive` (Baseline)**: `statsforecast.models.SeasonalNaive(season_length=168)` (same outlet, item, weekday, and hour 7 days prior). Quantiles `P10/P50/P90` are derived from trailing 4-week empirical same-hour residuals. Also acts as the cold-start fallback when SKU history `< 14` days.
+   - **Stage 1 — `seasonal_naive` (seasonal-naive baseline)**: `statsforecast.models.SeasonalNaive(season_length=168)` (same outlet, item, weekday, and hour 7 days prior). Quantiles `P10/P50/P90` are derived from trailing 4-week empirical same-hour residuals. Also acts as the cold-start fallback when SKU history `< 14` days.
    - **Stage 2 — `ets` (Exponential Smoothing Benchmark)**: `statsforecast.models.AutoETS(season_length=24)` (with native 80% prediction intervals yielding `P10/P50/P90`; or `MSTL(season_length=[24, 168]) + AutoETS` for high-volume hero items), benchmarking per-series level/trend adaptation without cross-series pooling.
    - **Stage 3 — `lgbm_quantile` (Global Champion Candidate)**: One global LightGBM model per quantile $\alpha \in \{0.10, 0.50, 0.90\}$ (`objective="quantile"`, `alpha=alpha`) trained on `sisa_features` with `chain_id`, `outlet_id`, `item_id`, `category`, `station`, `state`, and `halal_status` as native categorical features.
    - **Quantile Crossing Fix**: Independent quantile trees can occasionally cross ($\hat{P}_{10} > \hat{P}_{50}$); every prediction vector is clamped non-negative and sorted monotonically per `(outlet, item, hour)`:

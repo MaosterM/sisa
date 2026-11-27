@@ -104,11 +104,21 @@ function QuantileFanChartInner({
 
     const yValues: number[] = [10];
     for (const pt of data) {
-      yValues.push(pt.p90, pt.recommendedPrepQty);
-      if (showActual && pt.actual !== null) yValues.push(pt.actual);
-      if (showLastWeek && pt.lastWeekActual !== null) yValues.push(pt.lastWeekActual);
+      if (Number.isFinite(pt.p90)) yValues.push(pt.p90);
+      if (Number.isFinite(pt.recommendedPrepQty)) yValues.push(pt.recommendedPrepQty);
+      if (showActual && pt.actual !== null && Number.isFinite(pt.actual)) {
+        yValues.push(pt.actual);
+      }
+      if (
+        showLastWeek &&
+        pt.lastWeekActual !== null &&
+        Number.isFinite(pt.lastWeekActual)
+      ) {
+        yValues.push(pt.lastWeekActual);
+      }
     }
-    const yMax = Math.ceil(Math.max(...yValues) * 1.14);
+    const rawYMax = Math.max(...yValues);
+    const yMax = Math.max(10, Math.ceil((Number.isFinite(rawYMax) ? rawYMax : 10) * 1.14));
 
     const xSc = scaleTime<number>({
       domain: [minDate, maxDate],
@@ -121,8 +131,9 @@ function QuantileFanChartInner({
       nice: true,
     });
 
-    let best = data[0];
+    let best: HourlyForecastPoint | undefined;
     for (const pt of data) {
+      if (!Number.isFinite(pt.recommendedPrepQty)) continue;
       if (!best || pt.recommendedPrepQty > best.recommendedPrepQty) {
         best = pt;
       }
@@ -168,9 +179,11 @@ function QuantileFanChartInner({
   const qStarPoints = useMemo(() => {
     if (!showNewsvendorQ) return [];
     if (isMultiDay) {
-      return peakPoint ? [peakPoint] : [];
+      return peakPoint && Number.isFinite(peakPoint.recommendedPrepQty) ? [peakPoint] : [];
     }
-    return data.filter((d) => d.recommendedPrepQty > 0);
+    return data.filter(
+      (d) => Number.isFinite(d.recommendedPrepQty) && d.recommendedPrepQty > 0,
+    );
   }, [data, isMultiDay, peakPoint, showNewsvendorQ]);
 
   const activeTooltipX = tooltipData
@@ -200,9 +213,10 @@ function QuantileFanChartInner({
         {/* P10 - P90 Uncertainty Fan Band */}
         <AreaClosed<HourlyForecastPoint>
           data={data}
+          defined={(d) => Number.isFinite(d.p10) && Number.isFinite(d.p90)}
           x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-          y0={(d) => yScale(d.p10) ?? innerHeight}
-          y1={(d) => yScale(d.p90) ?? innerHeight}
+          y0={(d) => yScale(Number.isFinite(d.p10) ? d.p10 : 0) ?? innerHeight}
+          y1={(d) => yScale(Number.isFinite(d.p90) ? d.p90 : 0) ?? innerHeight}
           yScale={yScale}
           curve={curveMonotoneX}
           fill="rgba(25, 90, 60, 0.15)"
@@ -212,8 +226,9 @@ function QuantileFanChartInner({
         {/* P90 & P10 crisp hairline envelopes */}
         <LinePath<HourlyForecastPoint>
           data={data}
+          defined={(d) => Number.isFinite(d.p90)}
           x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-          y={(d) => yScale(d.p90) ?? innerHeight}
+          y={(d) => yScale(Number.isFinite(d.p90) ? d.p90 : 0) ?? innerHeight}
           curve={curveMonotoneX}
           stroke="#195A3C"
           strokeOpacity={0.35}
@@ -221,8 +236,9 @@ function QuantileFanChartInner({
         />
         <LinePath<HourlyForecastPoint>
           data={data}
+          defined={(d) => Number.isFinite(d.p10)}
           x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-          y={(d) => yScale(d.p10) ?? innerHeight}
+          y={(d) => yScale(Number.isFinite(d.p10) ? d.p10 : 0) ?? innerHeight}
           curve={curveMonotoneX}
           stroke="#195A3C"
           strokeOpacity={0.35}
@@ -233,9 +249,15 @@ function QuantileFanChartInner({
         {showLastWeek && (
           <LinePath<HourlyForecastPoint>
             data={data}
-            defined={(d) => d.lastWeekActual !== null}
+            defined={(d) => d.lastWeekActual !== null && Number.isFinite(d.lastWeekActual)}
             x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-            y={(d) => yScale(d.lastWeekActual ?? 0) ?? innerHeight}
+            y={(d) =>
+              yScale(
+                d.lastWeekActual !== null && Number.isFinite(d.lastWeekActual)
+                  ? d.lastWeekActual
+                  : 0,
+              ) ?? innerHeight
+            }
             curve={curveMonotoneX}
             stroke="#475156"
             strokeWidth={1.75}
@@ -246,8 +268,9 @@ function QuantileFanChartInner({
         {/* P50 Median Forecast (solid Pandan Leaf) */}
         <LinePath<HourlyForecastPoint>
           data={data}
+          defined={(d) => Number.isFinite(d.p50)}
           x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-          y={(d) => yScale(d.p50) ?? innerHeight}
+          y={(d) => yScale(Number.isFinite(d.p50) ? d.p50 : 0) ?? innerHeight}
           curve={curveMonotoneX}
           stroke="#195A3C"
           strokeWidth={2.5}
@@ -258,20 +281,25 @@ function QuantileFanChartInner({
           <>
             <LinePath<HourlyForecastPoint>
               data={data}
-              defined={(d) => d.actual !== null}
+              defined={(d) => d.actual !== null && Number.isFinite(d.actual)}
               x={(d) => xScale(parseTs(d.tsMyt)) ?? 0}
-              y={(d) => yScale(d.actual ?? 0) ?? innerHeight}
+              y={(d) =>
+                yScale(d.actual !== null && Number.isFinite(d.actual) ? d.actual : 0) ??
+                innerHeight
+              }
               curve={curveMonotoneX}
               stroke="#1E1714"
               strokeWidth={2}
               strokeDasharray="3,2"
             />
             {data
-              .filter((d) => d.actual !== null && d.actual > 0)
+              .filter(
+                (d) => d.actual !== null && Number.isFinite(d.actual) && d.actual > 0,
+              )
               .map((d) => {
                 const cx = xScale(parseTs(d.tsMyt)) ?? 0;
                 const cy = yScale(d.actual ?? 0) ?? innerHeight;
-                const isHigh = (d.actual ?? 0) > d.p90;
+                const isHigh = Number.isFinite(d.p90) && (d.actual ?? 0) > d.p90;
                 return (
                   <circle
                     key={`act-${d.tsMyt}`}

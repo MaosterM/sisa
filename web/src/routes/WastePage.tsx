@@ -26,7 +26,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { resolveItemForOutlet } from '@/data/fixtures';
+import { FIXTURE_MENU_ITEMS, resolveItemForOutlet } from '@/data/fixtures';
 import {
   useCreateWasteLogMutation,
   useSettingsState,
@@ -62,7 +62,9 @@ export function WastePage() {
   const [lastLoggedBanner, setLastLoggedBanner] = useState<string | null>(null);
 
   const selectedRawItem =
-    settings.items.find((it) => it.itemId === entryItemId) ?? settings.items[0];
+    settings.items.find((it) => it.itemId === entryItemId) ??
+    settings.items[0] ??
+    FIXTURE_MENU_ITEMS[0];
   const selectedItem = resolveItemForOutlet(selectedRawItem, entryOutletId);
 
   const estimatedKg = Number((Math.max(0, qtyUnits) * selectedItem.unitWeightKg).toFixed(2));
@@ -106,7 +108,7 @@ export function WastePage() {
       reasonCounts.set(row.reason, (reasonCounts.get(row.reason) ?? 0) + row.liveMyrLoss);
     }
 
-    let topReason: WasteReason = 'end_of_day_unsold';
+    let topReason: WasteReason | null = null;
     let topVal = -1;
     for (const [r, val] of reasonCounts.entries()) {
       if (val > topVal) {
@@ -142,9 +144,9 @@ export function WastePage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6 overflow-x-hidden">
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
+        <div className="min-w-0">
           <Badge variant="outline" className="font-tabular">
             Route 7 · /waste
           </Badge>
@@ -154,18 +156,15 @@ export function WastePage() {
           <p className="mt-1 text-sm text-pass">
             Tap item → tap quantity → tap reason → submit. Valued live using{' '}
             <span className="font-tabular font-semibold text-kopi">Co</span> from{' '}
-            <Link to="/settings" className="font-semibold text-pandan underline">
-              /settings
-            </Link>
-            .
+            <span className="font-tabular font-semibold text-kopi">/settings</span>.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button asChild variant="outline">
+          <Button asChild variant="outline" size="touch" className="min-h-12 min-w-12">
             <Link to="/settings">Adjust Unit Waste Costs</Link>
           </Button>
-          <Button asChild>
+          <Button asChild size="touch" className="min-h-12 min-w-12">
             <Link to="/today">Back to /today</Link>
           </Button>
         </div>
@@ -191,7 +190,7 @@ export function WastePage() {
             <Select value={entryOutletId} onValueChange={setEntryOutletId}>
               <SelectTrigger
                 aria-label="Entry Outlet"
-                className="min-h-11 w-full sm:w-[240px]"
+                className="min-h-12 w-full sm:w-[240px]"
               >
                 <SelectValue />
               </SelectTrigger>
@@ -221,7 +220,8 @@ export function WastePage() {
                       key={item.itemId}
                       type="button"
                       variant={isSelected ? 'secondary' : 'outline'}
-                      className="min-h-11"
+                      size="touch"
+                      className="min-h-12 min-w-12"
                       aria-pressed={isSelected}
                       onClick={() => setEntryItemId(item.itemId)}
                     >
@@ -243,14 +243,15 @@ export function WastePage() {
                     key={inc}
                     type="button"
                     variant="outline"
-                    className="font-tabular min-h-11 min-w-12"
+                    size="touch"
+                    className="font-tabular min-h-12 min-w-12"
                     onClick={() => setQtyUnits((prev) => prev + inc)}
                   >
                     +{inc}
                   </Button>
                 ))}
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Input
                     type="number"
                     min={1}
@@ -260,7 +261,7 @@ export function WastePage() {
                     onChange={(e) =>
                       setQtyUnits(Math.max(0, Math.round(Number(e.target.value) || 0)))
                     }
-                    className="font-tabular h-11 w-28"
+                    className="font-tabular h-12 min-h-12 w-28"
                   />
                   <span className="font-tabular text-sm text-pass">
                     {selectedItem.unit} · {formatKg(estimatedKg)} ·{' '}
@@ -281,7 +282,8 @@ export function WastePage() {
                     key={r}
                     type="button"
                     variant={reason === r ? 'secondary' : 'outline'}
-                    className="min-h-11"
+                    size="touch"
+                    className="min-h-12 min-w-12"
                     aria-pressed={reason === r}
                     onClick={() => setReason(r)}
                   >
@@ -298,13 +300,14 @@ export function WastePage() {
                 onChange={(e) => setNotes(e.target.value)}
                 aria-label="Optional waste note"
                 placeholder="Optional kitchen note (e.g. afternoon rain)"
-                className="max-w-md"
+                className="h-12 min-h-12 w-full max-w-md"
               />
 
               <Button
                 type="submit"
                 variant="destructive"
                 size="touch"
+                className="min-h-12 min-w-12"
                 disabled={qtyUnits <= 0 || createWasteMutation.isPending}
                 data-testid="submit-waste-btn"
               >
@@ -330,7 +333,7 @@ export function WastePage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <Select value={filterOutletId} onValueChange={setFilterOutletId}>
-            <SelectTrigger aria-label="Filter Waste by Outlet" className="min-h-11 w-[220px]">
+            <SelectTrigger aria-label="Filter Waste by Outlet" className="min-h-12 w-full sm:w-[220px]">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -346,6 +349,8 @@ export function WastePage() {
           <Button
             type="button"
             variant={chartMetric === 'myr' ? 'secondary' : 'outline'}
+            size="touch"
+            className="min-h-12 min-w-12"
             onClick={() => setChartMetric('myr')}
           >
             MYR (RM)
@@ -353,6 +358,8 @@ export function WastePage() {
           <Button
             type="button"
             variant={chartMetric === 'kg' ? 'secondary' : 'outline'}
+            size="touch"
+            className="min-h-12 min-w-12"
             onClick={() => setChartMetric('kg')}
           >
             Weight (kg)
@@ -416,8 +423,10 @@ export function WastePage() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-base font-bold text-kopi">
-              {WASTE_REASON_LABELS[weeklySummary.topReason]}
+            <p className="text-base font-bold text-kopi" data-testid="waste-top-driver">
+              {weeklySummary.topReason
+                ? WASTE_REASON_LABELS[weeklySummary.topReason]
+                : 'No waste logged'}
             </p>
           </CardContent>
         </Card>

@@ -86,7 +86,7 @@ export function HowItWorksPage() {
                 {(champion.wape * 100).toFixed(1)}%
               </p>
               <p className="mt-1 text-xs text-pass">
-                Down from 25.4% SeasonalNaive baseline
+                Down from 25.4% seasonal-naive baseline
               </p>
             </CardContent>
           </Card>

@@ -42,6 +42,18 @@ import type {
   WasteReason,
 } from '@/types/domain';
 
+let idSequence = 0;
+
+function nextUniqueSuffix(): string {
+  idSequence = (idSequence + 1) % 1_000_000;
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 6).toUpperCase()
+      : '';
+  const seq = idSequence.toString(36).toUpperCase().padStart(3, '0');
+  return `${Date.now().toString(36).toUpperCase()}_${seq}${rand ? `_${rand}` : ''}`;
+}
+
 export function getNowMytIsoString(date: Date = new Date()): string {
   const utcPlus8 = new Date(date.getTime() + 8 * 60 * 60 * 1000);
   return `${utcPlus8.toISOString().slice(0, 19)}+08:00`;
@@ -276,7 +288,7 @@ function loadTodayPrepResponse(outletId: string): PrepTodayResponse {
   );
   const tasks = projectTasksWithLiveSettings(
     outletId,
-    stored.tasksByOutlet[outletId],
+    stored.tasksByOutlet?.[outletId],
     settings,
     modelState.championModelId,
   );
@@ -413,12 +425,12 @@ export function useSelectTodayOutletMutation() {
             STORAGE_KEYS.MODEL_CHAMPION,
             getDefaultModelChampionState(),
           );
-          const existingTasks = prev.tasksByOutlet[outletId];
+          const existingTasks = prev.tasksByOutlet?.[outletId];
           return {
             ...prev,
             selectedOutletId: outletId,
             tasksByOutlet: {
-              ...prev.tasksByOutlet,
+              ...(prev.tasksByOutlet ?? {}),
               [outletId]:
                 existingTasks && existingTasks.length > 0
                   ? existingTasks
@@ -449,7 +461,7 @@ export function useTogglePrepTaskMutation() {
       isOffline?: boolean;
     }) => {
       const nowMyt = getNowMytIsoString();
-      const idempotencyKey = `prep_${vars.taskId}_${Date.now()}`;
+      const idempotencyKey = `prep_${vars.taskId}_${nextUniqueSuffix()}`;
       const isOffline =
         vars.isOffline ?? (typeof navigator !== 'undefined' ? !navigator.onLine : false);
 
@@ -467,7 +479,7 @@ export function useTogglePrepTaskMutation() {
           );
           const currentList = projectTasksWithLiveSettings(
             vars.outletId,
-            prev.tasksByOutlet[vars.outletId],
+            prev.tasksByOutlet?.[vars.outletId],
             settings,
             modelState.championModelId,
           );
@@ -533,7 +545,7 @@ export function useOverridePrepQtyMutation() {
       isOffline?: boolean;
     }) => {
       const nowMyt = getNowMytIsoString();
-      const idempotencyKey = `qty_${vars.taskId}_${Date.now()}`;
+      const idempotencyKey = `qty_${vars.taskId}_${nextUniqueSuffix()}`;
       const isOffline =
         vars.isOffline ?? (typeof navigator !== 'undefined' ? !navigator.onLine : false);
 
@@ -551,7 +563,7 @@ export function useOverridePrepQtyMutation() {
           );
           const currentList = projectTasksWithLiveSettings(
             vars.outletId,
-            prev.tasksByOutlet[vars.outletId],
+            prev.tasksByOutlet?.[vars.outletId],
             settings,
             modelState.championModelId,
           );
@@ -675,7 +687,7 @@ export function useCreateWasteLogMutation() {
       const nowMyt = getNowMytIsoString();
 
       const newEntry: WasteLogEntry = {
-        wasteLogId: `wst_${Date.now().toString(36).toUpperCase()}`,
+        wasteLogId: `wst_${nextUniqueSuffix()}`,
         outletId: vars.outletId,
         itemId: item.itemId,
         itemName: item.name,
@@ -688,7 +700,7 @@ export function useCreateWasteLogMutation() {
         reason: vars.reason,
         notes: vars.notes?.trim() ? vars.notes.trim() : undefined,
         loggedAt: nowMyt,
-        idempotencyKey: `waste_${vars.outletId}_${item.itemId}_${Date.now()}`,
+        idempotencyKey: `waste_${vars.outletId}_${item.itemId}_${nextUniqueSuffix()}`,
       };
 
       const updated = updateStorage<WasteLogEntry[]>(
@@ -806,7 +818,7 @@ export function useUpdateSettingsMutation() {
           for (const outlet of savedSettings.outlets) {
             nextTasksByOutlet[outlet.outletId] = projectTasksWithLiveSettings(
               outlet.outletId,
-              prevToday.tasksByOutlet[outlet.outletId],
+              prevToday.tasksByOutlet?.[outlet.outletId],
               savedSettings,
               modelState.championModelId,
             );

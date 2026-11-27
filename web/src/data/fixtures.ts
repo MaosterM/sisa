@@ -51,15 +51,19 @@ export function getDefaultWeekendPatternForState(state: string): WeekendPattern 
   return MALAYSIAN_STATES.find((s) => s.state === state)?.defaultWeekendPattern ?? 'SAT_SUN';
 }
 
-export function resolveItemForOutlet(item: MenuItem, outletId: string): MenuItem {
-  const override = item.outletOverrides?.[outletId];
-  if (!override) return item;
+export function resolveItemForOutlet(
+  item: MenuItem | undefined,
+  outletId: string,
+): MenuItem {
+  const base = item ?? FIXTURE_MENU_ITEMS[0];
+  const override = base.outletOverrides?.[outletId];
+  if (!override) return base;
 
-  const sellingPriceMyr = override.sellingPriceMyr ?? item.sellingPriceMyr;
-  const unitCostMyr = override.unitCostMyr ?? item.unitCostMyr;
-  const disposalCostMyr = override.disposalCostMyr ?? item.disposalCostMyr;
-  const salvageValueMyr = override.salvageValueMyr ?? item.salvageValueMyr;
-  const batchSize = override.batchSize ?? item.batchSize;
+  const sellingPriceMyr = override.sellingPriceMyr ?? base.sellingPriceMyr;
+  const unitCostMyr = override.unitCostMyr ?? base.unitCostMyr;
+  const disposalCostMyr = override.disposalCostMyr ?? base.disposalCostMyr;
+  const salvageValueMyr = override.salvageValueMyr ?? base.salvageValueMyr;
+  const batchSize = override.batchSize ?? base.batchSize;
 
   const econ = computeNewsvendorMetrics({
     sellingPriceMyr,
@@ -69,7 +73,7 @@ export function resolveItemForOutlet(item: MenuItem, outletId: string): MenuItem
   });
 
   return {
-    ...item,
+    ...base,
     sellingPriceMyr,
     unitCostMyr,
     disposalCostMyr,
@@ -78,7 +82,7 @@ export function resolveItemForOutlet(item: MenuItem, outletId: string): MenuItem
     marginCuMyr: econ.cu,
     wasteCostCoMyr: econ.co,
     criticalRatio: econ.criticalRatio,
-    isActive: override.isActive ?? item.isActive,
+    isActive: override.isActive ?? base.isActive,
   };
 }
 
@@ -433,8 +437,12 @@ export function buildForecastSeries(
   startDate = SAMPLE_BUSINESS_DATE,
   modelVersionId = 'lgbm_q_v2.4.0',
 ): HourlyForecastPoint[] {
-  const baseItem = itemsSource.find((it) => it.itemId === itemId) ?? itemsSource[0];
-  const outlet = outletsSource.find((out) => out.outletId === outletId) ?? outletsSource[0];
+  const baseItem =
+    itemsSource.find((it) => it.itemId === itemId) ?? itemsSource[0] ?? FIXTURE_MENU_ITEMS[0];
+  const outlet =
+    outletsSource.find((out) => out.outletId === outletId) ??
+    outletsSource[0] ??
+    FIXTURE_OUTLETS[0];
   const item = resolveItemForOutlet(baseItem, outlet.outletId);
 
   const outletMultiplierMap: Record<string, number> = {
@@ -711,7 +719,8 @@ export function buildInitialPrepTasksForOutlet(
   outlets: Outlet[] = FIXTURE_OUTLETS,
   modelVersionId = 'lgbm_q_v2.4.0',
 ): PrepTask[] {
-  const outlet = outlets.find((o) => o.outletId === outletId) ?? outlets[0];
+  const outlet =
+    outlets.find((o) => o.outletId === outletId) ?? outlets[0] ?? FIXTURE_OUTLETS[0];
   const keyHours = [6, 8, 12, 15];
   const tasks: PrepTask[] = [];
 

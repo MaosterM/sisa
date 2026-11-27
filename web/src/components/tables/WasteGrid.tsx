@@ -180,16 +180,25 @@ export function WasteGrid({ data }: WasteGridProps) {
               <tr key={headerGroup.id} className="border-b border-kopi/20">
                 {headerGroup.headers.map((header) => {
                   const isPinnedLeft = header.column.getIsPinned() === 'left';
+                  const canSort = header.column.getCanSort();
                   const sorted = header.column.getIsSorted();
+                  const ariaSort = canSort
+                    ? sorted === 'asc'
+                      ? 'ascending'
+                      : sorted === 'desc'
+                        ? 'descending'
+                        : 'none'
+                    : undefined;
                   return (
                     <th
                       key={header.id}
+                      aria-sort={ariaSort}
                       style={{
                         width: header.getSize(),
                         left: isPinnedLeft ? header.column.getStart('left') : undefined,
                       }}
                       className={cn(
-                        'h-11 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-pass select-none',
+                        'h-12 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-pass select-none',
                         isPinnedLeft
                           ? 'sticky top-0 left-0 z-30 border-r border-kopi/20 bg-marble'
                           : 'sticky top-0 z-20 bg-marble',
@@ -198,7 +207,7 @@ export function WasteGrid({ data }: WasteGridProps) {
                       <button
                         type="button"
                         onClick={header.column.getToggleSortingHandler()}
-                        className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 font-semibold text-kopi hover:text-pandan"
+                        className="inline-flex min-h-12 min-w-12 cursor-pointer items-center gap-1.5 font-semibold text-kopi hover:text-pandan"
                       >
                         <span>
                           {flexRender(
@@ -222,51 +231,64 @@ export function WasteGrid({ data }: WasteGridProps) {
           </thead>
 
           <tbody>
-            {paddingTop > 0 && (
-              <tr aria-hidden="true">
-                <td colSpan={columns.length} style={{ height: `${paddingTop}px`, padding: 0 }} />
-              </tr>
-            )}
-
-            {virtualRows.map((virtualRow) => {
-              const row = rows[virtualRow.index];
-              return (
-                <tr
-                  key={row.id}
-                  data-index={virtualRow.index}
-                  className="group h-12 border-b border-kopi/10 hover:bg-marble"
+            {rows.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={columns.length}
+                  className="px-4 py-8 text-center text-sm text-pass"
                 >
-                  {row.getVisibleCells().map((cell) => {
-                    const isPinnedLeft = cell.column.getIsPinned() === 'left';
-                    const isNumeric =
-                      cell.column.id === 'qtyUnits' ||
-                      cell.column.id === 'kg' ||
-                      cell.column.id === 'liveMyrLoss';
-                    return (
-                      <td
-                        key={cell.id}
-                        data-numeric={isNumeric ? 'true' : undefined}
-                        style={{
-                          left: isPinnedLeft ? cell.column.getStart('left') : undefined,
-                        }}
-                        className={cn(
-                          'px-3 py-2 align-middle',
-                          isPinnedLeft &&
-                            'sticky left-0 z-10 border-r border-kopi/20 bg-porcelain font-semibold group-hover:bg-marble',
-                        )}
-                      >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </td>
-                    );
-                  })}
-                </tr>
-              );
-            })}
-
-            {paddingBottom > 0 && (
-              <tr aria-hidden="true">
-                <td colSpan={columns.length} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                  No waste log entries match the current outlet filter.
+                </td>
               </tr>
+            ) : (
+              <>
+                {paddingTop > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={columns.length} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                  </tr>
+                )}
+
+                {virtualRows.map((virtualRow) => {
+                  const row = rows[virtualRow.index];
+                  return (
+                    <tr
+                      key={row.id}
+                      data-index={virtualRow.index}
+                      className="group h-12 border-b border-kopi/10 hover:bg-marble"
+                    >
+                      {row.getVisibleCells().map((cell) => {
+                        const isPinnedLeft = cell.column.getIsPinned() === 'left';
+                        const isNumeric =
+                          cell.column.id === 'qtyUnits' ||
+                          cell.column.id === 'kg' ||
+                          cell.column.id === 'liveMyrLoss';
+                        return (
+                          <td
+                            key={cell.id}
+                            data-numeric={isNumeric ? 'true' : undefined}
+                            style={{
+                              left: isPinnedLeft ? cell.column.getStart('left') : undefined,
+                            }}
+                            className={cn(
+                              'px-3 py-2 align-middle',
+                              isPinnedLeft &&
+                                'sticky left-0 z-10 border-r border-kopi/20 bg-porcelain font-semibold group-hover:bg-marble',
+                            )}
+                          >
+                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+
+                {paddingBottom > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={columns.length} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                  </tr>
+                )}
+              </>
             )}
           </tbody>
         </table>

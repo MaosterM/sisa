@@ -101,7 +101,8 @@ export function parseCsvText(rawText: string): ParsedCsvData {
       continue;
     }
 
-    if (ch === '"') {
+    if (ch === '"' && currentField.trim() === '') {
+      currentField = '';
       inQuotes = true;
     } else if (ch === ',') {
       currentRow.push(currentField.trim());
@@ -232,9 +233,9 @@ export function parseMytDate(rawValue: string): ParsedMytDate | null {
 
   const hasExplicitTz = /(Z|[+-]\d{2}:?\d{2})$/i.test(raw);
 
-  // ISO-8601: YYYY-MM-DD or YYYY-MM-DD[T ]HH:mm[:ss][tz]
+  // ISO-8601: YYYY-MM-DD or YYYY-MM-DD[T ]HH:mm[:ss[.sss]][tz]
   const isoMatch = raw.match(
-    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:?\d{2})?)?$/,
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|z|[+-]\d{2}:?\d{2})?)?$/,
   );
   if (isoMatch) {
     const year = Number(isoMatch[1]);
@@ -243,12 +244,13 @@ export function parseMytDate(rawValue: string): ParsedMytDate | null {
     const hour = isoMatch[4] ? Number(isoMatch[4]) : 0;
     const minute = isoMatch[5] ? Number(isoMatch[5]) : 0;
     const second = isoMatch[6] ? Number(isoMatch[6]) : 0;
+    const fracMs = isoMatch[7] ? `.${isoMatch[7].slice(0, 3).padEnd(3, '0')}` : '';
 
     if (!isValidCalendarDate(year, month, day, hour, minute, second)) {
       return null;
     }
 
-    const tzPart = isoMatch[7] ?? '+08:00';
+    const tzPart = isoMatch[8] ?? '+08:00';
     const normalizedTz =
       tzPart === 'Z' || tzPart === 'z'
         ? 'Z'
@@ -256,7 +258,7 @@ export function parseMytDate(rawValue: string): ParsedMytDate | null {
           ? tzPart
           : `${tzPart.slice(0, 3)}:${tzPart.slice(3)}`;
 
-    const isoString = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')}${normalizedTz}`;
+    const isoString = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')}${fracMs}${normalizedTz}`;
     const dt = new Date(isoString);
     if (Number.isNaN(dt.getTime())) return null;
 
@@ -329,6 +331,15 @@ function parsePriceMyr(raw: string): number {
   const cleaned = raw.trim().replace(/^(RM|MYR)\s*/i, '').replace(/,/g, '');
   if (!cleaned) return Number.NaN;
   return Number(cleaned);
+}
+
+function parseQuantityUnits(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return Number.NaN;
+  if (/^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(trimmed)) {
+    return Number(trimmed.replace(/,/g, ''));
+  }
+  return Number(trimmed);
 }
 
 export function evaluateCsvDataQuality(
@@ -492,7 +503,7 @@ export function evaluateCsvDataQuality(
       continue;
     }
 
-    const qty = Number(rawQty);
+    const qty = parseQuantityUnits(rawQty);
     if (!Number.isFinite(qty) || qty < 0) {
       badQuantities++;
       invalidRows++;

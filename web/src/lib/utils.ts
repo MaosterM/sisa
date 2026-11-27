@@ -81,17 +81,28 @@ export function computeNewsvendorMetrics({
   disposalCostMyr = 0,
   salvageValueMyr = 0,
 }: NewsvendorMetricsInput): NewsvendorMetricsResult {
-  if (!Number.isFinite(sellingPriceMyr) || !Number.isFinite(unitCostMyr)) {
+  const safeDisposal = Number.isFinite(disposalCostMyr) ? disposalCostMyr : 0;
+  const safeSalvage = Number.isFinite(salvageValueMyr) ? salvageValueMyr : 0;
+
+  if (
+    !Number.isFinite(sellingPriceMyr) ||
+    !Number.isFinite(unitCostMyr) ||
+    sellingPriceMyr < 0
+  ) {
+    const safeCo = Number.isFinite(unitCostMyr)
+      ? Math.max(0.01, unitCostMyr + safeDisposal - safeSalvage)
+      : 0.01;
+    const rawCu =
+      Number.isFinite(sellingPriceMyr) && Number.isFinite(unitCostMyr)
+        ? Math.min(0, sellingPriceMyr - unitCostMyr)
+        : 0;
     return {
-      cu: 0,
-      co: 0.01,
+      cu: Number(rawCu.toFixed(2)),
+      co: Number(safeCo.toFixed(2)),
       criticalRatio: 0.5,
       hasNegativeMargin: true,
     };
   }
-
-  const safeDisposal = Number.isFinite(disposalCostMyr) ? disposalCostMyr : 0;
-  const safeSalvage = Number.isFinite(salvageValueMyr) ? salvageValueMyr : 0;
 
   const rawCu = sellingPriceMyr - unitCostMyr;
   const rawCo = unitCostMyr + safeDisposal - safeSalvage;

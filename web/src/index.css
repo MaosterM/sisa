@@ -17,6 +17,7 @@
 :root {
   --border-hairline: color-mix(in srgb, #1E1714 14%, #F6F2E9);
   --surface-fan-pandan: rgba(25, 90, 60, 0.15);
+  --surface-fan-pandan-resolved: #D5DBCF;
 }
 
 html {

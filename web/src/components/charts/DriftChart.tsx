@@ -75,7 +75,8 @@ function DriftChartInner({
       return { xScale: xSc, yScale: ySc, bandLow: 74, bandHigh: 86 };
     }
 
-    const maxPsi = Math.max(0.3, ...points.map((p) => p.psi * 1.2));
+    const psiVals = points.map((p) => p.psi * 1.2).filter((v) => Number.isFinite(v));
+    const maxPsi = Math.max(0.3, ...psiVals);
     const ySc = scaleLinear<number>({
       domain: [0, maxPsi],
       range: [innerHeight, 0],
@@ -163,28 +164,31 @@ function DriftChartInner({
 
         <LinePath
           data={points}
+          defined={(d) => Number.isFinite(getValue(d))}
           x={(d) => xScale(`F${d.fold}`) ?? 0}
-          y={(d) => yScale(getValue(d))}
+          y={(d) => yScale(Number.isFinite(getValue(d)) ? getValue(d) : 0)}
           curve={curveMonotoneX}
           stroke="#195A3C"
           strokeWidth={2.5}
         />
 
-        {points.map((pt) => {
-          const val = getValue(pt);
-          const outOfGate = val < bandLow || val > bandHigh;
-          return (
-            <circle
-              key={pt.fold}
-              cx={xScale(`F${pt.fold}`) ?? 0}
-              cy={yScale(val)}
-              r={4}
-              fill={outOfGate ? '#B4361E' : '#195A3C'}
-              stroke="#FFFFFF"
-              strokeWidth={1.2}
-            />
-          );
-        })}
+        {points
+          .filter((pt) => Number.isFinite(getValue(pt)))
+          .map((pt) => {
+            const val = getValue(pt);
+            const outOfGate = val < bandLow || val > bandHigh;
+            return (
+              <circle
+                key={pt.fold}
+                cx={xScale(`F${pt.fold}`) ?? 0}
+                cy={yScale(val)}
+                r={4}
+                fill={outOfGate ? '#B4361E' : '#195A3C'}
+                stroke="#FFFFFF"
+                strokeWidth={1.2}
+              />
+            );
+          })}
 
         <AxisBottom
           top={innerHeight}
@@ -330,7 +334,10 @@ export function DriftChart({
               Fold {tooltipData.fold} · {tooltipData.foldOriginDate}
             </div>
             <div className="font-tabular mt-1 space-y-0.5 text-xs">
-              <div>Bias: +{(tooltipData.bias * 100).toFixed(1)}%</div>
+              <div>
+                Bias: {tooltipData.bias >= 0 ? '+' : ''}
+                {(tooltipData.bias * 100).toFixed(1)}%
+              </div>
               <div>80% Coverage: {(tooltipData.coverage80 * 100).toFixed(1)}%</div>
               <div>Feature PSI: {tooltipData.psi.toFixed(3)}</div>
             </div>

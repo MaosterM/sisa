@@ -64,11 +64,13 @@ function BacktestChartInner({
       padding: 0.25,
     });
 
-    const values = folds.flatMap((f) => [getNaive(f), getEts(f), getLgbm(f)]);
-    const minVal = Math.min(...values, 0);
-    const maxVal = Math.max(...values, 1);
+    const values = folds
+      .flatMap((f) => [getNaive(f), getEts(f), getLgbm(f)])
+      .filter((v) => Number.isFinite(v));
+    const minVal = values.length > 0 ? Math.min(...values, 0) : 0;
+    const maxVal = values.length > 0 ? Math.max(...values, 1) : 1;
     const yMin = Math.max(0, Math.floor(minVal * 0.8));
-    const yMax = Math.ceil(maxVal * 1.12);
+    const yMax = Math.max(yMin + 1, Math.ceil(maxVal * 1.12));
 
     const ySc = scaleLinear<number>({
       domain: [yMin, yMax],
@@ -128,8 +130,9 @@ function BacktestChartInner({
 
         <LinePath
           data={folds}
+          defined={(d) => Number.isFinite(getNaive(d))}
           x={(d) => xScale(`F${d.fold}`) ?? 0}
-          y={(d) => yScale(getNaive(d))}
+          y={(d) => yScale(Number.isFinite(getNaive(d)) ? getNaive(d) : 0)}
           curve={curveMonotoneX}
           stroke="#475156"
           strokeWidth={1.75}
@@ -138,8 +141,9 @@ function BacktestChartInner({
 
         <LinePath
           data={folds}
+          defined={(d) => Number.isFinite(getEts(d))}
           x={(d) => xScale(`F${d.fold}`) ?? 0}
-          y={(d) => yScale(getEts(d))}
+          y={(d) => yScale(Number.isFinite(getEts(d)) ? getEts(d) : 0)}
           curve={curveMonotoneX}
           stroke="#1E1714"
           strokeWidth={1.75}
@@ -148,24 +152,27 @@ function BacktestChartInner({
 
         <LinePath
           data={folds}
+          defined={(d) => Number.isFinite(getLgbm(d))}
           x={(d) => xScale(`F${d.fold}`) ?? 0}
-          y={(d) => yScale(getLgbm(d))}
+          y={(d) => yScale(Number.isFinite(getLgbm(d)) ? getLgbm(d) : 0)}
           curve={curveMonotoneX}
           stroke="#195A3C"
           strokeWidth={2.75}
         />
 
-        {folds.map((f) => (
-          <circle
-            key={f.fold}
-            cx={xScale(`F${f.fold}`) ?? 0}
-            cy={yScale(getLgbm(f))}
-            r={3.5}
-            fill="#195A3C"
-            stroke="#FFFFFF"
-            strokeWidth={1.2}
-          />
-        ))}
+        {folds
+          .filter((f) => Number.isFinite(getLgbm(f)))
+          .map((f) => (
+            <circle
+              key={f.fold}
+              cx={xScale(`F${f.fold}`) ?? 0}
+              cy={yScale(getLgbm(f))}
+              r={3.5}
+              fill="#195A3C"
+              stroke="#FFFFFF"
+              strokeWidth={1.2}
+            />
+          ))}
 
         {tooltipOpen && tooltipData && (
           <Line

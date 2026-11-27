@@ -16,7 +16,11 @@ import {
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { resolveItemForOutlet } from '@/data/fixtures';
+import {
+  FIXTURE_MENU_ITEMS,
+  FIXTURE_OUTLETS,
+  resolveItemForOutlet,
+} from '@/data/fixtures';
 import {
   useForecastSeries,
   useSettingsState,
@@ -44,9 +48,13 @@ export function ForecastsPage() {
   const toggleFallbackMutation = useToggleFallbackMutation();
 
   const activeOutlet =
-    settings.outlets.find((o) => o.outletId === outletId) ?? settings.outlets[0];
+    settings.outlets.find((o) => o.outletId === outletId) ??
+    settings.outlets[0] ??
+    FIXTURE_OUTLETS[0];
   const rawItem =
-    settings.items.find((it) => it.itemId === itemId) ?? settings.items[0];
+    settings.items.find((it) => it.itemId === itemId) ??
+    settings.items[0] ??
+    FIXTURE_MENU_ITEMS[0];
   const activeItem = resolveItemForOutlet(rawItem, activeOutlet.outletId);
 
   const points = data?.points ?? [];
@@ -283,7 +291,11 @@ export function ForecastsPage() {
             </p>
             <p className="font-tabular mt-1 text-xs text-pass">
               {summary.peakPoint ? formatMytHour(summary.peakPoint.hour) : '—'} · P50{' '}
-              {summary.peakPoint?.p50 ?? 0} (+
+              {summary.peakPoint?.p50 ?? 0} (
+              {((summary.peakPoint?.recommendedPrepQty ?? 0) -
+                (summary.peakPoint?.p50 ?? 0)) >= 0
+                ? '+'
+                : ''}
               {(summary.peakPoint?.recommendedPrepQty ?? 0) -
                 (summary.peakPoint?.p50 ?? 0)}{' '}
               safety)

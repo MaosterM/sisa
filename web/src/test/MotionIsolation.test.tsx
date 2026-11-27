@@ -15,6 +15,8 @@ const authModuleSources = import.meta.glob<string>(
     '../routes/WastePage.tsx',
     '../routes/ModelLabPage.tsx',
     '../routes/SettingsPage.tsx',
+    '../routes/NotFoundPage.tsx',
+    '../components/charts/QuantileFanChart.tsx',
     '../components/charts/WasteBarChart.tsx',
     '../components/charts/BacktestChart.tsx',
     '../components/charts/DriftChart.tsx',
@@ -96,7 +98,7 @@ describe('Motion Isolation & prefers-reduced-motion Guardrails', () => {
 
   it('verifies AppLayout, authenticated routes, and new charts/tables never import from components/public', () => {
     const entries = Object.entries(authModuleSources);
-    expect(entries).toHaveLength(12);
+    expect(entries).toHaveLength(14);
 
     for (const [fileName, content] of entries) {
       expect(content, `${fileName} must not import from components/public`).not.toMatch(

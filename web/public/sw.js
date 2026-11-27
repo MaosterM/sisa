@@ -57,36 +57,46 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-async function handleFontRequest(request) {
-  const cache = await caches.open(FONT_CACHE);
-  const cached = await cache.match(request, { ignoreVary: true });
-
+function handleFontRequest(request, event) {
   const networkPromise = fetch(request)
-    .then((response) => {
+    .then(async (response) => {
       if (response && response.ok) {
-        cache.put(request, response.clone());
+        const cache = await caches.open(FONT_CACHE);
+        await cache.put(request, response.clone());
       }
       return response;
     })
     .catch(() => null);
 
-  if (cached) {
-    return cached;
+  if (event && typeof event.waitUntil === 'function') {
+    event.waitUntil(networkPromise);
   }
 
-  const networkResponse = await networkPromise;
-  if (networkResponse) {
-    return networkResponse;
-  }
+  return (async () => {
+    const cache = await caches.open(FONT_CACHE);
+    const cached = await cache.match(request, { ignoreVary: true });
 
-  if (request.url.includes('fonts.googleapis.com')) {
+    if (cached) {
+      return cached;
+    }
+
+    const networkResponse = await networkPromise;
+    if (networkResponse) {
+      return networkResponse;
+    }
+
+    if (request.url.includes('fonts.googleapis.com')) {
+      return new Response('', {
+        status: 200,
+        headers: { 'Content-Type': 'text/css; charset=utf-8' },
+      });
+    }
+
     return new Response('', {
       status: 200,
-      headers: { 'Content-Type': 'text/css; charset=utf-8' },
+      headers: { 'Content-Type': 'font/woff2' },
     });
-  }
-
-  return new Response('', { status: 200 });
+  })();
 }
 
 async function handleNavigateRequest(request) {
@@ -152,7 +162,7 @@ self.addEventListener('fetch', (event) => {
     url.hostname === 'fonts.googleapis.com' ||
     url.hostname === 'fonts.gstatic.com'
   ) {
-    event.respondWith(handleFontRequest(request));
+    event.respondWith(handleFontRequest(request, event));
     return;
   }
 

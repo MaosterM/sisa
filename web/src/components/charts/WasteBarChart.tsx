@@ -68,13 +68,13 @@ function WasteBarChartInner({
       padding: 0.34,
     });
 
-    const maxVal = Math.max(
-      metric === 'myr' ? 10 : 1,
-      ...buckets.map((b) => (metric === 'myr' ? b.totalMyr : b.totalKg)),
-    );
+    const metricValues = buckets
+      .map((b) => (metric === 'myr' ? b.totalMyr : b.totalKg))
+      .filter((v) => Number.isFinite(v));
+    const maxVal = Math.max(metric === 'myr' ? 10 : 1, ...metricValues);
 
     const ySc = scaleLinear<number>({
-      domain: [0, Math.ceil(maxVal * 1.18)],
+      domain: [0, Math.ceil((Number.isFinite(maxVal) ? maxVal : 10) * 1.18)],
       range: [innerHeight, 0],
       nice: true,
     });
@@ -185,17 +185,19 @@ export function WasteBarChart({
   const buckets = useMemo(() => {
     const grouped = new Map<string, DailyWasteBucket>();
     for (const row of logs) {
+      const safeMyr = Number.isFinite(row.liveMyrLoss) ? row.liveMyrLoss : 0;
+      const safeKg = Number.isFinite(row.kg) ? row.kg : 0;
       const existing = grouped.get(row.businessDate);
       if (existing) {
-        existing.totalMyr = Number((existing.totalMyr + row.liveMyrLoss).toFixed(2));
-        existing.totalKg = Number((existing.totalKg + row.kg).toFixed(2));
+        existing.totalMyr = Number((existing.totalMyr + safeMyr).toFixed(2));
+        existing.totalKg = Number((existing.totalKg + safeKg).toFixed(2));
         existing.entries += 1;
       } else {
         grouped.set(row.businessDate, {
           businessDate: row.businessDate,
           label: formatDayShort(row.businessDate),
-          totalMyr: Number(row.liveMyrLoss.toFixed(2)),
-          totalKg: Number(row.kg.toFixed(2)),
+          totalMyr: Number(safeMyr.toFixed(2)),
+          totalKg: Number(safeKg.toFixed(2)),
           entries: 1,
         });
       }

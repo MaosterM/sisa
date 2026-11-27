@@ -30,6 +30,13 @@ import {
 import { formatMytDateTime } from '@/lib/utils';
 import type { ModelVersion } from '@/types/domain';
 
+function formatSignedPct(ratio: number, decimals = 1): string {
+  if (!Number.isFinite(ratio)) return '+0.0%';
+  const pct = Number((ratio * 100).toFixed(decimals));
+  const safePct = Math.abs(pct) === 0 ? 0 : pct;
+  return `${safePct >= 0 ? '+' : ''}${safePct.toFixed(decimals)}%`;
+}
+
 export function ModelLabPage() {
   const { data: modelState } = useModelVersions();
   const { data: backtestData } = useModelBacktests();
@@ -117,7 +124,7 @@ export function ModelLabPage() {
           </h1>
           <p className="mt-1 text-sm text-pass">
             Compare <span className="font-tabular">SeasonalNaive</span>,{' '}
-            <span className="font-tabular">AutoETS</span>, and{' '}
+            <span className="font-tabular">AutoETS (ETS)</span>, and{' '}
             <span className="font-tabular">LightGBM</span> quantile models across 8
             rolling-origin folds before promoting to production.
           </p>
@@ -166,7 +173,7 @@ export function ModelLabPage() {
             <div className="rounded-lg border border-kopi/15 bg-marble p-3">
               <p className="text-xs text-pass">Bias</p>
               <p className="font-tabular text-xl font-bold text-kopi">
-                +{(champion.bias * 100).toFixed(1)}%
+                {formatSignedPct(champion.bias)}
               </p>
             </div>
             <div className="rounded-lg border border-kopi/15 bg-marble p-3">
@@ -339,7 +346,7 @@ export function ModelLabPage() {
                         {(version.wape * 100).toFixed(1)}%
                       </td>
                       <td className="font-tabular px-3 py-3 text-pass">
-                        +{(version.bias * 100).toFixed(1)}%
+                        {formatSignedPct(version.bias)}
                       </td>
                       <td className="font-tabular px-3 py-3 font-semibold text-kopi">
                         {version.pinballLoss.toFixed(2)}
