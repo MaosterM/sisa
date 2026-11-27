@@ -8,6 +8,27 @@ export const STORAGE_KEYS = {
 
 export type SisaStorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS];
 
+const RESERVED_PROTOTYPE_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  'toLocaleString',
+]);
+
+export function isSafeIdentifierKey(key: unknown): key is string {
+  return (
+    typeof key === 'string' &&
+    key.trim().length > 0 &&
+    !RESERVED_PROTOTYPE_KEYS.has(key) &&
+    !Object.prototype.hasOwnProperty.call(Object.prototype, key)
+  );
+}
+
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
@@ -21,7 +42,10 @@ function isStringArray(val: unknown): val is string[] {
 }
 
 function isStringRecord(val: unknown): val is Record<string, string> {
-  return isPlainObject(val) && Object.values(val).every((v) => typeof v === 'string');
+  if (!isPlainObject(val)) return false;
+  return Object.getOwnPropertyNames(val).every(
+    (k) => isSafeIdentifierKey(k) && typeof val[k] === 'string',
+  );
 }
 
 function isOptionalString(val: unknown): boolean {
@@ -124,8 +148,8 @@ function isValidPrepTask(val: unknown): boolean {
   if (!isPlainObject(val)) return false;
   return (
     typeof val.taskId === 'string' &&
-    typeof val.outletId === 'string' &&
-    typeof val.itemId === 'string' &&
+    isSafeIdentifierKey(val.outletId) &&
+    isSafeIdentifierKey(val.itemId) &&
     typeof val.itemName === 'string' &&
     typeof val.station === 'string' &&
     isFiniteNumber(val.hour) &&
@@ -155,7 +179,7 @@ function isValidPendingMutation(val: unknown): boolean {
 function isValidTodayPrepState(val: unknown): boolean {
   if (!isPlainObject(val)) return false;
   if (
-    typeof val.selectedOutletId !== 'string' ||
+    !isSafeIdentifierKey(val.selectedOutletId) ||
     typeof val.businessDate !== 'string' ||
     typeof val.simulateFallback !== 'boolean' ||
     !isPlainObject(val.tasksByOutlet) ||
@@ -165,8 +189,12 @@ function isValidTodayPrepState(val: unknown): boolean {
   ) {
     return false;
   }
-  return Object.values(val.tasksByOutlet).every(
-    (list) => Array.isArray(list) && list.every(isValidPrepTask),
+  const tasksMap = val.tasksByOutlet as Record<string, unknown>;
+  return Object.getOwnPropertyNames(tasksMap).every(
+    (outletKey) =>
+      isSafeIdentifierKey(outletKey) &&
+      Array.isArray(tasksMap[outletKey]) &&
+      tasksMap[outletKey].every(isValidPrepTask),
   );
 }
 
@@ -184,8 +212,8 @@ function isValidWasteLogsState(val: unknown): boolean {
     (e) =>
       isPlainObject(e) &&
       typeof e.wasteLogId === 'string' &&
-      typeof e.outletId === 'string' &&
-      typeof e.itemId === 'string' &&
+      isSafeIdentifierKey(e.outletId) &&
+      isSafeIdentifierKey(e.itemId) &&
       isOptionalString(e.itemName) &&
       isOptionalString(e.station) &&
       typeof e.businessDate === 'string' &&
@@ -268,7 +296,7 @@ function isValidSettingsState(val: unknown): boolean {
   const outletsOk = val.outlets.every(
     (o) =>
       isPlainObject(o) &&
-      typeof o.outletId === 'string' &&
+      isSafeIdentifierKey(o.outletId) &&
       typeof o.chainId === 'string' &&
       typeof o.name === 'string' &&
       typeof o.code === 'string' &&
@@ -294,7 +322,7 @@ function isValidSettingsState(val: unknown): boolean {
   const itemsOk = val.items.every(
     (it) =>
       isPlainObject(it) &&
-      typeof it.itemId === 'string' &&
+      isSafeIdentifierKey(it.itemId) &&
       typeof it.chainId === 'string' &&
       typeof it.skuCode === 'string' &&
       typeof it.name === 'string' &&
@@ -313,7 +341,13 @@ function isValidSettingsState(val: unknown): boolean {
       isFiniteNumber(it.criticalRatio) &&
       isStringArray(it.posAliases) &&
       isPlainObject(it.outletOverrides) &&
-      Object.values(it.outletOverrides).every(isValidOutletOverride) &&
+      Object.getOwnPropertyNames(it.outletOverrides).every(
+        (overrideKey) =>
+          isSafeIdentifierKey(overrideKey) &&
+          isValidOutletOverride(
+            (it.outletOverrides as Record<string, unknown>)[overrideKey],
+          ),
+      ) &&
       typeof it.isActive === 'boolean' &&
       typeof it.updatedAt === 'string',
   );

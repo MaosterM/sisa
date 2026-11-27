@@ -10,12 +10,15 @@ import { QuantileFanChart } from '@/components/charts/QuantileFanChart';
 import { ForecastGrid } from '@/components/tables/ForecastGrid';
 import { WasteGrid } from '@/components/tables/WasteGrid';
 import {
+  buildForecastSeries,
   FIXTURE_INITIAL_WASTE_LOGS,
   FIXTURE_MENU_ITEMS,
+  FIXTURE_OUTLETS,
   getDefaultModelChampionState,
   getDefaultOnboardingState,
   getDefaultSettingsState,
   getDefaultTodayPrepState,
+  resolveItemForOutlet,
 } from '@/data/fixtures';
 import {
   evaluateCsvDataQuality,
@@ -25,6 +28,7 @@ import {
 } from '@/lib/csv';
 import { createSisaQueryClient, useCreateWasteLogMutation } from '@/lib/queries';
 import {
+  isSafeIdentifierKey,
   isValidStorageShape,
   readStorage,
   resetAllSisaStorage,
@@ -468,5 +472,159 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
     );
     expect(howItWorksSrc).not.toContain('+{(champion.bias');
     expect(howItWorksSrc).toContain('formatSignedPct(champion.bias)');
+  });
+
+  it('T5-10: guards prototype-key IDs (constructor, __proto__, hasOwnProperty, toString) across storage, /today, and /forecasts (HIGH-R3-1)', async () => {
+    const protoKeys = [
+      '__proto__',
+      'constructor',
+      'prototype',
+      'toString',
+      'valueOf',
+      'hasOwnProperty',
+      'isPrototypeOf',
+      'propertyIsEnumerable',
+      'toLocaleString',
+    ] as const;
+
+    for (const key of protoKeys) {
+      expect(isSafeIdentifierKey(key)).toBe(false);
+    }
+    expect(isSafeIdentifierKey('out_bangsar_01')).toBe(true);
+    expect(isSafeIdentifierKey('')).toBe(false);
+
+    // 1. Storage validation rejects prototype keys in selectedOutletId, outletId, itemId, tasksByOutlet, outletOverrides, columnMapping
+    for (const key of ['constructor', '__proto__', 'hasOwnProperty', 'toString']) {
+      const badToday = JSON.parse(
+        JSON.stringify(getDefaultTodayPrepState()),
+      ) as Record<string, unknown>;
+      badToday.selectedOutletId = key;
+      expect(isValidStorageShape(STORAGE_KEYS.TODAY_PREP_STATE, badToday)).toBe(false);
+
+      const badTodayMap = JSON.parse(
+        `{"selectedOutletId":"out_bangsar_01","businessDate":"2026-11-26","simulateFallback":false,"tasksByOutlet":{"${key}":[]},"pendingMutations":[],"lastSyncedAtMyt":"2026-11-26T05:00:00+08:00"}`,
+      ) as unknown;
+      expect(isValidStorageShape(STORAGE_KEYS.TODAY_PREP_STATE, badTodayMap)).toBe(false);
+
+      const badSettingsOutlet = structuredClone(getDefaultSettingsState());
+      badSettingsOutlet.outlets[0].outletId = key;
+      expect(isValidStorageShape(STORAGE_KEYS.SETTINGS, badSettingsOutlet)).toBe(false);
+
+      const badSettingsItem = structuredClone(getDefaultSettingsState());
+      badSettingsItem.items[0].itemId = key;
+      expect(isValidStorageShape(STORAGE_KEYS.SETTINGS, badSettingsItem)).toBe(false);
+
+      const badOverrides = JSON.parse(
+        JSON.stringify(getDefaultSettingsState()),
+      ) as { items: Array<Record<string, unknown>> };
+      badOverrides.items[0].outletOverrides = JSON.parse(`{"${key}":{"batchSize":2}}`);
+      expect(isValidStorageShape(STORAGE_KEYS.SETTINGS, badOverrides)).toBe(false);
+
+      const badMapping = JSON.parse(
+        JSON.stringify(getDefaultOnboardingState()),
+      ) as Record<string, unknown>;
+      badMapping.columnMapping = JSON.parse(`{"${key}":"col"}`);
+      expect(isValidStorageShape(STORAGE_KEYS.ONBOARDING_STATE, badMapping)).toBe(false);
+    }
+
+    // 2. /today route renders without crashing even if localStorage has prototype-key payloads
+    for (const key of ['constructor', '__proto__', 'hasOwnProperty', 'toString']) {
+      window.localStorage.setItem(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        JSON.stringify({
+          ...getDefaultTodayPrepState(),
+          selectedOutletId: key,
+        }),
+      );
+      const { unmount } = renderRoute('/today');
+      expect(
+        await screen.findByRole('heading', { name: /Today's Kitchen Prep List/i }),
+      ).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain('Something went wrong!');
+      unmount();
+    }
+
+    // 3. Direct fixture helpers never produce NaN or prototype overrides for prototype-key IDs
+    const protoOutlets = [
+      { ...FIXTURE_OUTLETS[0], outletId: 'toString' },
+      { ...FIXTURE_OUTLETS[1], outletId: 'constructor' },
+    ];
+    const protoItems = [
+      { ...FIXTURE_MENU_ITEMS[0], itemId: 'toString' },
+      { ...FIXTURE_MENU_ITEMS[1], itemId: 'hasOwnProperty' },
+    ];
+    const resolvedProto = resolveItemForOutlet(protoItems[0], 'constructor');
+    expect(resolvedProto.criticalRatio).toBe(protoItems[0].criticalRatio);
+
+    const series = buildForecastSeries('toString', 'toString', 1, protoItems, protoOutlets);
+    expect(series).toHaveLength(24);
+    for (const pt of series) {
+      expect(Number.isFinite(pt.p10)).toBe(true);
+      expect(Number.isFinite(pt.p50)).toBe(true);
+      expect(Number.isFinite(pt.p90)).toBe(true);
+      expect(Number.isFinite(pt.recommendedPrepQty)).toBe(true);
+      if (pt.actual !== null) expect(Number.isFinite(pt.actual)).toBe(true);
+      if (pt.lastWeekActual !== null) expect(Number.isFinite(pt.lastWeekActual)).toBe(true);
+    }
+
+    // 4. /forecasts recovers cleanly when localStorage sisa:settings contains prototype-key IDs
+    const corruptSettings = structuredClone(getDefaultSettingsState());
+    corruptSettings.outlets[0].outletId = 'toString';
+    corruptSettings.items[0].itemId = 'toString';
+    window.localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(corruptSettings));
+
+    renderRoute('/forecasts');
+    await screen.findByTestId('forecast-peak-q');
+    expect(document.querySelector('main')?.textContent).not.toContain('NaN');
+  });
+
+  it('T5-11: generates unique React keys in /settings for same-millisecond item, outlet, and member additions (LOW-R3-1)', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const user = userEvent.setup();
+
+    try {
+      renderRoute('/settings');
+      expect(
+        await screen.findByRole('heading', { name: /Outlets, Menu Economics/i }),
+      ).toBeInTheDocument();
+
+      // Same-millisecond menu item additions
+      const addItemBtn = screen.getByRole('button', { name: /Add Menu Item/i });
+      await user.click(addItemBtn);
+      await user.click(addItemBtn);
+
+      // Same-millisecond outlet additions
+      await user.click(screen.getByRole('tab', { name: /Outlets & Holidays/i }));
+      const addOutletBtn = await screen.findByRole('button', { name: /Add Outlet/i });
+      await user.click(addOutletBtn);
+      await user.click(addOutletBtn);
+
+      // Same-millisecond team member additions
+      await user.click(screen.getByRole('tab', { name: /User Roles/i }));
+      const addMemberBtn = await screen.findByRole('button', { name: /Add Team Member/i });
+      await user.click(addMemberBtn);
+      await user.click(addMemberBtn);
+
+      // Verify zero duplicate-key warnings from React
+      const duplicateKeyErrors = errorSpy.mock.calls.filter((args) =>
+        args.join(' ').toLowerCase().includes('same key'),
+      );
+      expect(duplicateKeyErrors).toHaveLength(0);
+
+      // Verify persisted IDs are all unique after saving
+      await user.click(screen.getByTestId('save-all-settings-btn'));
+      expect(await screen.findByText(/All settings saved/i)).toBeInTheDocument();
+      const saved = readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+      const itemIds = saved.items.map((i) => i.itemId);
+      const outletIds = saved.outlets.map((o) => o.outletId);
+      const userIds = saved.teamMembers.map((m) => m.userId);
+      expect(new Set(itemIds).size).toBe(itemIds.length);
+      expect(new Set(outletIds).size).toBe(outletIds.length);
+      expect(new Set(userIds).size).toBe(userIds.length);
+    } finally {
+      nowSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });

@@ -21,7 +21,13 @@ import {
   resolveItemForOutlet,
   SAMPLE_BUSINESS_DATE,
 } from '@/data/fixtures';
-import { readStorage, STORAGE_KEYS, updateStorage, writeStorage } from '@/lib/storage';
+import {
+  isSafeIdentifierKey,
+  readStorage,
+  STORAGE_KEYS,
+  updateStorage,
+  writeStorage,
+} from '@/lib/storage';
 import { computeNewsvendorMetrics, interpolateNewsvendorQty } from '@/lib/utils';
 import type {
   BacktestFoldResult,
@@ -44,7 +50,7 @@ import type {
 
 let idSequence = 0;
 
-function nextUniqueSuffix(): string {
+export function nextUniqueSuffix(): string {
   idSequence = (idSequence + 1) % 1_000_000;
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -52,6 +58,42 @@ function nextUniqueSuffix(): string {
       : '';
   const seq = idSequence.toString(36).toUpperCase().padStart(3, '0');
   return `${Date.now().toString(36).toUpperCase()}_${seq}${rand ? `_${rand}` : ''}`;
+}
+
+function getOwnOutletTasks(
+  map: Record<string, PrepTask[]> | undefined,
+  key: string,
+): PrepTask[] | undefined {
+  return map && Object.hasOwn(map, key) && Array.isArray(map[key]) ? map[key] : undefined;
+}
+
+function cloneAndSetOutletTasks(
+  prevMap: Record<string, PrepTask[]> | undefined,
+  outletId: string,
+  tasks: PrepTask[],
+): Record<string, PrepTask[]> {
+  const next: Record<string, PrepTask[]> = {};
+  if (prevMap && typeof prevMap === 'object' && !Array.isArray(prevMap)) {
+    for (const key of Object.keys(prevMap)) {
+      if (isSafeIdentifierKey(key) && Array.isArray(prevMap[key])) {
+        Object.defineProperty(next, key, {
+          value: prevMap[key],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+  }
+  if (isSafeIdentifierKey(outletId)) {
+    Object.defineProperty(next, outletId, {
+      value: tasks,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return next;
 }
 
 export function getNowMytIsoString(date: Date = new Date()): string {
@@ -255,7 +297,7 @@ function projectTasksWithLiveSettings(
     settings.outlets,
     modelVersionId,
   );
-  if (!storedTasks || storedTasks.length === 0) {
+  if (!Array.isArray(storedTasks) || storedTasks.length === 0) {
     return generated;
   }
 
@@ -288,7 +330,7 @@ function loadTodayPrepResponse(outletId: string): PrepTodayResponse {
   );
   const tasks = projectTasksWithLiveSettings(
     outletId,
-    stored.tasksByOutlet?.[outletId],
+    getOwnOutletTasks(stored.tasksByOutlet, outletId),
     settings,
     modelState.championModelId,
   );
@@ -425,22 +467,26 @@ export function useSelectTodayOutletMutation() {
             STORAGE_KEYS.MODEL_CHAMPION,
             getDefaultModelChampionState(),
           );
-          const existingTasks = prev.tasksByOutlet?.[outletId];
+          const existingTasks = getOwnOutletTasks(prev.tasksByOutlet, outletId);
+          const resolvedTasks =
+            existingTasks && existingTasks.length > 0
+              ? existingTasks
+              : buildInitialPrepTasksForOutlet(
+                  outletId,
+                  settings.items,
+                  settings.outlets,
+                  modelState.championModelId,
+                );
           return {
             ...prev,
-            selectedOutletId: outletId,
-            tasksByOutlet: {
-              ...(prev.tasksByOutlet ?? {}),
-              [outletId]:
-                existingTasks && existingTasks.length > 0
-                  ? existingTasks
-                  : buildInitialPrepTasksForOutlet(
-                      outletId,
-                      settings.items,
-                      settings.outlets,
-                      modelState.championModelId,
-                    ),
-            },
+            selectedOutletId: isSafeIdentifierKey(outletId)
+              ? outletId
+              : prev.selectedOutletId,
+            tasksByOutlet: cloneAndSetOutletTasks(
+              prev.tasksByOutlet,
+              outletId,
+              resolvedTasks,
+            ),
           };
         },
       );
@@ -479,7 +525,7 @@ export function useTogglePrepTaskMutation() {
           );
           const currentList = projectTasksWithLiveSettings(
             vars.outletId,
-            prev.tasksByOutlet?.[vars.outletId],
+            getOwnOutletTasks(prev.tasksByOutlet, vars.outletId),
             settings,
             modelState.championModelId,
           );
@@ -517,10 +563,11 @@ export function useTogglePrepTaskMutation() {
 
           return {
             ...prev,
-            tasksByOutlet: {
-              ...prev.tasksByOutlet,
-              [vars.outletId]: updatedList,
-            },
+            tasksByOutlet: cloneAndSetOutletTasks(
+              prev.tasksByOutlet,
+              vars.outletId,
+              updatedList,
+            ),
             pendingMutations: nextPending,
             lastSyncedAtMyt: isOffline ? prev.lastSyncedAtMyt : nowMyt,
           };
@@ -563,7 +610,7 @@ export function useOverridePrepQtyMutation() {
           );
           const currentList = projectTasksWithLiveSettings(
             vars.outletId,
-            prev.tasksByOutlet?.[vars.outletId],
+            getOwnOutletTasks(prev.tasksByOutlet, vars.outletId),
             settings,
             modelState.championModelId,
           );
@@ -598,10 +645,11 @@ export function useOverridePrepQtyMutation() {
 
           return {
             ...prev,
-            tasksByOutlet: {
-              ...prev.tasksByOutlet,
-              [vars.outletId]: updatedList,
-            },
+            tasksByOutlet: cloneAndSetOutletTasks(
+              prev.tasksByOutlet,
+              vars.outletId,
+              updatedList,
+            ),
             pendingMutations: nextPending,
             lastSyncedAtMyt: isOffline ? prev.lastSyncedAtMyt : nowMyt,
           };
@@ -816,12 +864,19 @@ export function useUpdateSettingsMutation() {
         (prevToday) => {
           const nextTasksByOutlet: Record<string, PrepTask[]> = {};
           for (const outlet of savedSettings.outlets) {
-            nextTasksByOutlet[outlet.outletId] = projectTasksWithLiveSettings(
+            if (!isSafeIdentifierKey(outlet.outletId)) continue;
+            const projected = projectTasksWithLiveSettings(
               outlet.outletId,
-              prevToday.tasksByOutlet?.[outlet.outletId],
+              getOwnOutletTasks(prevToday.tasksByOutlet, outlet.outletId),
               savedSettings,
               modelState.championModelId,
             );
+            Object.defineProperty(nextTasksByOutlet, outlet.outletId, {
+              value: projected,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
           }
           return {
             ...prevToday,

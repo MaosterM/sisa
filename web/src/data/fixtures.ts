@@ -1,3 +1,4 @@
+import { isSafeIdentifierKey } from '@/lib/storage';
 import { computeNewsvendorMetrics, interpolateNewsvendorQty } from '@/lib/utils';
 import type {
   BacktestFoldResult,
@@ -56,7 +57,18 @@ export function resolveItemForOutlet(
   outletId: string,
 ): MenuItem {
   const base = item ?? FIXTURE_MENU_ITEMS[0];
-  const override = base.outletOverrides?.[outletId];
+  const rawOverride =
+    isSafeIdentifierKey(outletId) &&
+    base.outletOverrides &&
+    typeof base.outletOverrides === 'object' &&
+    !Array.isArray(base.outletOverrides) &&
+    Object.hasOwn(base.outletOverrides, outletId)
+      ? base.outletOverrides[outletId]
+      : undefined;
+  const override =
+    rawOverride && typeof rawOverride === 'object' && !Array.isArray(rawOverride)
+      ? rawOverride
+      : undefined;
   if (!override) return base;
 
   const sellingPriceMyr = override.sellingPriceMyr ?? base.sellingPriceMyr;
@@ -445,26 +457,26 @@ export function buildForecastSeries(
     FIXTURE_OUTLETS[0];
   const item = resolveItemForOutlet(baseItem, outlet.outletId);
 
-  const outletMultiplierMap: Record<string, number> = {
-    out_bangsar_01: 1.0,
-    out_gtown_02: 0.92,
-    out_jb_03: 1.08,
-    out_kb_04: 0.84,
-    out_ss2_05: 1.12,
-  };
-  const itemMultiplierMap: Record<string, number> = {
-    itm_curry_puff: 1.0,
-    itm_egg_tart: 0.85,
-    itm_kaya_toast: 1.35,
-    itm_half_boiled_eggs: 1.15,
-    itm_nasi_lemak: 1.1,
-    itm_curry_laksa: 0.65,
-    itm_kopi_o: 1.85,
-    itm_teh_tarik: 1.65,
-  };
+  const outletMultiplierMap = new Map<string, number>([
+    ['out_bangsar_01', 1.0],
+    ['out_gtown_02', 0.92],
+    ['out_jb_03', 1.08],
+    ['out_kb_04', 0.84],
+    ['out_ss2_05', 1.12],
+  ]);
+  const itemMultiplierMap = new Map<string, number>([
+    ['itm_curry_puff', 1.0],
+    ['itm_egg_tart', 0.85],
+    ['itm_kaya_toast', 1.35],
+    ['itm_half_boiled_eggs', 1.15],
+    ['itm_nasi_lemak', 1.1],
+    ['itm_curry_laksa', 0.65],
+    ['itm_kopi_o', 1.85],
+    ['itm_teh_tarik', 1.65],
+  ]);
 
-  const outletFactor = outletMultiplierMap[outlet.outletId] ?? 1.0;
-  const itemFactor = itemMultiplierMap[item.itemId] ?? 1.0;
+  const outletFactor = outletMultiplierMap.get(outlet.outletId) ?? 1.0;
+  const itemFactor = itemMultiplierMap.get(item.itemId) ?? 1.0;
   const points: HourlyForecastPoint[] = [];
 
   for (let dayIdx = 0; dayIdx < days; dayIdx++) {
@@ -876,7 +888,13 @@ export function getDefaultOnboardingState(): OnboardingState {
 export function getDefaultTodayPrepState(): TodayPrepPersistedState {
   const tasksByOutlet: Record<string, PrepTask[]> = {};
   for (const outlet of FIXTURE_OUTLETS) {
-    tasksByOutlet[outlet.outletId] = buildInitialPrepTasksForOutlet(outlet.outletId);
+    if (!isSafeIdentifierKey(outlet.outletId)) continue;
+    Object.defineProperty(tasksByOutlet, outlet.outletId, {
+      value: buildInitialPrepTasksForOutlet(outlet.outletId),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return {
     selectedOutletId: 'out_bangsar_01',

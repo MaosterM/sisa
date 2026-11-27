@@ -27,6 +27,7 @@ import {
 } from '@/data/fixtures';
 import {
   getNowMytIsoString,
+  nextUniqueSuffix,
   useSettingsState,
   useUpdateSettingsMutation,
 } from '@/lib/queries';
@@ -91,7 +92,7 @@ export function SettingsPage() {
     const idx = outlets.length + 1;
     const nowMyt = getNowMytIsoString();
     const newOutlet: Outlet = {
-      outletId: `out_custom_${Date.now().toString(36)}`,
+      outletId: `out_custom_${nextUniqueSuffix()}`,
       chainId: 'chn_kopi_kawan',
       code: `OUT-${String(idx).padStart(2, '0')}`,
       name: `New Kopitiam Outlet ${idx}`,
@@ -141,7 +142,7 @@ export function SettingsPage() {
       salvageValueMyr: 0,
     });
     const newItem: MenuItem = {
-      itemId: `itm_custom_${Date.now().toString(36)}`,
+      itemId: `itm_custom_${nextUniqueSuffix()}`,
       chainId: 'chn_kopi_kawan',
       skuCode: `CUS-0${idx}`,
       name: `Seasonal Kuih Batch ${idx}`,
@@ -177,7 +178,7 @@ export function SettingsPage() {
     setTeamMembers((prev) => [
       ...prev,
       {
-        userId: `usr_custom_${Date.now().toString(36)}`,
+        userId: `usr_custom_${nextUniqueSuffix()}`,
         name: `Outlet Lead ${idx}`,
         email: `lead${idx}@kopikawan.my`,
         role: 'supervisor',
