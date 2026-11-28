@@ -1,0 +1,521 @@
+// Live browser E2E specs for Tier 3 cross-slice pairwise combinations and Tier 4 Malaysian F&B workflows
+import { buildReorderedHeaders90dCsv } from '../../fixtures/csv';
+import {
+  assertMinTapTargets,
+  assertTanStackGridCapabilities,
+  assertVisxFanChart,
+  assertZeroDecorativeAnimations,
+} from '../../helpers/assertions';
+import {
+  apiRequestJson,
+  captureItemBaseline,
+  clearLocalStorageOnly,
+  expect,
+  parseMyrText,
+  resetClientAndSw,
+  restoreChampionModel,
+  restoreItemBaseline,
+  restorePrepTask,
+  selectRadixOption,
+  test,
+  warmUpServiceWorker,
+} from '../fixtures/live-context';
+
+interface ModelsApiPayload {
+  championModelId: string;
+  versions: Array<{
+    modelVersionId: string;
+    algorithm: string;
+    status: string;
+    wape: number;
+  }>;
+}
+
+test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Browser Workflows', () => {
+  test.beforeEach(async ({ page }) => {
+    await resetClientAndSw(page);
+  });
+
+  // L-T3-01: Slice 1 x Slice 2 — Reordered CSV onboarding -> /today task toggle -> /forecasts SS2 168h
+  test('L-T3-01 (Slice 1 x Slice 2): Reordered 90d CSV onboarding flows into /today and /forecasts SS2 168h', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    await page.goto('/onboarding', { waitUntil: 'networkidle' });
+
+    const ingestPromise = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().includes('/v1/ingest/csv'),
+    );
+    await page
+      .locator('input[type="file"][aria-label="Upload 90-day POS CSV"]')
+      .setInputFiles(buildReorderedHeaders90dCsv('pairwise-reordered-90d.csv'));
+    expect((await ingestPromise).status()).toBeLessThan(300);
+
+    await expect(page.getByRole('combobox', { name: 'Map timestamp column' })).toContainText('date_myt');
+    await expect(page.getByRole('combobox', { name: 'Map outlet column' })).toContainText('branch_name');
+    await expect(page.locator('main')).toContainText('540 / 540');
+
+    await page.getByTestId('complete-onboarding-btn').click();
+    await expect(page).toHaveURL(/\/today$/);
+
+    const targetTaskId = 'tsk_out_bangsar_01_itm_curry_puff_08';
+    const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
+    const initialPressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
+
+    try {
+      const patchPromise = page.waitForResponse(
+        (res) => res.request().method() === 'PATCH' && res.url().includes(`/v1/prep/tasks/${targetTaskId}`),
+      );
+      await toggleBtn.click();
+      expect((await patchPromise).status()).toBeLessThan(300);
+
+      await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      await selectRadixOption(page, 'Select Forecast Outlet', /SS2 Kopitiam/i);
+      await page.getByRole('tab', { name: '7d (168)' }).click();
+      await assertVisxFanChart(page, { requireLastWeekLabel: true });
+      await assertTanStackGridCapabilities(page, { expectVirtualSubsetMinTotal: 168 });
+    } finally {
+      await restorePrepTask(page, targetTaskId, {
+        outletId: 'out_bangsar_01',
+        status: initialPressed ? 'completed' : 'pending',
+        actualPreppedQty: null,
+      });
+    }
+  });
+
+  // L-T3-02: Slice 4 x Slice 2 — /settings batchSize & price edit re-projects /today & /forecasts Q* alignment
+  test('L-T3-02 (Slice 4 x Slice 2): /settings batchSize=5 & price edit aligns /today and /forecasts Q* after reload', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    const baselineItem = await captureItemBaseline(page, 'itm_curry_puff');
+
+    try {
+      await page.goto('/settings', { waitUntil: 'networkidle' });
+      const card = page.getByTestId('item-settings-card-itm_curry_puff');
+      await card.locator('#batch-itm_curry_puff').fill('5');
+      await card.locator('#price-itm_curry_puff').fill('5.50');
+
+      const patchPromise = page.waitForResponse(
+        (res) => res.request().method() === 'PATCH' && res.url().includes('/v1/items/itm_curry_puff'),
+      );
+      await page.getByTestId('save-economics-btn').click();
+      expect((await patchPromise).status()).toBe(200);
+
+      await clearLocalStorageOnly(page);
+      await page.goto('/today', { waitUntil: 'networkidle' });
+      const prepCard = page.getByTestId('prep-card-tsk_out_bangsar_01_itm_curry_puff_08');
+      const prepCardText = await prepCard.innerText();
+      const qMatch = prepCardText.match(/Target Q\*:\s*(\d+)/i);
+      expect(qMatch).not.toBeNull();
+      const todayQ = Number(qMatch![1]);
+      expect(todayQ % 5, `Expected Q* (${todayQ}) rounded to batchSize=5`).toBe(0);
+
+      await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      await page.getByRole('tab', { name: '24h (24)' }).click();
+      const peakQ = Number.parseInt(await page.getByTestId('forecast-peak-q').innerText(), 10);
+      expect(peakQ % 5).toBe(0);
+    } finally {
+      await restoreItemBaseline(page, 'itm_curry_puff', baselineItem);
+    }
+  });
+
+  // L-T3-03: Slice 3 x Slice 2 — /model-lab champion promotion propagates to /forecasts & /today
+  test('L-T3-03 (Slice 3 x Slice 2): /model-lab promotion updates /forecasts and /today modelVersionId headers', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    const modelsRes = await apiRequestJson<ModelsApiPayload>(page, 'GET', '/v1/models', { role: 'ds_admin' });
+    const initialChampionId = modelsRes.data.championModelId;
+    const candidate = modelsRes.data.versions
+      .filter((v) => v.modelVersionId !== initialChampionId)
+      .sort((a, b) => a.wape - b.wape)[0];
+    expect(candidate).toBeDefined();
+
+    try {
+      await page.goto('/model-lab', { waitUntil: 'networkidle' });
+      const promotePromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'POST' &&
+          res.url().includes(`/v1/models/${candidate.modelVersionId}/promote`),
+      );
+      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      await page.getByRole('button', { name: 'Confirm Promotion' }).click();
+      expect((await promotePromise).status()).toBe(200);
+
+      await clearLocalStorageOnly(page);
+      await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      await expect(page.locator('main')).toContainText(candidate.modelVersionId);
+
+      await page.goto('/today', { waitUntil: 'networkidle' });
+      await expect(page.locator('main')).toContainText(candidate.modelVersionId);
+    } finally {
+      await restoreChampionModel(page, initialChampionId);
+    }
+  });
+
+  // L-T3-04: Slice 4 x Slice 4 — /settings unitCostMyr edit immediately changes new /waste POST myrLoss
+  test('L-T3-04 (Slice 4 x Slice 4): /settings unitCostMyr edit drives server myrLoss on subsequent /waste entries', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    const baselineItem = await captureItemBaseline(page, 'itm_curry_puff');
+
+    try {
+      await page.goto('/waste', { waitUntil: 'networkidle' });
+      const firstPost = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'POST' &&
+          res.url().includes('/v1/waste-logs') &&
+          !res.url().includes('/summary'),
+      );
+      await page.getByRole('button', { name: 'Curry Puff (Karipap)' }).click();
+      await page.getByLabel('Waste quantity units').fill('5');
+      await page.getByTestId('submit-waste-btn').click();
+      const firstEntry = (await (await firstPost).json()) as { myrLoss: number };
+
+      // Double unitCostMyr in /settings and verify subsequent waste log reflects updated Co
+      const newCost = Number(((baselineItem?.unitCostMyr ?? 1.1) + 1.0).toFixed(2));
+      const newPrice = Number(Math.max(baselineItem?.sellingPriceMyr ?? 3.5, newCost + 1.5).toFixed(2));
+      await page.goto('/settings', { waitUntil: 'networkidle' });
+      const card = page.getByTestId('item-settings-card-itm_curry_puff');
+      await card.locator('#cost-itm_curry_puff').fill(newCost.toFixed(2));
+      await card.locator('#price-itm_curry_puff').fill(newPrice.toFixed(2));
+      const patchPromise = page.waitForResponse(
+        (res) => res.request().method() === 'PATCH' && res.url().includes('/v1/items/itm_curry_puff'),
+      );
+      await page.getByTestId('save-economics-btn').click();
+      expect((await patchPromise).status()).toBe(200);
+
+      await clearLocalStorageOnly(page);
+      await page.goto('/waste', { waitUntil: 'networkidle' });
+      const preSecondTotal = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+
+      const secondPost = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'POST' &&
+          res.url().includes('/v1/waste-logs') &&
+          !res.url().includes('/summary'),
+      );
+      await page.getByRole('button', { name: 'Curry Puff (Karipap)' }).click();
+      await page.getByLabel('Waste quantity units').fill('5');
+      await page.getByTestId('submit-waste-btn').click();
+      const secondEntry = (await (await secondPost).json()) as { myrLoss: number };
+      expect(secondEntry.myrLoss).toBeGreaterThan(firstEntry.myrLoss);
+
+      await clearLocalStorageOnly(page);
+      await page.reload({ waitUntil: 'networkidle' });
+      const postReloadTotal = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+      expect(postReloadTotal).toBeCloseTo(preSecondTotal + secondEntry.myrLoss, 2);
+    } finally {
+      await restoreItemBaseline(page, 'itm_curry_puff', baselineItem);
+    }
+  });
+
+  // L-T3-05: Slice 5 x Slice 3 — /model-lab promotion updates /how-it-works public model card
+  test('L-T3-05 (Slice 5 x Slice 3): /model-lab promotion reflects in unauthenticated /how-it-works model card', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    const modelsRes = await apiRequestJson<ModelsApiPayload>(page, 'GET', '/v1/models', { role: 'ds_admin' });
+    const initialChampionId = modelsRes.data.championModelId;
+    const candidate = modelsRes.data.versions
+      .filter((v) => v.modelVersionId !== initialChampionId)
+      .sort((a, b) => a.wape - b.wape)[0];
+    expect(candidate).toBeDefined();
+
+    try {
+      await page.goto('/model-lab', { waitUntil: 'networkidle' });
+      const promotePromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'POST' &&
+          res.url().includes(`/v1/models/${candidate.modelVersionId}/promote`),
+      );
+      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      await page.getByRole('button', { name: 'Confirm Promotion' }).click();
+      expect((await promotePromise).status()).toBe(200);
+
+      await clearLocalStorageOnly(page);
+      const cardRes = page.waitForResponse(
+        (res) => res.request().method() === 'GET' && res.url().includes('/v1/public/model-card'),
+      );
+      await page.goto('/how-it-works', { waitUntil: 'networkidle' });
+      expect((await cardRes).status()).toBe(200);
+      await expect(page.locator('main')).toContainText(
+        new RegExp(candidate.modelVersionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
+      );
+    } finally {
+      await restoreChampionModel(page, initialChampionId);
+    }
+  });
+
+  // L-T3-06: Feat #12 x Slice 2 — Role switcher supervisor + touch tap targets + offline sync
+  test('L-T3-06 (Feat #12 x Slice 2): Supervisor role, >=44px tap targets, zero animations & offline sync on /today', async ({
+    page,
+    context,
+    liveRuntimeGuard,
+  }) => {
+    liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
+    liveRuntimeGuard.allowApiErrors = true;
+
+    await page.goto('/onboarding', { waitUntil: 'networkidle' });
+    await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
+    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+
+    await warmUpServiceWorker(page, '/today');
+    await assertMinTapTargets(page, 44, 'main');
+    await assertZeroDecorativeAnimations(page);
+
+    const targetTaskId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
+    const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
+    const initialPressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
+
+    try {
+      await page.route('**/v1/**', (route) => route.abort('internetdisconnected'));
+      await context.setOffline(true);
+
+      await toggleBtn.click();
+      await expect(page.getByText(/Pending Sync \(1\)/i)).toBeVisible();
+
+      await page.unroute('**/v1/**');
+      await context.setOffline(false);
+
+      const syncPatch = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'PATCH' &&
+          res.url().includes(`/v1/prep/tasks/${targetTaskId}`) &&
+          res.status() < 300,
+      );
+      await page.getByRole('button', { name: /Sync Now \(1\)/i }).click();
+      await syncPatch;
+    } finally {
+      await context.setOffline(false).catch(() => undefined);
+      await page.unroute('**/v1/**').catch(() => undefined);
+      await restorePrepTask(page, targetTaskId, {
+        outletId: 'out_bangsar_01',
+        status: initialPressed ? 'completed' : 'pending',
+        actualPreppedQty: null,
+      });
+    }
+  });
+
+  // L-T4-01: 05:30 MYT Bangsar Kopitiam Supervisor Shift (Wi-Fi Drop, 3 Mutations & Replay Persistence)
+  test('L-T4-01: 05:30 MYT Bangsar Kopitiam Supervisor shift survives Wi-Fi drop and replays all mutations to server', async ({
+    page,
+    context,
+    liveRuntimeGuard,
+  }) => {
+    liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
+    liveRuntimeGuard.allowApiErrors = true;
+
+    await page.goto('/onboarding', { waitUntil: 'networkidle' });
+    await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
+    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+
+    await warmUpServiceWorker(page, '/today');
+    await expect(page.getByTestId('online-status-badge')).toContainText(/Online/i);
+
+    const karipapId = 'tsk_out_bangsar_01_itm_curry_puff_08';
+    const toastId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
+    const nasiId = 'tsk_out_bangsar_01_itm_nasi_lemak_12';
+
+    const initKaripapPressed = (await page.getByTestId(`prep-toggle-${karipapId}`).getAttribute('aria-pressed')) === 'true';
+    const initToastQty = Number.parseInt(await page.getByTestId(`prep-qty-${toastId}`).innerText(), 10);
+    const initNasiPressed = (await page.getByTestId(`prep-toggle-${nasiId}`).getAttribute('aria-pressed')) === 'true';
+
+    try {
+      // 1. Online checkoff before Wi-Fi drops
+      const onlinePatch = page.waitForResponse(
+        (res) => res.request().method() === 'PATCH' && res.url().includes(`/v1/prep/tasks/${karipapId}`),
+      );
+      await page.getByTestId(`prep-toggle-${karipapId}`).click();
+      expect((await onlinePatch).status()).toBeLessThan(300);
+
+      // 2. Drop Wi-Fi & reload offline
+      await page.route('**/v1/**', (route) => route.abort('internetdisconnected'));
+      await context.setOffline(true);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('online-status-badge')).toContainText(/Offline/i);
+
+      // 3. Perform 2 offline mutations (stepper + toggle)
+      await page.getByRole('button', { name: 'Increase Kaya Butter Toast at 08:00 MYT' }).click();
+      const offlineToastQty = Number.parseInt(await page.getByTestId(`prep-qty-${toastId}`).innerText(), 10);
+      expect(offlineToastQty).toBeGreaterThan(initToastQty);
+
+      await page.getByTestId(`prep-toggle-${nasiId}`).click();
+      await expect(page.getByText(/Pending Sync \(2\)/i)).toBeVisible();
+
+      // 4. Reconnect & sync all queued mutations
+      await page.unroute('**/v1/**');
+      await context.setOffline(false);
+      await page.getByRole('button', { name: /Sync Now \(2\)/i }).click();
+      await expect(page.getByText(/Pending Sync/i)).toHaveCount(0);
+
+      // 5. Clear browser storage & reload -> all 3 mutations persist from MongoDB/Redis
+      await clearLocalStorageOnly(page);
+      await page.reload({ waitUntil: 'networkidle' });
+      await expect(page.getByTestId(`prep-toggle-${karipapId}`)).toHaveAttribute(
+        'aria-pressed',
+        initKaripapPressed ? 'false' : 'true',
+      );
+      await expect(page.getByTestId(`prep-qty-${toastId}`)).toContainText(`${offlineToastQty}`);
+      await expect(page.getByTestId(`prep-toggle-${nasiId}`)).toHaveAttribute(
+        'aria-pressed',
+        initNasiPressed ? 'false' : 'true',
+      );
+    } finally {
+      await context.setOffline(false).catch(() => undefined);
+      await page.unroute('**/v1/**').catch(() => undefined);
+      await restorePrepTask(page, karipapId, {
+        outletId: 'out_bangsar_01',
+        status: initKaripapPressed ? 'completed' : 'pending',
+        actualPreppedQty: null,
+      });
+      await restorePrepTask(page, toastId, {
+        outletId: 'out_bangsar_01',
+        status: 'pending',
+        actualPreppedQty: Number.isFinite(initToastQty) ? initToastQty : null,
+      });
+      await restorePrepTask(page, nasiId, {
+        outletId: 'out_bangsar_01',
+        status: initNasiPressed ? 'completed' : 'pending',
+        actualPreppedQty: null,
+      });
+    }
+  });
+
+  // L-T4-02: HQ Ops Weekly Review Across Kelantan FRI_SAT (out_kb_04) vs WPKL SAT_SUN (out_bangsar_01)
+  test('L-T4-02: HQ Ops weekly review compares WPKL SAT_SUN vs Kelantan FRI_SAT across /forecasts and /today', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    await page.goto('/onboarding', { waitUntil: 'networkidle' });
+    await selectRadixOption(page, 'Workspace Role', 'HQ Ops Manager');
+    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+
+    await page.goto('/forecasts', { waitUntil: 'networkidle' });
+    await page.getByRole('tab', { name: '7d (168)' }).click();
+    const wpklSig = await assertVisxFanChart(page, { requireLastWeekLabel: true });
+    await assertTanStackGridCapabilities(page, { expectVirtualSubsetMinTotal: 168 });
+
+    // Switch to Kota Bharu Central (FRI_SAT, Group A)
+    await selectRadixOption(page, 'Select Forecast Outlet', /Kota Bharu Central/i);
+    await expect(page.locator('main')).toContainText(/FRI_SAT/i);
+    const kbSig = await assertVisxFanChart(page, { requireLastWeekLabel: true });
+    expect(kbSig.pathSignature).not.toEqual(wpklSig.pathSignature);
+
+    await page.goto('/today', { waitUntil: 'networkidle' });
+    await selectRadixOption(page, 'Select Outlet for Prep List', /Kota Bharu Central/i);
+    await expect(page.locator('[data-testid^="prep-card-tsk_out_kb_04_"]').first()).toBeVisible();
+    await assertZeroDecorativeAnimations(page);
+  });
+
+  // L-T4-03: 22:00 MYT Closing Waste Audit & Margin Re-Calibration
+  test('L-T4-03: 22:00 MYT closing Teh Tarik waste audit & /settings cost re-calibration persist on server', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    const baselineTeh = await captureItemBaseline(page, 'itm_teh_tarik');
+
+    try {
+      await page.goto('/waste', { waitUntil: 'networkidle' });
+      const beforeTotal = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+
+      const wastePost = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'POST' &&
+          res.url().includes('/v1/waste-logs') &&
+          !res.url().includes('/summary') &&
+          res.status() === 201,
+      );
+      await page.getByRole('button', { name: 'Teh Tarik' }).click();
+      await page.getByLabel('Waste quantity units').fill('8');
+      await page.getByRole('button', { name: 'End-of-day unsold' }).click();
+      await page.getByLabel('Optional waste note').fill('Rainy evening');
+      await page.getByTestId('submit-waste-btn').click();
+
+      const logged = (await (await wastePost).json()) as { myrLoss: number };
+      expect(logged.myrLoss).toBeGreaterThan(0);
+      await expect(page.getByTestId('waste-bar-chart-svg')).toBeVisible();
+      expect(parseMyrText(await page.getByTestId('waste-total-myr').innerText())).toBeCloseTo(
+        beforeTotal + logged.myrLoss,
+        2,
+      );
+
+      // Update Teh Tarik cost in /settings and verify /forecasts CR updates on server
+      const updatedCost = Number(((baselineTeh?.unitCostMyr ?? 0.9) + 0.5).toFixed(2));
+      const updatedPrice = Number(Math.max(baselineTeh?.sellingPriceMyr ?? 3.8, updatedCost + 1.0).toFixed(2));
+      const expectedCr = ((updatedPrice - updatedCost) / (updatedPrice - updatedCost + updatedCost)).toFixed(4);
+
+      await page.goto('/settings', { waitUntil: 'networkidle' });
+      const tehCard = page.getByTestId('item-settings-card-itm_teh_tarik');
+      await tehCard.locator('#cost-itm_teh_tarik').fill(updatedCost.toFixed(2));
+      await tehCard.locator('#price-itm_teh_tarik').fill(updatedPrice.toFixed(2));
+      const patchPromise = page.waitForResponse(
+        (res) => res.request().method() === 'PATCH' && res.url().includes('/v1/items/itm_teh_tarik'),
+      );
+      await page.getByTestId('save-economics-btn').click();
+      expect((await patchPromise).status()).toBe(200);
+
+      await clearLocalStorageOnly(page);
+      await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      await selectRadixOption(page, 'Select Forecast Menu Item', /Teh Tarik/i);
+      await expect(page.getByTestId('forecast-cr-value')).toHaveText(expectedCr);
+    } finally {
+      await restoreItemBaseline(page, 'itm_teh_tarik', baselineTeh);
+    }
+  });
+
+  // L-T4-04: DS Admin Rolling-Origin Audit, Champion Promotion & Public Showcase Sync
+  test('L-T4-04: DS Admin audits 8-fold backtest/drift, promotes challenger & verifies /forecasts + /how-it-works', async ({
+    page,
+    liveRuntimeGuard: _guard,
+  }) => {
+    await page.goto('/onboarding', { waitUntil: 'networkidle' });
+    await selectRadixOption(page, 'Workspace Role', 'Data Scientist / Admin');
+    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+
+    const modelsRes = await apiRequestJson<ModelsApiPayload>(page, 'GET', '/v1/models', { role: 'ds_admin' });
+    const initialChampionId = modelsRes.data.championModelId;
+    const candidate = modelsRes.data.versions
+      .filter((v) => v.modelVersionId !== initialChampionId)
+      .sort((a, b) => a.wape - b.wape)[0];
+    expect(candidate).toBeDefined();
+
+    try {
+      await page.goto('/model-lab', { waitUntil: 'networkidle' });
+      await expect(page.getByTestId('backtest-chart-svg')).toBeVisible();
+      await expect(page.getByTestId('drift-chart-svg')).toBeVisible();
+
+      // Toggle all metric & drift inspection modes
+      await page.getByRole('button', { name: 'Backtest: Pinball Loss' }).click();
+      await page.getByRole('button', { name: 'Drift: Coverage' }).click();
+      await page.getByRole('button', { name: 'Drift: PSI' }).click();
+
+      // Cancel once safely, then promote
+      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      await page.getByRole('button', { name: 'Cancel' }).click();
+      await expect(page.getByTestId('active-champion-badge')).toContainText(initialChampionId);
+
+      const promotePromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'POST' &&
+          res.url().includes(`/v1/models/${candidate.modelVersionId}/promote`),
+      );
+      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      await page.getByRole('button', { name: 'Confirm Promotion' }).click();
+      expect((await promotePromise).status()).toBe(200);
+
+      await clearLocalStorageOnly(page);
+      await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      await expect(page.locator('main')).toContainText(candidate.modelVersionId);
+
+      await page.goto('/how-it-works', { waitUntil: 'networkidle' });
+      await expect(page.locator('main')).toContainText(
+        new RegExp(candidate.modelVersionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
+      );
+    } finally {
+      await restoreChampionModel(page, initialChampionId);
+    }
+  });
+});
