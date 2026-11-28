@@ -1,0 +1,67 @@
+# --- Build System ---
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+# --- Project Metadata & Dependencies ---
+[project]
+name = "sisa-ml"
+version = "0.1.0"
+description = "Sisa demand forecasting, feature engineering, and newsvendor prep ML package"
+requires-python = ">=3.12"
+dependencies = [
+  "polars>=1.14",
+  "pandas>=2.2",
+  "statsforecast>=1.7",
+  "lightgbm>=4.5",
+  "mlflow>=2.17,<3.0",
+  "pymongo>=4.9",
+  "redis>=4.2",
+  "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.8",
+  "mypy>=1.13",
+]
+
+# --- Hatchling Wheel Targets ---
+[tool.hatch.build.targets.wheel]
+packages = ["sisa_features", "sisa_ml"]  # Export both shared feature and ML packages
+
+# --- Ruff Linter & Formatter ---
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["sisa_features", "sisa_ml"]
+
+# --- Mypy Type Checking ---
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+module = [
+  "statsforecast.*",
+  "lightgbm.*",
+  "mlflow.*",
+]
+ignore_missing_imports = true  # Third-party ML libraries lack complete PEP 561 stubs
+
+# --- Pytest Configuration ---
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
