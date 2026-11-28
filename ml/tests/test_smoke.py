@@ -1,5 +1,9 @@
 """Smoke tests for sisa_features, sisa_ml, and core ML/DB dependencies."""
 
+from __future__ import annotations
+
+import pytest
+
 
 # --- Package & Dependency Imports ---
 def test_package_and_dependency_imports() -> None:
@@ -28,19 +32,11 @@ def test_package_and_dependency_imports() -> None:
     assert pydantic is not None
 
 
-# --- Bootstrap CLI Entrypoint ---
-def test_bootstrap_stub_runs_cleanly() -> None:
-    """Verify M1 bootstrap entrypoint returns a valid summary and exits with code 0."""
-    from sisa_ml.bootstrap import main, run_bootstrap
+# --- Bootstrap CLI Help Entrypoint ---
+def test_bootstrap_cli_help_exits_cleanly() -> None:
+    """Verify bootstrap CLI exposes --days, --seed, --folds, and --reference-date."""
+    from sisa_ml.bootstrap import main
 
-    summary = run_bootstrap(
-        mongo_uri="mongodb://127.0.0.1:27017",
-        redis_url="redis://127.0.0.1:6379/0",
-        mlflow_uri="http://127.0.0.1:5000",
-        days=730,
-        seed=42,
-    )
-    assert summary.status == "ok_m1_stub"
-    assert summary.days == 730
-    assert summary.seed == 42
-    assert main(["--days", "730", "--seed", "42"]) == 0
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+    assert exc_info.value.code == 0

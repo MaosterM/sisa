@@ -1,0 +1,327 @@
+"""Integration tests for idempotent bootstrap, MongoDB/Redis contracts, and promotion logic."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from pymongo import UpdateOne
+
+from sisa_features.calendar import UTC_TZ
+from sisa_ml.bootstrap import (
+    _persist_models_with_promotion_order,
+    run_bootstrap,
+)
+
+
+# --- Lightweight In-Memory MongoDB & Redis Test Doubles ---
+class _InMemoryCollection:
+    """Minimal pymongo Collection double supporting indexes, upserts, bulk_write, and filters."""
+
+    def __init__(self, name: str, timeseries: dict[str, Any] | None = None) -> None:
+        self.name = name
+        self.timeseries = timeseries
+        self.docs: list[dict[str, Any]] = []
+        self.indexes: list[Any] = []
+
+    def create_indexes(self, indexes: list[Any]) -> list[str]:
+        self.indexes = list(indexes)
+        return [idx.document.get("name", f"idx_{i}") for i, idx in enumerate(indexes)]
+
+    @staticmethod
+    def _get_nested(doc: dict[str, Any], key: str) -> Any:
+        cur: Any = doc
+        for part in key.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return None
+            cur = cur[part]
+        return cur
+
+    @classmethod
+    def _matches(cls, doc: dict[str, Any], query: dict[str, Any]) -> bool:
+        for k, expected in query.items():
+            actual = cls._get_nested(doc, k)
+            if isinstance(expected, dict):
+                if "$in" in expected and actual not in expected["$in"]:
+                    return False
+                if "$ne" in expected and actual == expected["$ne"]:
+                    return False
+            elif actual != expected:
+                return False
+        return True
+
+    def _enforce_single_champion_and_sparse_keys(self, doc: dict[str, Any]) -> None:
+        if self.name == "model_versions" and doc.get("status") == "champion":
+            for other in self.docs:
+                if (
+                    other is not doc
+                    and other.get("chain_id") == doc.get("chain_id")
+                    and other.get("status") == "champion"
+                    and other.get("model_version_id") != doc.get("model_version_id")
+                ):
+                    raise RuntimeError(
+                        "E11000 duplicate key error uq_model_versions_single_champion"
+                    )
+        if (
+            self.name in ("prep_tasks", "waste_logs")
+            and "idempotency_key" in doc
+            and doc["idempotency_key"] is None
+        ):
+            raise AssertionError("Null idempotency_key must be omitted for partial string index")
+
+    def count_documents(self, query: dict[str, Any], limit: int = 0) -> int:
+        cnt = sum(1 for d in self.docs if self._matches(d, query))
+        return min(cnt, limit) if limit > 0 else cnt
+
+    def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
+        return next((d for d in self.docs if self._matches(d, query)), None)
+
+    def find(self, query: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        q = query or {}
+        return [d for d in self.docs if self._matches(d, q)]
+
+    def insert_many(self, docs: list[dict[str, Any]], ordered: bool = True) -> None:
+        for d in docs:
+            self._enforce_single_champion_and_sparse_keys(d)
+            self.docs.append(dict(d))
+
+    def update_one(self, flt: dict[str, Any], update: dict[str, Any], upsert: bool = False) -> None:
+        payload = update.get("$set", {})
+        target = self.find_one(flt)
+        if target is not None:
+            candidate = {**target, **payload}
+            self._enforce_single_champion_and_sparse_keys(candidate)
+            target.update(payload)
+        elif upsert:
+            new_doc = {**flt, **payload}
+            self._enforce_single_champion_and_sparse_keys(new_doc)
+            self.docs.append(new_doc)
+
+    def update_many(self, flt: dict[str, Any], update: dict[str, Any]) -> None:
+        payload = update.get("$set", {})
+        for d in self.docs:
+            if self._matches(d, flt):
+                d.update(payload)
+
+    def bulk_write(self, ops: list[UpdateOne], ordered: bool = False) -> None:
+        for op in ops:
+            self.update_one(op._filter, op._doc, upsert=op._upsert)
+
+
+class _InMemoryMongoDB:
+    """Minimal pymongo Database double enforcing collection creation and unique constraints."""
+
+    def __init__(self) -> None:
+        self._collections: dict[str, _InMemoryCollection] = {}
+
+    def list_collection_names(self) -> list[str]:
+        return list(self._collections.keys())
+
+    def create_collection(
+        self, name: str, timeseries: dict[str, Any] | None = None
+    ) -> _InMemoryCollection:
+        col = _InMemoryCollection(name, timeseries=timeseries)
+        self._collections[name] = col
+        return col
+
+    def __getitem__(self, name: str) -> _InMemoryCollection:
+        if name not in self._collections:
+            self._collections[name] = _InMemoryCollection(name)
+        return self._collections[name]
+
+
+class _InMemoryRedis:
+    """Minimal synchronous Redis string + hash double."""
+
+    def __init__(self) -> None:
+        self.kv: dict[str, str] = {}
+        self.hashes: dict[str, dict[str, str]] = {}
+        self.ttls: dict[str, int] = {}
+
+    def set(self, key: str, value: str, ex: int | None = None) -> bool:
+        self.kv[key] = str(value)
+        if ex is not None:
+            self.ttls[key] = ex
+        return True
+
+    def get(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    def hset(self, key: str, mapping: dict[str, str]) -> int:
+        bucket = self.hashes.setdefault(key, {})
+        bucket.update({str(k): str(v) for k, v in mapping.items()})
+        return len(mapping)
+
+    def hgetall(self, key: str) -> dict[str, str]:
+        return dict(self.hashes.get(key, {}))
+
+    def expire(self, key: str, seconds: int) -> bool:
+        self.ttls[key] = seconds
+        return True
+
+
+# --- Bootstrap End-to-End & Idempotency Tests ---
+def test_bootstrap_end_to_end_and_idempotency(tmp_path: Path) -> None:
+    """Verify full bootstrap writes 11 collections, both chains, Redis keys, and is idempotent."""
+    db = _InMemoryMongoDB()
+    rds = _InMemoryRedis()
+    mlflow_uri = (tmp_path / "mlruns").resolve().as_uri()
+    ref_date = date(2026, 11, 27)
+
+    # Use 120 days + 4 folds in unit CI test so LightGBM has 9+ training weeks (<10s runtime)
+    summary1 = run_bootstrap(
+        mlflow_uri=mlflow_uri,
+        days=120,
+        seed=42,
+        reference_date=ref_date,
+        folds=4,
+        mongo_db=db,
+        redis_client=rds,
+    )
+    assert summary1.status == "ok"
+    assert summary1.sales_inserted > 0
+    assert summary1.forecasts_upserted == (5 * 8 + 2 * 4) * 7
+    assert summary1.prep_tasks_upserted > 0
+    assert summary1.lgbm_wape < summary1.seasonal_naive_wape
+    assert summary1.champion_model_id == "lgbm_q_v2.5.0"
+
+    # All 11 collections + 26 indexes initialized
+    assert len(db.list_collection_names()) == 11
+    assert db["sales"].timeseries == {
+        "timeField": "ts",
+        "metaField": "meta",
+        "granularity": "hours",
+    }
+    total_indexes = sum(len(db[c].indexes) for c in db.list_collection_names())
+    assert total_indexes == 26
+
+    # Both chains seeded for multi-tenant isolation tests
+    assert len(db["outlets"].find({"chain_id": "chn_kopi_kawan"})) == 5
+    assert len(db["outlets"].find({"chain_id": "chn_mamak_maju"})) == 2
+    assert len(db["items"].find({"chain_id": "chn_kopi_kawan"})) == 8
+    assert len(db["items"].find({"chain_id": "chn_mamak_maju"})) == 4
+    assert len(db["waste_logs"].find({"chain_id": "chn_kopi_kawan"})) == 4
+    assert len(db["waste_logs"].find({"chain_id": "chn_mamak_maju"})) == 2
+
+    # All 3 models stored; single champion invariant honored
+    models = db["model_versions"].find()
+    assert len(models) == 3
+    champions = [m for m in models if m["status"] == "champion"]
+    assert len(champions) == 1
+    assert champions[0]["algorithm"] == "lgbm_quantile"
+    assert len(champions[0]["backtest_folds"]) == 4
+    assert len(champions[0]["drift_series"]) == 4
+
+    # Check TTLs on forecasts (365d for day 1 vs 30d for day 2+)
+    fc_day1 = db["forecasts"].find_one(
+        {"outlet_id": "out_bangsar_01", "item_id": "itm_curry_puff", "horizon_day": 1}
+    )
+    fc_day2 = db["forecasts"].find_one(
+        {"outlet_id": "out_bangsar_01", "item_id": "itm_curry_puff", "horizon_day": 2}
+    )
+    assert fc_day1 is not None and fc_day2 is not None
+    assert (fc_day1["expires_at"] - fc_day2["expires_at"]).days > 300
+    assert len(fc_day1["hours"]) == 24
+
+    # Check Redis warmup camelCase keys for both chains
+    fc_ver = rds.get("sisa:v1:fc_ver:chn_kopi_kawan:2026-11-27")
+    assert fc_ver is not None
+    today_raw = rds.get(f"sisa:v1:today:chn_kopi_kawan:out_bangsar_01:2026-11-27:v{fc_ver}")
+    assert today_raw is not None
+    today_json = json.loads(today_raw)
+    assert today_json["outletId"] == "out_bangsar_01"
+    assert today_json["timezone"] == "Asia/Kuala_Lumpur"
+    assert today_json["freshness"]["status"] == "READY"
+    assert len(today_json["tasks"]) > 0
+    assert "recommendedPrepQty" in today_json["tasks"][0]
+
+    prep_hash = rds.hgetall("sisa:v1:prep_state:chn_kopi_kawan:out_bangsar_01:2026-11-27")
+    assert prep_hash.get("_hydrated") == "1"
+
+    mamak_ver = rds.get("sisa:v1:fc_ver:chn_mamak_maju:2026-11-27")
+    assert mamak_ver is not None
+    assert rds.get(f"sisa:v1:today:chn_mamak_maju:out_mamak_kl_01:2026-11-27:v{mamak_ver}")
+
+    # Idempotency check: re-run must insert 0 sales and keep counts identical
+    sales_count_before = len(db["sales"].docs)
+    fc_count_before = len(db["forecasts"].docs)
+    task_count_before = len(db["prep_tasks"].docs)
+
+    summary2 = run_bootstrap(
+        mlflow_uri=mlflow_uri,
+        days=120,
+        seed=42,
+        reference_date=ref_date,
+        folds=4,
+        mongo_db=db,
+        redis_client=rds,
+    )
+    assert summary2.sales_inserted == 0
+    assert len(db["sales"].docs) == sales_count_before
+    assert len(db["forecasts"].docs) == fc_count_before
+    assert len(db["prep_tasks"].docs) == task_count_before
+    assert len(db["model_versions"].docs) == 3
+
+
+def test_negative_promotion_keeps_seasonal_naive_champion() -> None:
+    """Prove LightGBM is NOT promoted when its WAPE >= champion or gates fail."""
+    db = _InMemoryMongoDB()
+    now = datetime.now(UTC_TZ)
+    base_doc = {
+        "chain_id": "__global__",
+        "mlflow_run_id": "run_1",
+        "artifact_uri": "file:///tmp",
+        "feature_schema_version": "sisa_features_v1.3",
+        "trained_at": now,
+        "backtest_window": {"start_date": "2026-10-01", "end_date": "2026-11-26", "folds": 4},
+        "wape": 0.25,
+        "bias": 0.01,
+        "pinball_loss": 2.0,
+        "metrics_detail": {
+            "pinball_p10": 1.4,
+            "pinball_p50": 2.8,
+            "pinball_p90": 1.8,
+            "coverage_80": 0.79,
+        },
+        "promoted_at": None,
+        "promoted_by": None,
+    }
+    docs = [
+        {
+            **base_doc,
+            "model_version_id": "seasonal_naive_v1.0.0",
+            "name": "SN",
+            "algorithm": "seasonal_naive",
+            "status": "champion",
+        },
+        {
+            **base_doc,
+            "model_version_id": "ets_mstl_v1.4.0",
+            "name": "ETS",
+            "algorithm": "ets",
+            "status": "archived",
+        },
+        {
+            **base_doc,
+            "model_version_id": "lgbm_q_v2.5.0",
+            "name": "LGBM",
+            "algorithm": "lgbm_quantile",
+            "status": "challenger",
+            "wape": 0.28,
+        },
+    ]
+
+    _persist_models_with_promotion_order(
+        db=db,
+        model_docs=docs,
+        chain_scope="__global__",
+        promoted_lgbm=False,
+    )
+
+    sn = db["model_versions"].find_one({"model_version_id": "seasonal_naive_v1.0.0"})
+    lgbm = db["model_versions"].find_one({"model_version_id": "lgbm_q_v2.5.0"})
+    assert sn is not None and sn["status"] == "champion"
+    assert lgbm is not None and lgbm["status"] == "challenger"
+    assert lgbm["promoted_at"] is None
