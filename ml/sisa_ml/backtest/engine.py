@@ -403,8 +403,8 @@ def run_rolling_backtest(
     seed: int = 42,
     ets_model: str = "ANA",
     ets_trailing_days: int = 14,
-    lgbm_max_train_days: int = 140,
-    lgbm_n_estimators: int = 90,
+    lgbm_max_train_days: int = 126,
+    lgbm_n_estimators: int = 75,
     run_ets: bool = True,
     train_final_lgbm: bool = True,
 ) -> BacktestReport:

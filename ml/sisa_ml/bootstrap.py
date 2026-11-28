@@ -9,7 +9,6 @@ import os
 import random
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal
 from typing import Any
 
 import polars as pl
@@ -298,7 +297,7 @@ _COLLECTION_SPECS: tuple[_CollectionSpec, ...] = (
 
 def _dec(value: float, places: int = 2) -> Decimal128:
     """Format float to fixed-decimal BSON Decimal128."""
-    return Decimal128(Decimal(f"{value:.{places}f}"))
+    return Decimal128(f"{value:.{places}f}")
 
 
 def ensure_collections_and_indexes_sync(db: Any) -> None:
@@ -361,11 +360,14 @@ def run_training_and_backtest(
         train_final_lgbm=(benchmark_chain_id is None),
     )
 
-    # Fit final LightGBM bundle across all active chains so all tenants have native categories
+    # Fit final LightGBM bundle across all active chains using only trailing 180d history
     final_bundle = report.final_lgbm_bundle
     if final_bundle is None:
-        sales_hourly = normalize_sales_hourly(sales_df).filter(pl.col("ts") < cutoff_utc)
-        first_origin = eval_end_date - timedelta(days=140)
+        lookback_start = cutoff_utc - timedelta(days=180)
+        sales_hourly = normalize_sales_hourly(
+            sales_df.filter((pl.col("ts") >= lookback_start) & (pl.col("ts") < cutoff_utc))
+        )
+        first_origin = eval_end_date - timedelta(days=126)
         origins: list[datetime] = []
         cur = first_origin
         while cur <= eval_end_date:
@@ -380,7 +382,7 @@ def run_training_and_backtest(
             weather_df=weather_df,
         ).filter(pl.col("ts") < cutoff_utc)
         if not train_pool.is_empty():
-            final_bundle = train_lgbm_quantile(train_df=train_pool, seed=seed)
+            final_bundle = train_lgbm_quantile(train_df=train_pool, seed=seed, n_estimators=75)
 
     registry = SisaMLflowRegistry(
         tracking_uri=mlflow_uri,
@@ -648,20 +650,24 @@ def _seed_sales_if_needed(db: Any, sales_df: pl.DataFrame, chain_ids: list[str])
             )
             continue
 
-        sub = sales_df.filter(pl.col("chain_id") == chain_id)
+        sub = sales_df.filter(pl.col("chain_id") == chain_id).with_columns(
+            pl.col("ts").dt.strftime("%Y%m%dT%H").alias("_ts_tag")
+        )
         outlets_col = sub["outlet_id"].to_list()
         items_col = sub["item_id"].to_list()
         ts_col = sub["ts"].to_list()
+        ts_tag_col = sub["_ts_tag"].to_list()
         bdate_col = sub["business_date"].to_list()
         hour_col = sub["hour_myt"].to_list()
         units_col = sub["units_sold"].to_list()
         rev_col = sub["gross_revenue_myr"].to_list()
 
         batch: list[dict[str, Any]] = []
-        for out_id, itm_id, ts_val, bdate_str, h_myt, units, rev in zip(
+        for out_id, itm_id, ts_val, ts_tag, bdate_str, h_myt, units, rev in zip(
             outlets_col,
             items_col,
             ts_col,
+            ts_tag_col,
             bdate_col,
             hour_col,
             units_col,
@@ -679,10 +685,10 @@ def _seed_sales_if_needed(db: Any, sales_df: pl.DataFrame, chain_ids: list[str])
                     "business_date": bdate_str,
                     "hour_myt": int(h_myt),
                     "units_sold": int(units),
-                    "gross_revenue_myr": _dec(float(rev), 2),
+                    "gross_revenue_myr": Decimal128(f"{rev:.2f}"),
                     "event_type": "sale",
                     "source": "csv",
-                    "pos_tx_id": f"seed_{out_id}_{itm_id}_{ts_val.strftime('%Y%m%dT%H')}",
+                    "pos_tx_id": f"seed_{out_id}_{itm_id}_{ts_tag}",
                     "ingested_at": ingested_at,
                 }
             )
@@ -840,8 +846,9 @@ def run_bootstrap(
         )
 
         # Step 5: Generate 7-day (168h) forecasts & Day-1 prep_tasks for both chains
+        recent_sales_40d = dataset.sales_df.filter(pl.col("ts") >= (cutoff_ts - timedelta(days=40)))
         horizon_features = build_feature_frame(
-            sales_df=dataset.sales_df,
+            sales_df=recent_sales_40d,
             outlets_df=dataset.outlets_df,
             items_df=dataset.items_df,
             cutoff_ts=cutoff_ts,
@@ -856,7 +863,7 @@ def run_bootstrap(
             )
         else:
             pred_df = forecast_seasonal_naive(
-                sales_df=dataset.sales_df,
+                sales_df=recent_sales_40d,
                 outlets_df=dataset.outlets_df,
                 items_df=dataset.items_df,
                 cutoff_ts=cutoff_ts,

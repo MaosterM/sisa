@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import lightgbm as lgb
 import mlflow
 from mlflow.exceptions import MlflowException
 
@@ -143,11 +144,14 @@ class SisaMLflowRegistry:
 
             registered_version: str | None = None
             if algorithm == "lgbm_quantile" and lgbm_bundle is not None:
+                req_spec = [f"lightgbm=={lgb.__version__}"]
                 for alpha in QUANTILE_ALPHAS:
                     q_tag = int(round(alpha * 100))
+                    # Explicit pip_requirements skips slow subprocess pip environment probing
                     mlflow.lightgbm.log_model(
                         lgbm_bundle.models[alpha],
                         artifact_path=f"model_p{q_tag}",
+                        pip_requirements=req_spec,
                     )
                 mlflow.log_dict(
                     {
