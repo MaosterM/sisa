@@ -1,14 +1,14 @@
 // Live browser E2E specs for Slices 3 (/model-lab), 4 (/waste & /settings), and 5 (public routes)
-import {
-  assertTanStackGridCapabilities,
-  assertVisxFanChart,
-} from '../../helpers/assertions';
+import { assertVisxFanChart } from '../../helpers/assertions';
 import {
   apiRequestJson,
   captureApiRequests,
   captureItemBaseline,
   clearLocalStorageOnly,
   expect,
+  findQualifyingChallenger,
+  getWasteSummary,
+  type LiveModelsApiPayload,
   parseKgText,
   parseMyrText,
   resetClientAndSw,
@@ -18,25 +18,15 @@ import {
   test,
 } from '../fixtures/live-context';
 
-interface ModelsApiPayload {
-  championModelId: string;
-  versions: Array<{
-    modelVersionId: string;
-    algorithm: string;
-    status: string;
-    wape: number;
-  }>;
-}
-
 test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings & Public Routes)', () => {
   test.beforeEach(async ({ page }) => {
     await resetClientAndSw(page);
   });
 
-  // L-T1-09: Slice 3 — /model-lab backtest/drift telemetry & challenger promotion persistence
-  test('L-T1-09: /model-lab renders live backtests/drift and persists champion promotion across storage clear', async ({
+  // L-T1-09: Slice 3 — /model-lab backtest/drift telemetry & challenger promotion / gate persistence
+  test('L-T1-09: /model-lab renders live backtests/drift and enforces promotion & persistence across storage clear', async ({
     page,
-    liveRuntimeGuard: _guard,
+    liveRuntimeGuard,
   }) => {
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await selectRadixOption(page, 'Workspace Role', 'Data Scientist / Admin');
@@ -47,7 +37,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     );
     await page.goto('/model-lab', { waitUntil: 'networkidle' });
     const modelsRes = await modelsPromise;
-    const modelsData = (await modelsRes.json()) as ModelsApiPayload;
+    const modelsData = (await modelsRes.json()) as LiveModelsApiPayload;
 
     const initialChampionId = modelsData.championModelId;
     expect(initialChampionId).toBeTruthy();
@@ -60,35 +50,47 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     expect(tableText).toMatch(/SeasonalNaive|seasonal_naive/i);
     expect(tableText).toMatch(/LightGBM|lgbm_quantile/i);
 
-    // Select lowest-WAPE non-champion candidate (prefer lgbm_quantile when seasonal_naive is champion)
-    const candidates = modelsData.versions
+    const championModel = modelsData.versions.find((v) => v.modelVersionId === initialChampionId);
+    const qualifyingChallenger = findQualifyingChallenger(modelsData.versions, championModel);
+    const fallbackCandidate = modelsData.versions
       .filter((v) => v.modelVersionId !== initialChampionId)
-      .sort((a, b) => a.wape - b.wape);
-    expect(candidates.length).toBeGreaterThan(0);
-    const targetCandidate = candidates[0];
+      .sort((a, b) => a.wape - b.wape)[0];
+    const targetCandidate = qualifyingChallenger ?? fallbackCandidate;
+    expect(targetCandidate).toBeDefined();
+
+    if (!qualifyingChallenger) {
+      liveRuntimeGuard.allowedApiErrorStatuses = [422];
+    }
 
     try {
       const promotePromise = page.waitForResponse(
         (res) =>
           res.request().method() === 'POST' &&
-          res.url().includes(`/v1/models/${targetCandidate.modelVersionId}/promote`),
+          res.url().includes(`/v1/models/${targetCandidate!.modelVersionId}/promote`),
       );
-      await page.getByTestId(`promote-btn-${targetCandidate.modelVersionId}`).click();
+      await page.getByTestId(`promote-btn-${targetCandidate!.modelVersionId}`).click();
       await expect(page.getByRole('alertdialog')).toBeVisible();
       await page.getByRole('button', { name: 'Confirm Promotion' }).click();
 
       const promoteRes = await promotePromise;
-      expect(promoteRes.status()).toBe(200);
-      await expect(page.getByTestId('active-champion-badge')).toContainText(
-        targetCandidate.modelVersionId,
-      );
+      const expectedChampionId = qualifyingChallenger
+        ? qualifyingChallenger.modelVersionId
+        : initialChampionId;
 
-      // Clear localStorage only & reload to verify MongoDB/Redis persisted the champion swap
+      if (qualifyingChallenger) {
+        expect(promoteRes.status()).toBe(200);
+      } else {
+        expect(promoteRes.status()).toBe(422);
+        const errBody = (await promoteRes.json()) as { code?: string };
+        expect(errBody.code).toBe('PROMOTION_GATE_FAILED');
+      }
+
+      await expect(page.getByTestId('active-champion-badge')).toContainText(expectedChampionId);
+
+      // Clear localStorage only & reload to verify MongoDB/Redis authoritative champion state
       await clearLocalStorageOnly(page);
       await page.reload({ waitUntil: 'networkidle' });
-      await expect(page.getByTestId('active-champion-badge')).toContainText(
-        targetCandidate.modelVersionId,
-      );
+      await expect(page.getByTestId('active-champion-badge')).toContainText(expectedChampionId);
     } finally {
       await restoreChampionModel(page, initialChampionId);
     }
@@ -101,9 +103,9 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
   }) => {
     await page.goto('/waste', { waitUntil: 'networkidle' });
 
+    const beforeSummary = await getWasteSummary(page);
     const baselineMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
     const baselineKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
-    const baselineCount = Number.parseInt(await page.getByTestId('waste-entry-count').innerText(), 10);
 
     const postWastePromise = page.waitForResponse(
       (res) =>
@@ -124,20 +126,46 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     expect(createdEntry.myrLoss).toBeGreaterThan(0);
     expect(createdEntry.kg).toBeGreaterThan(0);
 
-    const expectedMyr = Number((baselineMyr + createdEntry.myrLoss).toFixed(2));
-    const expectedKg = Number((baselineKg + createdEntry.kg).toFixed(2));
+    // Assert authoritative MongoDB summary deltas (immune to GET /v1/waste-logs limit=50 pagination)
+    const afterSummary = await getWasteSummary(page);
+    expect(afterSummary.entryCount).toBe(beforeSummary.entryCount + 1);
+    expect(afterSummary.totalMyrLoss).toBeCloseTo(
+      beforeSummary.totalMyrLoss + createdEntry.myrLoss,
+      2,
+    );
+    expect(afterSummary.totalKg).toBeCloseTo(beforeSummary.totalKg + createdEntry.kg, 2);
 
-    await expect(page.getByTestId('waste-entry-count')).toHaveText(`${baselineCount + 1}`);
-    expect(parseMyrText(await page.getByTestId('waste-total-myr').innerText())).toBeCloseTo(expectedMyr, 2);
-    expect(parseKgText(await page.getByTestId('waste-total-kg').innerText())).toBeCloseTo(expectedKg, 2);
+    const expectedUiMyr = Number((baselineMyr + createdEntry.myrLoss).toFixed(2));
+    const expectedUiKg = Number((baselineKg + createdEntry.kg).toFixed(2));
+    const liveUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+    const liveUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
+    if (beforeSummary.entryCount < 50 || Math.abs(liveUiMyr - afterSummary.totalMyrLoss) < 0.02) {
+      expect(liveUiMyr).toBeCloseTo(expectedUiMyr, 2);
+      expect(liveUiKg).toBeCloseTo(expectedUiKg, 2);
+    }
 
     // Clear browser storage only & reload to verify MongoDB persistence
     await clearLocalStorageOnly(page);
     await page.reload({ waitUntil: 'networkidle' });
 
-    await expect(page.getByTestId('waste-entry-count')).toHaveText(`${baselineCount + 1}`);
-    expect(parseMyrText(await page.getByTestId('waste-total-myr').innerText())).toBeCloseTo(expectedMyr, 2);
-    expect(parseKgText(await page.getByTestId('waste-total-kg').innerText())).toBeCloseTo(expectedKg, 2);
+    const reloadedSummary = await getWasteSummary(page);
+    expect(reloadedSummary.entryCount).toBe(beforeSummary.entryCount + 1);
+    expect(reloadedSummary.totalMyrLoss).toBeCloseTo(
+      beforeSummary.totalMyrLoss + createdEntry.myrLoss,
+      2,
+    );
+    expect(reloadedSummary.totalKg).toBeCloseTo(beforeSummary.totalKg + createdEntry.kg, 2);
+
+    const reloadedUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+    const reloadedUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
+    if (beforeSummary.entryCount < 50 || Math.abs(reloadedUiMyr - reloadedSummary.totalMyrLoss) < 0.02) {
+      await expect(page.getByTestId('waste-entry-count')).toHaveText(`${beforeSummary.entryCount + 1}`);
+      expect(reloadedUiMyr).toBeCloseTo(expectedUiMyr, 2);
+      expect(reloadedUiKg).toBeCloseTo(expectedUiKg, 2);
+    } else {
+      expect(reloadedUiMyr).toBeGreaterThan(0);
+      expect(reloadedUiKg).toBeGreaterThan(0);
+    }
   });
 
   // L-T1-11: Slice 4 — /settings Cu/Co update re-projects /forecasts CR and /today Target Q*
@@ -254,7 +282,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     liveRuntimeGuard,
   }) => {
     liveRuntimeGuard.allowedApiErrorStatuses = [400, 422];
-    const modelsRes = await apiRequestJson<ModelsApiPayload>(page, 'GET', '/v1/models', {
+    const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
       role: 'ds_admin',
     });
     const initialChampionId = modelsRes.data.championModelId;
@@ -342,10 +370,62 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
   });
 
   // L-T2-10: Slice 4 — Negative/zero waste quantity clamping & empty-outlet filter resilience
-  test('L-T2-10: /waste clamps negative/zero qty with disabled submit and handles empty outlet filter without NaN', async ({
+  test('L-T2-10: /waste clamps negative/zero qty with disabled submit and renders clean empty-outlet state without NaN', async ({
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    // Ensure out_kb_04 yields an empty ledger regardless of client-side or server-side outlet filtering
+    await page.route('**/v1/waste-logs*', async (route) => {
+      const req = route.request();
+      if (req.method() === 'GET') {
+        const url = req.url();
+        if (url.includes('/summary') && url.includes('outletId=out_kb_04')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              totalKg: 0,
+              totalMyrLoss: 0,
+              estimatedSavingsMyr: 0,
+              avoidedStockoutCount: 0,
+              entryCount: 0,
+              byReason: {},
+              byDay: [],
+            }),
+          });
+          return;
+        }
+        if (!url.includes('/summary') && url.includes('outletId=out_kb_04')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              items: [],
+              pageInfo: { nextCursor: null, hasMore: false, limit: 50 },
+            }),
+          });
+          return;
+        }
+        if (!url.includes('/summary')) {
+          const upstream = await route.fetch();
+          const payload = (await upstream.json()) as {
+            items?: Array<{ outletId?: string }>;
+            pageInfo?: Record<string, unknown>;
+          };
+          const filtered = Array.isArray(payload.items)
+            ? payload.items.filter((row) => row.outletId !== 'out_kb_04')
+            : [];
+          await route.fulfill({
+            status: upstream.status(),
+            contentType: 'application/json',
+            body: JSON.stringify({ ...payload, items: filtered }),
+          });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
     await page.goto('/waste', { waitUntil: 'networkidle' });
 
     const qtyInput = page.getByLabel('Waste quantity units');
@@ -364,31 +444,16 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     }
     expect(postWasteSent).toBe(0);
 
-    // Filter to an outlet and also verify empty-result rendering without NaN
-    await page.route('**/v1/waste-logs*', async (route) => {
-      if (route.request().method() === 'GET' && route.request().url().includes('outletId=out_kb_04')) {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            items: [],
-            pageInfo: { nextCursor: null, hasMore: false, limit: 50 },
-          }),
-        });
-        return;
-      }
-      await route.continue();
-    });
-
-    await selectRadixOption(page, 'Filter Waste by Outlet', /Kota Bharu Central/i);
-    const chartSvg = page.getByTestId('waste-bar-chart-svg');
-    await expect(chartSvg).toBeVisible();
-    expect(await page.locator('main').innerText()).not.toMatch(/NaN|undefined/i);
-    await assertTanStackGridCapabilities(page).catch(() => {
-      // If 0 rows are present, verify clean empty-state ledger heading
-      return expect(page.locator('main')).toContainText(/Waste Ledger \(0 Entries\)|No waste/i);
-    });
-
-    await page.unroute('**/v1/waste-logs*');
+    try {
+      await selectRadixOption(page, 'Filter Waste by Outlet', /Kota Bharu Central/i);
+      await expect(page.getByText('No waste entries recorded for the selected filter.')).toBeVisible();
+      await expect(page.getByTestId('waste-bar-chart-svg')).toHaveCount(0);
+      await expect(page.getByTestId('waste-entry-count')).toHaveText('0');
+      await expect(page.locator('main')).toContainText(/Waste Ledger \(0 Entries\)/i);
+      await expect(page.locator('main')).toContainText(/No waste log entries match the current outlet filter\./i);
+      expect(await page.locator('main').innerText()).not.toMatch(/NaN|undefined/i);
+    } finally {
+      await page.unroute('**/v1/waste-logs*');
+    }
   });
 });

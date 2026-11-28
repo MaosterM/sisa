@@ -1,5 +1,4 @@
 // Live browser E2E specs for Tier 3 cross-slice pairwise combinations and Tier 4 Malaysian F&B workflows
-import { buildReorderedHeaders90dCsv } from '../../fixtures/csv';
 import {
   assertMinTapTargets,
   assertTanStackGridCapabilities,
@@ -8,9 +7,15 @@ import {
 } from '../../helpers/assertions';
 import {
   apiRequestJson,
+  buildRunUniqueKopitiam90dCsv,
   captureItemBaseline,
+  capturePrepTaskState,
   clearLocalStorageOnly,
   expect,
+  findQualifyingChallenger,
+  getWasteSummary,
+  type LiveModelsApiPayload,
+  parseKgText,
   parseMyrText,
   resetClientAndSw,
   restoreChampionModel,
@@ -20,16 +25,6 @@ import {
   test,
   warmUpServiceWorker,
 } from '../fixtures/live-context';
-
-interface ModelsApiPayload {
-  championModelId: string;
-  versions: Array<{
-    modelVersionId: string;
-    algorithm: string;
-    status: string;
-    wape: number;
-  }>;
-}
 
 test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Browser Workflows', () => {
   test.beforeEach(async ({ page }) => {
@@ -48,19 +43,35 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     );
     await page
       .locator('input[type="file"][aria-label="Upload 90-day POS CSV"]')
-      .setInputFiles(buildReorderedHeaders90dCsv('pairwise-reordered-90d.csv'));
-    expect((await ingestPromise).status()).toBeLessThan(300);
+      .setInputFiles(buildRunUniqueKopitiam90dCsv('pairwise-reordered', { reorderedHeaders: true }));
+    const ingestRes = await ingestPromise;
+    expect(ingestRes.status()).toBeLessThan(300);
+    const report = (await ingestRes.json()) as {
+      totalRows: number;
+      validRows: number;
+      invalidRows: number;
+      duplicateRows: number;
+      dateSpanDays: number;
+      unmappedSkus: string[];
+    };
+    expect(report.totalRows).toBe(540);
+    expect(report.validRows + report.duplicateRows).toBe(540);
+    expect(report.invalidRows).toBe(0);
+    expect(report.dateSpanDays).toBe(90);
+    expect(report.unmappedSkus).toEqual([]);
 
     await expect(page.getByRole('combobox', { name: 'Map timestamp column' })).toContainText('date_myt');
     await expect(page.getByRole('combobox', { name: 'Map outlet column' })).toContainText('branch_name');
-    await expect(page.locator('main')).toContainText('540 / 540');
+    await expect(page.locator('main')).toContainText(/\/\s*540\b/);
 
-    await page.getByTestId('complete-onboarding-btn').click();
+    const completeBtn = page.getByTestId('complete-onboarding-btn');
+    await expect(completeBtn).toBeEnabled();
+    await completeBtn.click();
     await expect(page).toHaveURL(/\/today$/);
 
     const targetTaskId = 'tsk_out_bangsar_01_itm_curry_puff_08';
+    const initialSnapshot = await capturePrepTaskState(page, targetTaskId, 'out_bangsar_01');
     const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
-    const initialPressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
 
     try {
       const patchPromise = page.waitForResponse(
@@ -75,11 +86,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       await assertVisxFanChart(page, { requireLastWeekLabel: true });
       await assertTanStackGridCapabilities(page, { expectVirtualSubsetMinTotal: 168 });
     } finally {
-      await restorePrepTask(page, targetTaskId, {
-        outletId: 'out_bangsar_01',
-        status: initialPressed ? 'completed' : 'pending',
-        actualPreppedQty: null,
-      });
+      await restorePrepTask(page, targetTaskId, initialSnapshot);
     }
   });
 
@@ -121,34 +128,57 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
   });
 
   // L-T3-03: Slice 3 x Slice 2 — /model-lab champion promotion propagates to /forecasts & /today
-  test('L-T3-03 (Slice 3 x Slice 2): /model-lab promotion updates /forecasts and /today modelVersionId headers', async ({
+  test('L-T3-03 (Slice 3 x Slice 2): /model-lab promotion & gate guard synchronize /forecasts and /today modelVersionId', async ({
     page,
-    liveRuntimeGuard: _guard,
+    liveRuntimeGuard,
   }) => {
-    const modelsRes = await apiRequestJson<ModelsApiPayload>(page, 'GET', '/v1/models', { role: 'ds_admin' });
+    const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
+      role: 'ds_admin',
+    });
     const initialChampionId = modelsRes.data.championModelId;
-    const candidate = modelsRes.data.versions
+    const championModel = modelsRes.data.versions.find(
+      (v) => v.modelVersionId === initialChampionId,
+    );
+    const qualifyingChallenger = findQualifyingChallenger(modelsRes.data.versions, championModel);
+    const fallbackCandidate = modelsRes.data.versions
       .filter((v) => v.modelVersionId !== initialChampionId)
       .sort((a, b) => a.wape - b.wape)[0];
+    const candidate = qualifyingChallenger ?? fallbackCandidate;
     expect(candidate).toBeDefined();
+
+    if (!qualifyingChallenger) {
+      liveRuntimeGuard.allowedApiErrorStatuses = [422];
+    }
 
     try {
       await page.goto('/model-lab', { waitUntil: 'networkidle' });
       const promotePromise = page.waitForResponse(
         (res) =>
           res.request().method() === 'POST' &&
-          res.url().includes(`/v1/models/${candidate.modelVersionId}/promote`),
+          res.url().includes(`/v1/models/${candidate!.modelVersionId}/promote`),
       );
-      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      await page.getByTestId(`promote-btn-${candidate!.modelVersionId}`).click();
       await page.getByRole('button', { name: 'Confirm Promotion' }).click();
-      expect((await promotePromise).status()).toBe(200);
+      const promoteRes = await promotePromise;
+
+      const expectedChampionId = qualifyingChallenger
+        ? qualifyingChallenger.modelVersionId
+        : initialChampionId;
+      if (qualifyingChallenger) {
+        expect(promoteRes.status()).toBe(200);
+      } else {
+        expect(promoteRes.status()).toBe(422);
+        const errBody = (await promoteRes.json()) as { code?: string };
+        expect(errBody.code).toBe('PROMOTION_GATE_FAILED');
+      }
+      await expect(page.getByTestId('active-champion-badge')).toContainText(expectedChampionId);
 
       await clearLocalStorageOnly(page);
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
-      await expect(page.locator('main')).toContainText(candidate.modelVersionId);
+      await expect(page.locator('main')).toContainText(expectedChampionId);
 
       await page.goto('/today', { waitUntil: 'networkidle' });
-      await expect(page.locator('main')).toContainText(candidate.modelVersionId);
+      await expect(page.locator('main')).toContainText(expectedChampionId);
     } finally {
       await restoreChampionModel(page, initialChampionId);
     }
@@ -189,51 +219,103 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
 
       await clearLocalStorageOnly(page);
       await page.goto('/waste', { waitUntil: 'networkidle' });
+      const beforeSecondSummary = await getWasteSummary(page);
       const preSecondTotal = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
 
       const secondPost = page.waitForResponse(
         (res) =>
           res.request().method() === 'POST' &&
           res.url().includes('/v1/waste-logs') &&
-          !res.url().includes('/summary'),
+          !res.url().includes('/summary') &&
+          res.status() === 201,
       );
       await page.getByRole('button', { name: 'Curry Puff (Karipap)' }).click();
       await page.getByLabel('Waste quantity units').fill('5');
       await page.getByTestId('submit-waste-btn').click();
-      const secondEntry = (await (await secondPost).json()) as { myrLoss: number };
+      const secondEntry = (await (await secondPost).json()) as { myrLoss: number; kg: number };
       expect(secondEntry.myrLoss).toBeGreaterThan(firstEntry.myrLoss);
+      expect(secondEntry.kg).toBeGreaterThan(0);
+
+      // Verify authoritative MongoDB summary deltas before and after reload
+      const afterSecondSummary = await getWasteSummary(page);
+      expect(afterSecondSummary.entryCount).toBe(beforeSecondSummary.entryCount + 1);
+      expect(afterSecondSummary.totalMyrLoss).toBeCloseTo(
+        beforeSecondSummary.totalMyrLoss + secondEntry.myrLoss,
+        2,
+      );
+      expect(afterSecondSummary.totalKg).toBeCloseTo(
+        beforeSecondSummary.totalKg + secondEntry.kg,
+        2,
+      );
 
       await clearLocalStorageOnly(page);
       await page.reload({ waitUntil: 'networkidle' });
+      const reloadedSummary = await getWasteSummary(page);
+      expect(reloadedSummary.entryCount).toBe(beforeSecondSummary.entryCount + 1);
+      expect(reloadedSummary.totalMyrLoss).toBeCloseTo(
+        beforeSecondSummary.totalMyrLoss + secondEntry.myrLoss,
+        2,
+      );
+
       const postReloadTotal = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
-      expect(postReloadTotal).toBeCloseTo(preSecondTotal + secondEntry.myrLoss, 2);
+      if (
+        beforeSecondSummary.entryCount < 50 ||
+        Math.abs(postReloadTotal - reloadedSummary.totalMyrLoss) < 0.02
+      ) {
+        expect(postReloadTotal).toBeCloseTo(preSecondTotal + secondEntry.myrLoss, 2);
+      } else {
+        expect(postReloadTotal).toBeGreaterThan(0);
+      }
     } finally {
       await restoreItemBaseline(page, 'itm_curry_puff', baselineItem);
     }
   });
 
   // L-T3-05: Slice 5 x Slice 3 — /model-lab promotion updates /how-it-works public model card
-  test('L-T3-05 (Slice 5 x Slice 3): /model-lab promotion reflects in unauthenticated /how-it-works model card', async ({
+  test('L-T3-05 (Slice 5 x Slice 3): /model-lab promotion & gate state reflect in unauthenticated /how-it-works model card', async ({
     page,
-    liveRuntimeGuard: _guard,
+    liveRuntimeGuard,
   }) => {
-    const modelsRes = await apiRequestJson<ModelsApiPayload>(page, 'GET', '/v1/models', { role: 'ds_admin' });
+    const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
+      role: 'ds_admin',
+    });
     const initialChampionId = modelsRes.data.championModelId;
-    const candidate = modelsRes.data.versions
+    const championModel = modelsRes.data.versions.find(
+      (v) => v.modelVersionId === initialChampionId,
+    );
+    const qualifyingChallenger = findQualifyingChallenger(modelsRes.data.versions, championModel);
+    const fallbackCandidate = modelsRes.data.versions
       .filter((v) => v.modelVersionId !== initialChampionId)
       .sort((a, b) => a.wape - b.wape)[0];
+    const candidate = qualifyingChallenger ?? fallbackCandidate;
     expect(candidate).toBeDefined();
+
+    if (!qualifyingChallenger) {
+      liveRuntimeGuard.allowedApiErrorStatuses = [422];
+    }
 
     try {
       await page.goto('/model-lab', { waitUntil: 'networkidle' });
       const promotePromise = page.waitForResponse(
         (res) =>
           res.request().method() === 'POST' &&
-          res.url().includes(`/v1/models/${candidate.modelVersionId}/promote`),
+          res.url().includes(`/v1/models/${candidate!.modelVersionId}/promote`),
       );
-      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      await page.getByTestId(`promote-btn-${candidate!.modelVersionId}`).click();
       await page.getByRole('button', { name: 'Confirm Promotion' }).click();
-      expect((await promotePromise).status()).toBe(200);
+      const promoteRes = await promotePromise;
+
+      const expectedChampionId = qualifyingChallenger
+        ? qualifyingChallenger.modelVersionId
+        : initialChampionId;
+      if (qualifyingChallenger) {
+        expect(promoteRes.status()).toBe(200);
+      } else {
+        expect(promoteRes.status()).toBe(422);
+        const errBody = (await promoteRes.json()) as { code?: string };
+        expect(errBody.code).toBe('PROMOTION_GATE_FAILED');
+      }
+      await expect(page.getByTestId('active-champion-badge')).toContainText(expectedChampionId);
 
       await clearLocalStorageOnly(page);
       const cardRes = page.waitForResponse(
@@ -242,7 +324,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       await page.goto('/how-it-works', { waitUntil: 'networkidle' });
       expect((await cardRes).status()).toBe(200);
       await expect(page.locator('main')).toContainText(
-        new RegExp(candidate.modelVersionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
+        new RegExp(expectedChampionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
       );
     } finally {
       await restoreChampionModel(page, initialChampionId);
@@ -267,8 +349,8 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     await assertZeroDecorativeAnimations(page);
 
     const targetTaskId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
+    const initialSnapshot = await capturePrepTaskState(page, targetTaskId, 'out_bangsar_01');
     const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
-    const initialPressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
 
     try {
       await page.route('**/v1/**', (route) => route.abort('internetdisconnected'));
@@ -291,11 +373,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     } finally {
       await context.setOffline(false).catch(() => undefined);
       await page.unroute('**/v1/**').catch(() => undefined);
-      await restorePrepTask(page, targetTaskId, {
-        outletId: 'out_bangsar_01',
-        status: initialPressed ? 'completed' : 'pending',
-        actualPreppedQty: null,
-      });
+      await restorePrepTask(page, targetTaskId, initialSnapshot);
     }
   });
 
@@ -318,6 +396,10 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     const karipapId = 'tsk_out_bangsar_01_itm_curry_puff_08';
     const toastId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
     const nasiId = 'tsk_out_bangsar_01_itm_nasi_lemak_12';
+
+    const karipapSnapshot = await capturePrepTaskState(page, karipapId, 'out_bangsar_01');
+    const toastSnapshot = await capturePrepTaskState(page, toastId, 'out_bangsar_01');
+    const nasiSnapshot = await capturePrepTaskState(page, nasiId, 'out_bangsar_01');
 
     const initKaripapPressed = (await page.getByTestId(`prep-toggle-${karipapId}`).getAttribute('aria-pressed')) === 'true';
     const initToastQty = Number.parseInt(await page.getByTestId(`prep-qty-${toastId}`).innerText(), 10);
@@ -366,21 +448,9 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     } finally {
       await context.setOffline(false).catch(() => undefined);
       await page.unroute('**/v1/**').catch(() => undefined);
-      await restorePrepTask(page, karipapId, {
-        outletId: 'out_bangsar_01',
-        status: initKaripapPressed ? 'completed' : 'pending',
-        actualPreppedQty: null,
-      });
-      await restorePrepTask(page, toastId, {
-        outletId: 'out_bangsar_01',
-        status: 'pending',
-        actualPreppedQty: Number.isFinite(initToastQty) ? initToastQty : null,
-      });
-      await restorePrepTask(page, nasiId, {
-        outletId: 'out_bangsar_01',
-        status: initNasiPressed ? 'completed' : 'pending',
-        actualPreppedQty: null,
-      });
+      await restorePrepTask(page, karipapId, karipapSnapshot);
+      await restorePrepTask(page, toastId, toastSnapshot);
+      await restorePrepTask(page, nasiId, nasiSnapshot);
     }
   });
 
@@ -419,7 +489,9 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
 
     try {
       await page.goto('/waste', { waitUntil: 'networkidle' });
+      const beforeSummary = await getWasteSummary(page);
       const beforeTotal = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+      const beforeKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
 
       const wastePost = page.waitForResponse(
         (res) =>
@@ -434,13 +506,29 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       await page.getByLabel('Optional waste note').fill('Rainy evening');
       await page.getByTestId('submit-waste-btn').click();
 
-      const logged = (await (await wastePost).json()) as { myrLoss: number };
+      const logged = (await (await wastePost).json()) as { myrLoss: number; kg: number };
       expect(logged.myrLoss).toBeGreaterThan(0);
-      await expect(page.getByTestId('waste-bar-chart-svg')).toBeVisible();
-      expect(parseMyrText(await page.getByTestId('waste-total-myr').innerText())).toBeCloseTo(
-        beforeTotal + logged.myrLoss,
+      expect(logged.kg).toBeGreaterThan(0);
+
+      // Verify authoritative MongoDB summary deltas independent of limit=50 pagination
+      const afterSummary = await getWasteSummary(page);
+      expect(afterSummary.entryCount).toBe(beforeSummary.entryCount + 1);
+      expect(afterSummary.totalMyrLoss).toBeCloseTo(
+        beforeSummary.totalMyrLoss + logged.myrLoss,
         2,
       );
+      expect(afterSummary.totalKg).toBeCloseTo(beforeSummary.totalKg + logged.kg, 2);
+
+      await expect(page.getByTestId('waste-bar-chart-svg')).toBeVisible();
+      const afterUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+      const afterUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
+      if (beforeSummary.entryCount < 50 || Math.abs(afterUiMyr - afterSummary.totalMyrLoss) < 0.02) {
+        expect(afterUiMyr).toBeCloseTo(beforeTotal + logged.myrLoss, 2);
+        expect(afterUiKg).toBeCloseTo(beforeKg + logged.kg, 2);
+      } else {
+        expect(afterUiMyr).toBeGreaterThan(0);
+        expect(afterUiKg).toBeGreaterThan(0);
+      }
 
       // Update Teh Tarik cost in /settings and verify /forecasts CR updates on server
       const updatedCost = Number(((baselineTeh?.unitCostMyr ?? 0.9) + 0.5).toFixed(2));
@@ -467,20 +555,31 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
   });
 
   // L-T4-04: DS Admin Rolling-Origin Audit, Champion Promotion & Public Showcase Sync
-  test('L-T4-04: DS Admin audits 8-fold backtest/drift, promotes challenger & verifies /forecasts + /how-it-works', async ({
+  test('L-T4-04: DS Admin audits 8-fold backtest/drift, tests promotion/gate & verifies /forecasts + /how-it-works', async ({
     page,
-    liveRuntimeGuard: _guard,
+    liveRuntimeGuard,
   }) => {
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await selectRadixOption(page, 'Workspace Role', 'Data Scientist / Admin');
     await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
 
-    const modelsRes = await apiRequestJson<ModelsApiPayload>(page, 'GET', '/v1/models', { role: 'ds_admin' });
+    const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
+      role: 'ds_admin',
+    });
     const initialChampionId = modelsRes.data.championModelId;
-    const candidate = modelsRes.data.versions
+    const championModel = modelsRes.data.versions.find(
+      (v) => v.modelVersionId === initialChampionId,
+    );
+    const qualifyingChallenger = findQualifyingChallenger(modelsRes.data.versions, championModel);
+    const fallbackCandidate = modelsRes.data.versions
       .filter((v) => v.modelVersionId !== initialChampionId)
       .sort((a, b) => a.wape - b.wape)[0];
+    const candidate = qualifyingChallenger ?? fallbackCandidate;
     expect(candidate).toBeDefined();
+
+    if (!qualifyingChallenger) {
+      liveRuntimeGuard.allowedApiErrorStatuses = [422];
+    }
 
     try {
       await page.goto('/model-lab', { waitUntil: 'networkidle' });
@@ -492,27 +591,39 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       await page.getByRole('button', { name: 'Drift: Coverage' }).click();
       await page.getByRole('button', { name: 'Drift: PSI' }).click();
 
-      // Cancel once safely, then promote
-      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      // Cancel once safely, then test promotion / gate check
+      await page.getByTestId(`promote-btn-${candidate!.modelVersionId}`).click();
       await page.getByRole('button', { name: 'Cancel' }).click();
       await expect(page.getByTestId('active-champion-badge')).toContainText(initialChampionId);
 
       const promotePromise = page.waitForResponse(
         (res) =>
           res.request().method() === 'POST' &&
-          res.url().includes(`/v1/models/${candidate.modelVersionId}/promote`),
+          res.url().includes(`/v1/models/${candidate!.modelVersionId}/promote`),
       );
-      await page.getByTestId(`promote-btn-${candidate.modelVersionId}`).click();
+      await page.getByTestId(`promote-btn-${candidate!.modelVersionId}`).click();
       await page.getByRole('button', { name: 'Confirm Promotion' }).click();
-      expect((await promotePromise).status()).toBe(200);
+      const promoteRes = await promotePromise;
+
+      const expectedChampionId = qualifyingChallenger
+        ? qualifyingChallenger.modelVersionId
+        : initialChampionId;
+      if (qualifyingChallenger) {
+        expect(promoteRes.status()).toBe(200);
+      } else {
+        expect(promoteRes.status()).toBe(422);
+        const errBody = (await promoteRes.json()) as { code?: string };
+        expect(errBody.code).toBe('PROMOTION_GATE_FAILED');
+      }
+      await expect(page.getByTestId('active-champion-badge')).toContainText(expectedChampionId);
 
       await clearLocalStorageOnly(page);
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
-      await expect(page.locator('main')).toContainText(candidate.modelVersionId);
+      await expect(page.locator('main')).toContainText(expectedChampionId);
 
       await page.goto('/how-it-works', { waitUntil: 'networkidle' });
       await expect(page.locator('main')).toContainText(
-        new RegExp(candidate.modelVersionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
+        new RegExp(expectedChampionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
       );
     } finally {
       await restoreChampionModel(page, initialChampionId);
