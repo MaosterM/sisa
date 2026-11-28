@@ -2,10 +2,14 @@
 import {
   apiRequestJson,
   captureApiRequests,
+  capturePrepTaskState,
   clearLocalStorageOnly,
   DEFAULT_CHAIN_ID,
   expect,
+  getWasteSummary,
   listAllCachedUrls,
+  parseKgText,
+  parseMyrText,
   resetClientAndSw,
   restorePrepTask,
   selectRadixOption,
@@ -137,12 +141,11 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     await warmUpServiceWorker(page, '/today');
 
     const targetTaskId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
+    const initialSnapshot = await capturePrepTaskState(page, targetTaskId, 'out_bangsar_01');
     const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
     await expect(toggleBtn).toBeVisible();
 
     const initialPressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
-    const initialQtyText = await page.getByTestId(`prep-qty-${targetTaskId}`).innerText();
-    const initialQty = Number.parseInt(initialQtyText, 10);
 
     try {
       // Go offline and queue a prep toggle
@@ -178,11 +181,15 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     } finally {
       await context.setOffline(false).catch(() => undefined);
       await page.unroute('**/v1/**').catch(() => undefined);
-      await restorePrepTask(page, targetTaskId, {
-        outletId: 'out_bangsar_01',
-        status: initialPressed ? 'completed' : 'pending',
-        actualPreppedQty: Number.isFinite(initialQty) ? initialQty : null,
-      });
+      await restorePrepTask(
+        page,
+        targetTaskId,
+        initialSnapshot ?? {
+          outletId: 'out_bangsar_01',
+          status: initialPressed ? 'completed' : 'pending',
+          actualPreppedQty: null,
+        },
+      );
     }
   });
 
@@ -227,9 +234,9 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
 
     await page.goto('/today', { waitUntil: 'networkidle' });
     const targetTaskId = 'tsk_out_bangsar_01_itm_curry_puff_08';
+    const initialSnapshot = await capturePrepTaskState(page, targetTaskId, 'out_bangsar_01');
     const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
     const initialPressed = (await toggleBtn.getAttribute('aria-pressed')) === 'true';
-    const initialQty = Number.parseInt(await page.getByTestId(`prep-qty-${targetTaskId}`).innerText(), 10);
 
     let patchAttempts = 0;
     await page.route(`**/v1/prep/tasks/${targetTaskId}*`, async (route) => {
@@ -271,11 +278,15 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
       );
     } finally {
       await page.unroute(`**/v1/prep/tasks/${targetTaskId}*`).catch(() => undefined);
-      await restorePrepTask(page, targetTaskId, {
-        outletId: 'out_bangsar_01',
-        status: initialPressed ? 'completed' : 'pending',
-        actualPreppedQty: Number.isFinite(initialQty) ? initialQty : null,
-      });
+      await restorePrepTask(
+        page,
+        targetTaskId,
+        initialSnapshot ?? {
+          outletId: 'out_bangsar_01',
+          status: initialPressed ? 'completed' : 'pending',
+          actualPreppedQty: null,
+        },
+      );
     }
   });
 
@@ -324,9 +335,16 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     await warmUpServiceWorker(page, '/today');
     await page.goto('/waste', { waitUntil: 'networkidle' });
 
-    const beforeCount = Number.parseInt(await page.getByTestId('waste-entry-count').innerText(), 10);
+    const beforeSummary = await getWasteSummary(page);
+    const beforeUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+    const beforeUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
+
     const uniqueNote = `sw-isolation-${Date.now()}`;
-    const postRes = await apiRequestJson<{ wasteLogId?: string }>(page, 'POST', '/v1/waste-logs', {
+    const postRes = await apiRequestJson<{
+      wasteLogId?: string;
+      myrLoss: number;
+      kg: number;
+    }>(page, 'POST', '/v1/waste-logs', {
       role: 'supervisor',
       body: {
         outletId: 'out_bangsar_01',
@@ -338,12 +356,30 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
       },
     });
     expect(postRes.status).toBe(201);
+    expect(postRes.data.myrLoss).toBeGreaterThan(0);
+    expect(postRes.data.kg).toBeGreaterThan(0);
+
+    // Verify authoritative MongoDB summary deltas (immune to GET /v1/waste-logs limit=50 pagination)
+    const afterSummary = await getWasteSummary(page);
+    expect(afterSummary.entryCount).toBe(beforeSummary.entryCount + 1);
+    expect(afterSummary.totalMyrLoss).toBeCloseTo(
+      beforeSummary.totalMyrLoss + postRes.data.myrLoss,
+      2,
+    );
+    expect(afterSummary.totalKg).toBeCloseTo(beforeSummary.totalKg + postRes.data.kg, 2);
 
     // Reload /waste and assert fresh API data appears (never cached by SW)
     await page.reload({ waitUntil: 'networkidle' });
-    const afterCount = Number.parseInt(await page.getByTestId('waste-entry-count').innerText(), 10);
-    expect(afterCount).toBe(beforeCount + 1);
     await expect(page.locator('main')).toContainText(uniqueNote);
+    const afterUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
+    const afterUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
+    if (beforeSummary.entryCount < 50 || Math.abs(afterUiMyr - afterSummary.totalMyrLoss) < 0.02) {
+      expect(afterUiMyr).toBeCloseTo(beforeUiMyr + postRes.data.myrLoss, 2);
+      expect(afterUiKg).toBeCloseTo(beforeUiKg + postRes.data.kg, 2);
+    } else {
+      expect(afterUiMyr).toBeGreaterThan(0);
+      expect(afterUiKg).toBeGreaterThan(0);
+    }
 
     // Confirm /today HTML navigation still works offline via SW
     await page.route('**/v1/**', (route) => route.abort('internetdisconnected'));
@@ -380,5 +416,72 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
 
     await context.setOffline(false);
     await page.unroute('**/v1/**');
+  });
+
+  // L-T2-11: Role switch propagates fresh caller headers and __proto__ outletId guards never crash /today or /forecasts
+  test('L-T2-11: Switching role updates X-Sisa-Role headers and outletId=__proto__ guards prevent prototype pollution', async ({
+    page,
+    liveRuntimeGuard,
+  }) => {
+    liveRuntimeGuard.allowedApiErrorStatuses = [400, 404, 422];
+
+    await page.goto('/onboarding', { waitUntil: 'networkidle' });
+    await selectRadixOption(page, 'Workspace Role', 'HQ Ops Manager');
+    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+    await expect(page.getByText(/Profile saved/i)).toBeVisible();
+
+    const capture = captureApiRequests(page, /\/v1\//);
+    try {
+      await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      const hqCalls = capture.requests.filter((r) => r.pathname.startsWith('/v1/forecasts'));
+      expect(hqCalls.length).toBeGreaterThan(0);
+      for (const req of hqCalls) {
+        expect(req.headers['x-sisa-chain-id']).toBe(DEFAULT_CHAIN_ID);
+        expect(req.headers['x-sisa-role']).toBe('hq_ops');
+      }
+
+      // Switch role to supervisor and verify fresh /v1/* headers immediately reflect supervisor
+      capture.clear();
+      await page.goto('/onboarding', { waitUntil: 'networkidle' });
+      await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
+      await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+
+      await page.goto('/today', { waitUntil: 'networkidle' });
+      const supCalls = capture.requests.filter((r) => r.pathname.startsWith('/v1/prep/today'));
+      expect(supCalls.length).toBeGreaterThan(0);
+      for (const req of supCalls) {
+        expect(req.headers['x-sisa-chain-id']).toBe(DEFAULT_CHAIN_ID);
+        expect(req.headers['x-sisa-role']).toBe('supervisor');
+      }
+    } finally {
+      capture.stop();
+    }
+
+    // Seed prototype-pollution key in localStorage and probe outletId=__proto__ query params
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'sisa:today-prep-state',
+        JSON.stringify({
+          selectedOutletId: '__proto__',
+          businessDate: '2026-11-26',
+          simulateFallback: false,
+          tasksByOutlet: { __proto__: [] },
+          pendingMutations: [],
+          lastSyncedAtMyt: '2026-11-26T05:00:00+08:00',
+        }),
+      );
+    });
+
+    await page.goto('/today?outletId=__proto__', { waitUntil: 'networkidle' });
+    await expect(page.getByRole('heading', { level: 1, name: /Today's Kitchen Prep List/i })).toBeVisible();
+    await expect(page.locator('[data-testid^="prep-card-"]').first()).toBeVisible();
+
+    await page.goto('/forecasts?outletId=__proto__', { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('quantile-fan-chart-svg')).toBeVisible();
+
+    const prototypeClean = await page.evaluate(
+      () => !Object.prototype.hasOwnProperty.call(Object.prototype, 'polluted'),
+    );
+    expect(prototypeClean).toBe(true);
   });
 });

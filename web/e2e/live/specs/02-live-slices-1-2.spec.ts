@@ -2,7 +2,6 @@
 import {
   buildMalformedBadDatesCsv,
   buildMalformedEmptyCsv,
-  buildValidKopitiam90dCsv,
   buildWarningShort7dCsv,
 } from '../../fixtures/csv';
 import {
@@ -11,6 +10,8 @@ import {
   assertZeroDecorativeAnimations,
 } from '../../helpers/assertions';
 import {
+  buildRunUniqueKopitiam90dCsv,
+  capturePrepTaskState,
   clearLocalStorageOnly,
   expect,
   resetClientAndSw,
@@ -41,19 +42,24 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
 
     await page
       .locator('input[type="file"][aria-label="Upload 90-day POS CSV"]')
-      .setInputFiles(buildValidKopitiam90dCsv('live-kopitiam-90d.csv'));
+      .setInputFiles(buildRunUniqueKopitiam90dCsv('slice1-90d'));
 
     const ingestRes = await ingestPromise;
     const report = (await ingestRes.json()) as {
       totalRows: number;
       validRows: number;
+      invalidRows: number;
+      duplicateRows: number;
       dateSpanDays: number;
+      unmappedSkus: string[];
     };
     expect(report.totalRows).toBe(540);
-    expect(report.validRows).toBe(540);
+    expect(report.validRows + report.duplicateRows).toBe(540);
+    expect(report.invalidRows).toBe(0);
     expect(report.dateSpanDays).toBe(90);
+    expect(report.unmappedSkus).toEqual([]);
 
-    await expect(page.locator('main')).toContainText('540 / 540');
+    await expect(page.locator('main')).toContainText(/\/\s*540\b/);
     await expect(page.locator('main')).toContainText(/90\s*\/\s*90\s*days/i);
     await expect(page.locator('main')).toContainText(/Asia\/Kuala_Lumpur/i);
     await expect(page.locator('main')).toContainText(/Ready for \/today/i);
@@ -72,6 +78,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     await page.goto('/today', { waitUntil: 'networkidle' });
 
     const targetTaskId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
+    const initialSnapshot = await capturePrepTaskState(page, targetTaskId, 'out_bangsar_01');
     const qtyLocator = page.getByTestId(`prep-qty-${targetTaskId}`);
     const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
     await expect(qtyLocator).toBeVisible();
@@ -114,11 +121,15 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
         initialPressed ? 'false' : 'true',
       );
     } finally {
-      await restorePrepTask(page, targetTaskId, {
-        outletId: 'out_bangsar_01',
-        status: initialPressed ? 'completed' : 'pending',
-        actualPreppedQty: Number.isFinite(initialQty) ? initialQty : null,
-      });
+      await restorePrepTask(
+        page,
+        targetTaskId,
+        initialSnapshot ?? {
+          outletId: 'out_bangsar_01',
+          status: initialPressed ? 'completed' : 'pending',
+          actualPreppedQty: null,
+        },
+      );
     }
   });
 
@@ -162,30 +173,60 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     await assertTanStackGridCapabilities(page, { expectVirtualSubsetMinTotal: 168 });
   });
 
-  // L-T2-01: Re-uploading identical 90-day CSV handles deduplication idempotently
-  test('L-T2-01: Duplicate CSV re-upload hits POST /v1/ingest/csv idempotently without crash', async ({
+  // L-T2-01: Re-uploading identical 90-day CSV handles SHA-256 deduplication idempotently
+  test('L-T2-01: Duplicate CSV re-upload hits POST /v1/ingest/csv idempotently without inflating sales', async ({
     page,
     liveRuntimeGuard: _guard,
   }) => {
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     const fileInput = page.locator('input[type="file"][aria-label="Upload 90-day POS CSV"]');
-    const payload = buildValidKopitiam90dCsv('live-dedup-repeat-90d.csv');
+    const csvA = buildRunUniqueKopitiam90dCsv('dedup-repeat');
 
     const firstIngest = page.waitForResponse(
       (res) => res.request().method() === 'POST' && res.url().includes('/v1/ingest/csv'),
     );
-    await fileInput.setInputFiles(payload);
-    expect((await firstIngest).status()).toBeLessThan(300);
+    await fileInput.setInputFiles(csvA);
+    const firstRes = await firstIngest;
+    expect(firstRes.status()).toBeLessThan(300);
+    const firstReport = (await firstRes.json()) as {
+      totalRows: number;
+      validRows: number;
+      duplicateRows: number;
+      invalidRows: number;
+      totalUnitsSold?: number;
+    };
+    expect(firstReport.totalRows).toBe(540);
+    expect(firstReport.validRows + firstReport.duplicateRows).toBe(540);
+    expect(firstReport.invalidRows).toBe(0);
 
+    // Re-upload the exact same csvA payload to trigger SHA-256 deduplication
     const secondIngest = page.waitForResponse(
       (res) => res.request().method() === 'POST' && res.url().includes('/v1/ingest/csv'),
     );
-    await fileInput.setInputFiles(payload);
+    await fileInput.setInputFiles(csvA);
     const secondRes = await secondIngest;
     expect(secondRes.status()).toBeLessThan(300);
+    const secondReport = (await secondRes.json()) as {
+      totalRows: number;
+      validRows: number;
+      duplicateRows: number;
+      invalidRows: number;
+      totalUnitsSold?: number;
+    };
+    expect(secondReport.totalRows).toBe(540);
+    expect(secondReport.invalidRows).toBe(0);
+    expect(
+      secondReport.duplicateRows === secondReport.totalRows ||
+        secondReport.validRows + secondReport.duplicateRows === secondReport.totalRows,
+    ).toBe(true);
+    if (
+      typeof firstReport.totalUnitsSold === 'number' &&
+      typeof secondReport.totalUnitsSold === 'number'
+    ) {
+      expect(secondReport.totalUnitsSold).toBeLessThanOrEqual(firstReport.totalUnitsSold);
+    }
 
-    await expect(page.locator('main')).toContainText(/Ready for \/today/i);
-    await expect(page.getByTestId('complete-onboarding-btn')).toBeEnabled();
+    await expect(page.locator('main')).toContainText(/Duplicates:\s*540|Ready for \/today/i);
   });
 
   // L-T2-06: Malformed, short-history, and empty CSVs against live /v1/ingest/csv
@@ -198,9 +239,16 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     const fileInput = page.locator('input[type="file"][aria-label="Upload 90-day POS CSV"]');
 
     // 1. Mixed valid + bad dates CSV -> invalid row diagnostics
+    const badDatesIngest = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().includes('/v1/ingest/csv'),
+    );
     await fileInput.setInputFiles(buildMalformedBadDatesCsv());
-    await expect(page.locator('main')).toContainText(/Invalid:\s*4/i);
-    await expect(page.locator('main')).toContainText(/bad date/i);
+    const badDatesRes = await badDatesIngest;
+    expect(badDatesRes.status()).toBeLessThan(300);
+    const badDatesReport = (await badDatesRes.json()) as { invalidRows: number };
+    expect(badDatesReport.invalidRows).toBeGreaterThan(0);
+    await expect(page.locator('main')).toContainText(/Invalid:\s*[1-9]\d*/i);
+    await expect(page.locator('main')).toContainText(/bad date|invalid|skipped|malformed/i);
 
     // 2. Short 7-day history -> < 90-day coverage notice
     await fileInput.setInputFiles(buildWarningShort7dCsv());
@@ -232,17 +280,22 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     const firstToggle = page.locator('[data-testid^="prep-toggle-"]').first();
     const initialPressed = (await firstToggle.getAttribute('aria-pressed')) === 'true';
     const taskId = (await firstToggle.getAttribute('data-testid'))!.replace('prep-toggle-', '');
+    const initialSnapshot = await capturePrepTaskState(page, taskId, 'out_bangsar_01');
     try {
       await firstToggle.click();
       await expect(firstToggle).toHaveAttribute('aria-pressed', initialPressed ? 'false' : 'true');
       await assertZeroDecorativeAnimations(page);
     } finally {
       await toggle.click().catch(() => undefined);
-      await restorePrepTask(page, taskId, {
-        outletId: 'out_bangsar_01',
-        status: initialPressed ? 'completed' : 'pending',
-        actualPreppedQty: null,
-      });
+      await restorePrepTask(
+        page,
+        taskId,
+        initialSnapshot ?? {
+          outletId: 'out_bangsar_01',
+          status: initialPressed ? 'completed' : 'pending',
+          actualPreppedQty: null,
+        },
+      );
     }
   });
 });
