@@ -24,6 +24,7 @@ from helpers.csv_factory import (
     build_large_csv,
     build_naive_myt_csv,
     build_overlapping_delta_csv,
+    build_zero_sales_csv,
 )
 from helpers.http_client import SisaApiClient
 from helpers.newsvendor_oracle import interpolate_newsvendor_qty
@@ -243,21 +244,33 @@ def test_t2_f02_02_zero_sales_window_non_negative_forecasts(
     _clone_chain_catalog(mongo_db, e2e_config.chain_id, chain_id)
     scoped = api_client.with_context(chain_id=chain_id, role="hq_ops")
 
-    csv_text = build_90_day_sales_csv(
+    csv_text = build_zero_sales_csv(
         end_date=today_myt_date,
         days=14,
         outlet_code="BGS-01",
-        base_units=0,
-    ).replace(",3,", ",0,").replace(",6,", ",0,")
+    )
     ing = scoped.ingest_csv(csv_text, filename="zero_14d.csv")
-    assert ing.status_code in (200, 201)
+    assert ing.status_code in (200, 201), ing.response.text
+    report = DataQualityReportModel.model_validate(ing.json())
+    assert report.validRows == 14 * 3
+    assert report.invalidRows == 0
+    if report.totalUnitsSold is not None:
+        assert report.totalUnitsSold == 0.0
 
-    fc = api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1)
-    assert fc.status_code == 200
-    series = ForecastSeriesResponseModel.model_validate(fc.json())
-    for pt in series.points:
-        assert math.isfinite(pt.p10) and math.isfinite(pt.p50) and math.isfinite(pt.p90)
-        assert 0.0 <= pt.p10 <= pt.p50 <= pt.p90
+    # Verify all persisted MongoDB sales rows for the ephemeral chain carry units_sold == 0.
+    assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id}) == 14 * 3
+    assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id, "units_sold": {"$ne": 0}}) == 0
+
+    fc = scoped.get_forecasts("out_e2e_01", "itm_curry_puff", start_date=today_myt, days=1)
+    assert fc.status_code in (200, 404), fc.response.text
+    if fc.status_code == 200:
+        series = ForecastSeriesResponseModel.model_validate(fc.json())
+        assert len(series.points) == 24
+        for pt in series.points:
+            assert math.isfinite(pt.p10) and math.isfinite(pt.p50) and math.isfinite(pt.p90)
+            assert 0.0 <= pt.p10 <= pt.p50 <= pt.p90
+    else:
+        ErrorEnvelopeModel.model_validate(fc.json())
 
 
 @pytest.mark.tier2

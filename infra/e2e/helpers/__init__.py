@@ -7,6 +7,7 @@ from helpers.csv_factory import (
     build_naive_myt_csv,
     build_overlapping_delta_csv,
     build_reordered_alias_csv,
+    build_zero_sales_csv,
 )
 from helpers.http_client import ApiCallResult, SisaApiClient
 from helpers.newsvendor_oracle import (
@@ -69,6 +70,7 @@ __all__ = [
     "build_naive_myt_csv",
     "build_overlapping_delta_csv",
     "build_reordered_alias_csv",
+    "build_zero_sales_csv",
     "compute_newsvendor_metrics",
     "interpolate_newsvendor_qty",
 ]

@@ -28,6 +28,7 @@ def build_90_day_sales_csv(
     unit_price: float = 3.50,
     hours: tuple[int, ...] = (8, 12, 16),
     base_units: int = 20,
+    exact_units: int | None = None,
 ) -> str:
     """Build a deterministic multi-day sales CSV with explicit +08:00 MYT ISO timestamps."""
     start_date = end_date - timedelta(days=days - 1)
@@ -38,11 +39,32 @@ def build_90_day_sales_csv(
         cur_day = start_date + timedelta(days=day_offset)
         for hour in hours:
             dt = datetime(cur_day.year, cur_day.month, cur_day.day, hour, 0, tzinfo=MYT)
-            # Deterministic hourly pattern around morning rush and afternoon tea.
-            qty = base_units + (hour % 5) * 3 + (day_offset % 7)
+            # Use exact_units when provided (e.g., 0 for zero-sales boundary); else deterministic rush curve.
+            qty = exact_units if exact_units is not None else base_units + (hour % 5) * 3 + (day_offset % 7)
             rows.append([dt.isoformat(), outlet_code, sku_code, qty, f"{unit_price:.2f}"])
 
     return _to_csv_string(headers, rows)
+
+
+def build_zero_sales_csv(
+    *,
+    end_date: date,
+    days: int = 14,
+    outlet_code: str = "BGS-01",
+    sku_code: str = "PST-KRP-01",
+    unit_price: float = 3.50,
+    hours: tuple[int, ...] = (8, 12, 16),
+) -> str:
+    """Build a multi-day sales CSV where every single row has units_sold = 0."""
+    return build_90_day_sales_csv(
+        end_date=end_date,
+        days=days,
+        outlet_code=outlet_code,
+        sku_code=sku_code,
+        unit_price=unit_price,
+        hours=hours,
+        exact_units=0,
+    )
 
 
 def build_naive_myt_csv(
