@@ -27,6 +27,30 @@ def compute_newsvendor_metrics(
     safe_disposal = disposal_cost_myr if math.isfinite(disposal_cost_myr) else 0.0
     safe_salvage = salvage_value_myr if math.isfinite(salvage_value_myr) else 0.0
 
+    # Guard non-finite inputs and negative prices/costs (prevents NaN propagation or sign inversion).
+    if (
+        not math.isfinite(selling_price_myr)
+        or not math.isfinite(unit_cost_myr)
+        or selling_price_myr < 0.0
+        or unit_cost_myr < 0.0
+    ):
+        safe_co = (
+            max(0.01, unit_cost_myr + safe_disposal - safe_salvage)
+            if math.isfinite(unit_cost_myr)
+            else 0.01
+        )
+        raw_cu = (
+            min(0.0, selling_price_myr - unit_cost_myr)
+            if math.isfinite(selling_price_myr) and math.isfinite(unit_cost_myr)
+            else 0.0
+        )
+        return NewsvendorMetrics(
+            cu=round(raw_cu, 2),
+            co=round(safe_co, 2),
+            critical_ratio=0.50,
+            has_negative_margin=True,
+        )
+
     raw_cu = selling_price_myr - unit_cost_myr
     raw_co = unit_cost_myr + safe_disposal - safe_salvage
     safe_co = max(0.01, raw_co)  # Floor overage cost at RM 0.01 to avoid 0/0.

@@ -8,8 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-# Regex matching snake_case keys (allows leading/internal lowercase words separated by underscore).
-_SNAKE_CASE_KEY_RE = re.compile(r"^[a-z0-9]+(_[a-z0-9]+)+$|^_")
+# Regex matching snake_case and mixed-case underscore keys (e.g., chain_id, user_ID, _id).
+_SNAKE_CASE_KEY_RE = re.compile(r"^[A-Za-z0-9]+(_+[A-Za-z0-9]*)+$|^_")
 # Dynamic map fields whose keys are domain identifiers/dates/reasons rather than schema fields.
 _DYNAMIC_MAP_PARENTS = frozenset(
     {
