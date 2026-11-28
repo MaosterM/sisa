@@ -397,6 +397,7 @@ def forecast_ets(
     horizon_hours: int = 168,
     ets_model: str = "ZZZ",
     trailing_days: int = 21,
+    precomputed_sn: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Forecast P10/P50/P90 using StatsForecast AutoETS(24) with SeasonalNaive fallback."""
     history_df, series_meta, horizon_start_utc, obs_end_utc, total_fc_hours = (
@@ -415,13 +416,17 @@ def forecast_ets(
     counts = history_df.group_by("unique_id").len()
     count_map = {str(r["unique_id"]): int(r["len"]) for r in counts.iter_rows(named=True)}
 
-    # Compute SeasonalNaive baseline for < 48h cold-start and NaN/Inf recovery
-    sn_fallback = forecast_seasonal_naive(
-        sales_df=sales_df,
-        outlets_df=outlets_df,
-        items_df=items_df,
-        cutoff_ts=cutoff_ts,
-        horizon_hours=horizon_hours,
+    # Reuse caller's SeasonalNaive forecast when provided to avoid duplicate baseline runs
+    sn_fallback = (
+        precomputed_sn
+        if precomputed_sn is not None
+        else forecast_seasonal_naive(
+            sales_df=sales_df,
+            outlets_df=outlets_df,
+            items_df=items_df,
+            cutoff_ts=cutoff_ts,
+            horizon_hours=horizon_hours,
+        )
     )
 
     ets_uids = [uid for uid, cnt in count_map.items() if cnt >= 48]

@@ -719,7 +719,7 @@ def generate_synthetic_dataset(
     start_myt = datetime.combine(start_date, time(0, 0), tzinfo=MYT_TZ)
     ts_utc_list = [(start_myt + timedelta(hours=h)).astimezone(UTC_TZ) for h in range(total_hours)]
     hours_arr = np.array([(start_myt + timedelta(hours=h)).hour for h in range(total_hours)])
-    growth_arr = 0.96 + 0.08 * (np.arange(total_hours) / max(1, total_hours - 1))
+    growth_arr = 0.99 + 0.02 * (np.arange(total_hours) / max(1, total_hours - 1))
 
     all_dates = [start_date + timedelta(days=d) for d in range(days)]
     # Precompute business_date strings for cutoff_hour=0 and cutoff_hour=4
@@ -730,8 +730,8 @@ def generate_synthetic_dataset(
     ]
 
     sales_frames: list[pl.DataFrame] = []
-    # Dispersion shape ~22 balances natural demand variance with ~80% quantile interval width
-    gamma_shape = 22.0
+    # Dispersion shape ~70 keeps Poisson-Gamma near-symmetric so median P50 bias stays < 2%
+    gamma_shape = 70.0
 
     for outlet in outlets:
         chain_id = str(outlet["chain_id"])
