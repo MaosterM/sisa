@@ -1,5 +1,6 @@
 // Live browser Playwright fixtures, runtime guards, storage isolation, and state-restoration helpers
 import { test as base, expect, type Page, type Request, type Response } from '@playwright/test';
+import type { CsvUploadPayload } from '../../fixtures/csv';
 
 // Persisted localStorage keys managed by web/src/lib/storage.ts
 export const SISA_STORAGE_KEYS = [
@@ -101,6 +102,14 @@ export const test = base.extend<{ liveRuntimeGuard: LiveRuntimeGuardState }>({
         /ERR_INTERNET_DISCONNECTED|Failed to fetch|net::ERR_FAILED|503|Service Unavailable|Failed to load resource/i.test(
           text,
         )
+      ) {
+        return;
+      }
+      // Allow browser resource-error log only when the status code is explicitly permitted by the test
+      if (
+        state.allowedApiErrorStatuses.length > 0 &&
+        /Failed to load resource/i.test(text) &&
+        state.allowedApiErrorStatuses.some((code) => new RegExp(`\\b${code}\\b`).test(text))
       ) {
         return;
       }
@@ -411,21 +420,111 @@ export async function restoreItemBaseline(
   });
 }
 
-// Restore champion model on /v1/models/<id>/promote cleanly in teardown
+// Typed model-version contract matching GET /v1/models and docs/02-system-design.md §4.4
+export interface LiveModelVersion {
+  modelVersionId: string;
+  algorithm: string;
+  status: string;
+  wape: number;
+  bias: number;
+  pinballLoss: number;
+  metricsDetail?: {
+    pinballP10?: number;
+    pinballP50?: number;
+    pinballP90?: number;
+    coverage80?: number;
+  };
+}
+
+export interface LiveModelsApiPayload {
+  championModelId: string;
+  versions: LiveModelVersion[];
+}
+
+// Check the 4 quantitative promotion gates defined in docs/02-system-design.md §4.4
+export function passesPromotionGates(
+  candidate: LiveModelVersion,
+  champion: LiveModelVersion,
+): boolean {
+  if (candidate.modelVersionId === champion.modelVersionId) return false;
+  const coverage80 = candidate.metricsDetail?.coverage80 ?? 0;
+  return (
+    candidate.pinballLoss <= champion.pinballLoss * 0.98 &&
+    candidate.wape <= champion.wape &&
+    Math.abs(candidate.bias) <= 0.03 &&
+    coverage80 >= 0.74 &&
+    coverage80 <= 0.86
+  );
+}
+
+// Return the lowest-WAPE candidate that passes all 4 quantitative promotion gates, or null if none qualify
+export function findQualifyingChallenger(
+  versions: LiveModelVersion[],
+  champion: LiveModelVersion | undefined,
+): LiveModelVersion | null {
+  if (!champion) return null;
+  const qualifying = versions
+    .filter((v) => passesPromotionGates(v, champion))
+    .sort((a, b) => a.wape - b.wape || a.pinballLoss - b.pinballLoss);
+  return qualifying[0] ?? null;
+}
+
+// Restore champion model on /v1/models/<id>/promote cleanly in teardown without undocumented force flags
 export async function restoreChampionModel(
   page: Page,
   originalChampionId: string | null,
 ): Promise<void> {
   if (!originalChampionId) return;
-  const current = await apiRequestJson<{ championModelId?: string }>(page, 'GET', '/v1/models', {
+  const current = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
     role: 'ds_admin',
   });
-  if (current.status === 200 && current.data?.championModelId !== originalChampionId) {
+  if (current.status !== 200 || !current.data?.championModelId) return;
+  if (current.data.championModelId === originalChampionId) return;
+
+  const currentChampion = current.data.versions.find(
+    (v) => v.modelVersionId === current.data.championModelId,
+  );
+  const originalModel = current.data.versions.find(
+    (v) => v.modelVersionId === originalChampionId,
+  );
+  // Only promote originalChampionId back if it satisfies promotion gates against current champion
+  if (currentChampion && originalModel && passesPromotionGates(originalModel, currentChampion)) {
     await apiRequestJson(page, 'POST', `/v1/models/${originalChampionId}/promote`, {
       role: 'ds_admin',
-      body: { promotedBy: 'usr_e2e_restore', force: true },
+      body: { promotedBy: 'usr_e2e_restore' },
     });
   }
+}
+
+// Snapshot of a single prep task's server state for faithful try/finally restoration
+export interface PrepTaskSnapshot {
+  outletId: string;
+  status: 'pending' | 'completed' | 'skipped';
+  actualPreppedQty: number | null;
+}
+
+// Capture both status and actualPreppedQty from GET /v1/prep/today before mutating a task
+export async function capturePrepTaskState(
+  page: Page,
+  taskId: string,
+  outletId = 'out_bangsar_01',
+): Promise<PrepTaskSnapshot | null> {
+  const res = await apiRequestJson<{ tasks?: Array<Record<string, unknown>> }>(
+    page,
+    'GET',
+    `/v1/prep/today?outletId=${encodeURIComponent(outletId)}`,
+    { role: 'supervisor' },
+  );
+  if (res.status !== 200 || !Array.isArray(res.data?.tasks)) return null;
+  const found = res.data.tasks.find((t) => t.taskId === taskId);
+  if (!found) return null;
+  const rawStatus = found.status;
+  const status: PrepTaskSnapshot['status'] =
+    rawStatus === 'completed' || rawStatus === 'skipped' ? rawStatus : 'pending';
+  const rawQty = found.actualPreppedQty;
+  const actualPreppedQty =
+    typeof rawQty === 'number' && Number.isFinite(rawQty) ? rawQty : null;
+  return { outletId, status, actualPreppedQty };
 }
 
 // Restore a single prep task's status and actualPreppedQty on /v1/prep/tasks/{taskId}
@@ -444,4 +543,100 @@ export async function restorePrepTask(
       idempotencyKey: `restore_${taskId}_${Date.now()}`,
     },
   });
+}
+
+// Server waste summary contract returned by GET /v1/waste-logs/summary
+export interface WasteSummaryApiPayload {
+  totalKg: number;
+  totalMyrLoss: number;
+  estimatedSavingsMyr?: number;
+  avoidedStockoutCount?: number;
+  entryCount: number;
+  byReason?: Record<string, unknown>;
+  byDay?: Array<Record<string, unknown>>;
+}
+
+// Fetch authoritative MongoDB waste summary metrics independent of GET /v1/waste-logs limit=50 pagination
+export async function getWasteSummary(
+  page: Page,
+  outletId?: string,
+  days = 7,
+): Promise<WasteSummaryApiPayload> {
+  const qs = new URLSearchParams({ days: String(days) });
+  if (outletId) qs.set('outletId', outletId);
+  const res = await apiRequestJson<WasteSummaryApiPayload>(
+    page,
+    'GET',
+    `/v1/waste-logs/summary?${qs.toString()}`,
+    { role: 'supervisor' },
+  );
+  expect(res.status, 'Expected GET /v1/waste-logs/summary to return 200').toBe(200);
+  return res.data;
+}
+
+// Monotonic per-process sequence counter ensuring distinct CSV SHA-256 digests within the same millisecond
+let csvBuildSeq = 0;
+
+function formatCsvMytDateTime(baseUtcMs: number, dayOffset: number, hourMyt: number): string {
+  const d = new Date(baseUtcMs + dayOffset * 86_400_000);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const hh = String(hourMyt).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${hh}:00:00+08:00`;
+}
+
+// Build a valid 90-day (540-row) Kopitiam CSV with FIXTURE_MENU_ITEMS SKUs/aliases and a run-unique SHA-256 salt
+export function buildRunUniqueKopitiam90dCsv(
+  tag: string,
+  options: {
+    filename?: string;
+    days?: number;
+    reorderedHeaders?: boolean;
+  } = {},
+): CsvUploadPayload {
+  const days = options.days ?? 90;
+  const reordered = options.reorderedHeaders ?? false;
+  const filename = options.filename ?? `live-${tag}-${days}d.csv`;
+  const header = reordered
+    ? 'branch_name,date_myt,item_title,qty_sold,unit_rm'
+    : 'sold_at,outlet_name,sku_name,units_sold,price_myr';
+
+  // Valid outlet codes & SKU codes/aliases from FIXTURE_OUTLETS and FIXTURE_MENU_ITEMS
+  const outlets = ['BGS-01', 'SS2-05'];
+  const items = [
+    { sku: 'PST-KRP-01', price: '3.50', baseQty: 28 },
+    { sku: 'HOT-NLK-01', price: '7.50', baseQty: 18 },
+    { sku: 'Kopi O', price: '3.40', baseQty: 32 },
+  ];
+
+  // Encode run-unique timestamp + sequence digits across the first 6 rows so SHA-256 is unique across tests/runs
+  csvBuildSeq += 1;
+  const uniqueSeed = BigInt(Date.now()) * 1000n + BigInt(csvBuildSeq);
+  const baseMs = Date.UTC(2026, 7, 28);
+  const lines: string[] = [header];
+
+  let rowIdx = 0;
+  for (let day = 0; day < days; day++) {
+    for (let o = 0; o < outlets.length; o++) {
+      for (let i = 0; i < items.length; i++) {
+        const hour = i === 1 ? 12 : 8;
+        const saltBump = rowIdx < 6 ? Number((uniqueSeed / 100n ** BigInt(rowIdx)) % 100n) : 0;
+        const qty = items[i].baseQty + ((day * 3 + o * 5 + i * 7) % 24) + saltBump;
+        const ts = formatCsvMytDateTime(baseMs, day, hour);
+        lines.push(
+          reordered
+            ? `${outlets[o]},${ts},${items[i].sku},${qty},${items[i].price}`
+            : `${ts},${outlets[o]},${items[i].sku},${qty},${items[i].price}`,
+        );
+        rowIdx += 1;
+      }
+    }
+  }
+
+  return {
+    name: filename,
+    mimeType: 'text/csv',
+    buffer: Buffer.from(lines.join('\n') + '\n', 'utf-8'),
+  };
 }
