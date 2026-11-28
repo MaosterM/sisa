@@ -1,0 +1,102 @@
+"""Smoke and contract tests for Sisa API skeleton, DB index specs, and ARQ worker."""
+
+from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+
+from app.db.indexes import COLLECTION_SPECS, SALES_TIMESERIES_CONFIG
+from app.main import SISA_TIMEZONE, app
+from app.worker.arq_app import WorkerSettings, health_ping
+
+
+# --- /healthz Endpoint Tests ---
+def test_healthz_sync_client() -> None:
+    """Verify GET /healthz returns the M1 health contract via TestClient."""
+    with TestClient(app) as client:
+        response = client.get("/healthz")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload.keys()) == {"status", "mongo", "redis", "mlflow", "timezone"}
+    assert payload["status"] == "ok"
+    assert payload["timezone"] == SISA_TIMEZONE
+
+
+async def test_healthz_async_client() -> None:
+    """Verify GET /healthz via httpx.AsyncClient with ASGITransport."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/healthz")
+
+    assert response.status_code == 200
+    assert response.json()["timezone"] == "Asia/Kuala_Lumpur"
+
+
+# --- Cross-Package ML Import Test ---
+def test_ml_package_imports_from_api() -> None:
+    """Verify api environment resolves sisa_features and sisa_ml cleanly."""
+    import sisa_features
+    import sisa_ml
+
+    assert sisa_features.__version__ == "0.1.0"
+    assert sisa_ml.__version__ == "0.1.0"
+
+
+# --- MongoDB Index Definition Tests ---
+def test_mongodb_collection_and_index_specs() -> None:
+    """Verify all 11 collections, sales time-series config, and partialFilterExpression fixes."""
+    spec_by_name = {spec.name: spec for spec in COLLECTION_SPECS}
+    expected_collections = {
+        "sales",
+        "outlets",
+        "items",
+        "forecasts",
+        "prep_tasks",
+        "waste_logs",
+        "model_versions",
+        "ingestion_dedup",
+        "ingestion_csv_ranges",
+        "job_runs",
+        "job_dlq",
+    }
+    assert set(spec_by_name.keys()) == expected_collections
+
+    # Verify sales time-series specification
+    assert spec_by_name["sales"].timeseries == SALES_TIMESERIES_CONFIG
+    assert SALES_TIMESERIES_CONFIG == {
+        "timeField": "ts",
+        "metaField": "meta",
+        "granularity": "hours",
+    }
+
+    # Verify prep_tasks & waste_logs use partialFilterExpression instead of sparse
+    for coll_name in ("prep_tasks", "waste_logs"):
+        idem_indexes = [
+            idx.document
+            for idx in spec_by_name[coll_name].indexes
+            if "idempotency_key" in idx.document["key"]
+        ]
+        assert len(idem_indexes) == 1
+        assert idem_indexes[0].get("unique") is True
+        assert idem_indexes[0].get("sparse") is None
+        assert idem_indexes[0].get("partialFilterExpression") == {
+            "idempotency_key": {"$type": "string"}
+        }
+
+    # Verify model_versions enforces single champion per chain_id
+    champion_indexes = [
+        idx.document
+        for idx in spec_by_name["model_versions"].indexes
+        if idx.document.get("name") == "uq_model_versions_single_champion"
+    ]
+    assert len(champion_indexes) == 1
+    assert champion_indexes[0].get("unique") is True
+    assert champion_indexes[0].get("partialFilterExpression") == {"status": "champion"}
+
+
+# --- ARQ Worker Entrypoint Test ---
+async def test_arq_worker_settings_and_health_ping() -> None:
+    """Verify ARQ WorkerSettings exposes Redis settings and executable health_ping task."""
+    assert health_ping in WorkerSettings.functions
+    assert WorkerSettings.redis_settings is not None
+    result = await health_ping({})
+    assert result == {"status": "ok", "worker": "sisa_arq"}
