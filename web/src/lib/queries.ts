@@ -1029,12 +1029,16 @@ export function useTogglePrepTaskMutation() {
             STORAGE_KEYS.MODEL_CHAMPION,
             getDefaultModelChampionState(),
           );
-          const currentList = projectTasksWithLiveSettings(
-            vars.outletId,
-            getOwnOutletTasks(prev.tasksByOutlet, vars.outletId),
-            settings,
-            modelState.championModelId,
-          );
+          const existingOutletTasks = getOwnOutletTasks(prev.tasksByOutlet, vars.outletId);
+          const currentList =
+            existingOutletTasks && existingOutletTasks.length > 0
+              ? existingOutletTasks
+              : projectTasksWithLiveSettings(
+                  vars.outletId,
+                  existingOutletTasks,
+                  settings,
+                  modelState.championModelId,
+                );
           const updatedList: PrepTask[] = currentList.map((task) => {
             if (task.taskId !== vars.taskId) return task;
             const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
@@ -1198,12 +1202,16 @@ export function useOverridePrepQtyMutation() {
             STORAGE_KEYS.MODEL_CHAMPION,
             getDefaultModelChampionState(),
           );
-          const currentList = projectTasksWithLiveSettings(
-            vars.outletId,
-            getOwnOutletTasks(prev.tasksByOutlet, vars.outletId),
-            settings,
-            modelState.championModelId,
-          );
+          const existingOutletTasks = getOwnOutletTasks(prev.tasksByOutlet, vars.outletId);
+          const currentList =
+            existingOutletTasks && existingOutletTasks.length > 0
+              ? existingOutletTasks
+              : projectTasksWithLiveSettings(
+                  vars.outletId,
+                  existingOutletTasks,
+                  settings,
+                  modelState.championModelId,
+                );
           const updatedList: PrepTask[] = currentList.map((task) => {
             if (task.taskId !== vars.taskId) return task;
             const baseline = task.actualPreppedQty ?? task.recommendedPrepQty;

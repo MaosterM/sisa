@@ -513,4 +513,35 @@ describe('Service Worker (public/sw.js) Vary: Origin & Offline Cache Matching', 
       }),
     ]);
   });
+
+  it('bypasses same-origin /v1/* and /healthz requests without calling respondWith or caching', async () => {
+    let networkCalled = false;
+    const { caches, dispatchFetch } = loadServiceWorker({
+      fetchImpl: async () => {
+        networkCalled = true;
+        return new MockResponse('{"status":"ok"}', { status: 200 });
+      },
+    });
+
+    const bypassUrls = [
+      `${ORIGIN}/healthz`,
+      `${ORIGIN}/v1`,
+      `${ORIGIN}/v1/prep/today?outletId=out_bangsar_01`,
+      `${ORIGIN}/v1/models`,
+      `${ORIGIN}/v1/public/sample-forecast`,
+    ];
+
+    for (const url of bypassUrls) {
+      const normalRes = await dispatchFetch(new MockRequest(url));
+      expect(normalRes, `Expected ${url} GET to bypass SW`).toBeUndefined();
+
+      const navRes = await dispatchFetch(
+        new MockRequest(url, { mode: 'navigate' }),
+      );
+      expect(navRes, `Expected ${url} navigate to bypass SW`).toBeUndefined();
+    }
+
+    expect(networkCalled).toBe(false);
+    expect(caches.matchCalls).toHaveLength(0);
+  });
 });
