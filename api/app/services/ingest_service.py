@@ -647,7 +647,8 @@ async def ingest_csv_upload(
                 {
                     "meta.chain_id": chain_id,
                     "meta.outlet_id": {"$in": list(affected_outlets)},
-                    "ts": {"$gte": min_hour_utc, "$lte": max_hour_utc},
+                    # Include intra-hour POS webhook events up to end of final CSV hour
+                    "ts": {"$gte": min_hour_utc, "$lt": max_hour_utc + timedelta(hours=1)},
                 }
             )
             existing_docs = await existing_cursor.to_list(length=500_000)
