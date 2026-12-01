@@ -17,14 +17,18 @@ import {
 } from '@/data/fixtures';
 import {
   checkApiReachable,
+  createOutlet,
   getApiBaseUrl,
   getCallerHeaders,
+  normalizeOutlet,
+  patchOutlet,
   probeApiReachability,
   resetApiProbeCacheForTests,
   SisaApiHttpError,
 } from '@/lib/api';
 import { createSisaQueryClient } from '@/lib/queries';
 import {
+  isValidStorageShape,
   readStorage,
   resetAllSisaStorage,
   STORAGE_KEYS,
@@ -396,6 +400,9 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
       null,
     );
     expect(afterReplay?.pendingMutations.map((m) => m.idempotencyKey)).toEqual(['key_fail_2']);
+    // Failed newer mutation (status: pending, qty: 54) must remain overlaid over earlier succeeded one
+    expect(afterReplay?.tasksByOutlet.out_bangsar_01[0]?.status).toBe('pending');
+    expect(afterReplay?.tasksByOutlet.out_bangsar_01[0]?.actualPreppedQty).toBe(54);
   });
 
   // --- Section 4: Slice 3 (/model-lab 422 PROMOTION_GATE_FAILED handling) ---
@@ -656,5 +663,268 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     expect(
       await screen.findByText(/LightGBM Quantile v2\.5 RC1/i),
     ).toBeInTheDocument();
+  });
+
+  // --- Section 7: FastAPI OperatingHours.is24H <-> is24h Schema Parity ---
+
+  it('normalizes FastAPI OperatingHours.is24H -> is24h for storage.ts validation and serializes is24H on POST/PATCH /v1/outlets', async () => {
+    const user = userEvent.setup();
+    const outletMutations: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+
+    const fastApiOutlets: Array<Record<string, unknown>> = FIXTURE_OUTLETS.map((o, idx) => {
+      const { operatingHours, ...rest } = o;
+      return {
+        ...rest,
+        location: null,
+        createdAt: null,
+        operatingHours: {
+          openHour: operatingHours.openHour,
+          closeHour: operatingHours.closeHour,
+          // FastAPI Pydantic v2 to_camel serializes is_24h as is24H
+          is24H: idx === 0,
+        },
+      };
+    });
+
+    const normalized = fastApiOutlets.map((o) =>
+      normalizeOutlet(o as unknown as (typeof FIXTURE_OUTLETS)[number]),
+    );
+    expect(normalized[0].operatingHours).toEqual({
+      openHour: FIXTURE_OUTLETS[0].operatingHours.openHour,
+      closeHour: FIXTURE_OUTLETS[0].operatingHours.closeHour,
+      is24h: true,
+    });
+    expect('is24H' in normalized[0].operatingHours).toBe(false);
+    expect(
+      isValidStorageShape(STORAGE_KEYS.SETTINGS, {
+        ...getDefaultSettingsState(),
+        outlets: normalized,
+      }),
+    ).toBe(true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/healthz')) {
+          return jsonResponse({ status: 'ok', mongo: 'ok', redis: 'ok', mlflow: 'ok', timezone: 'Asia/Kuala_Lumpur' });
+        }
+        if (url.endsWith('/v1/outlets') && method === 'GET') {
+          return jsonResponse(fastApiOutlets);
+        }
+        if (url.endsWith('/v1/outlets') && method === 'POST') {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          outletMutations.push({ method, url, body });
+          return jsonResponse(
+            {
+              ...fastApiOutlets[0],
+              outletId: body.outletId ?? 'out_new',
+              code: body.code ?? 'NEW-01',
+              name: body.name ?? 'New Outlet',
+              operatingHours: body.operatingHours,
+            },
+            201,
+          );
+        }
+        if (url.includes('/v1/outlets/') && method === 'PATCH') {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          outletMutations.push({ method, url, body });
+          const targetId = url.split('/v1/outlets/')[1];
+          const idx = fastApiOutlets.findIndex((o) => o.outletId === targetId);
+          const updated = {
+            ...(idx >= 0 ? fastApiOutlets[idx] : fastApiOutlets[0]),
+            ...body,
+            operatingHours:
+              body.operatingHours ??
+              (idx >= 0 ? fastApiOutlets[idx] : fastApiOutlets[0]).operatingHours,
+          };
+          if (idx >= 0) {
+            fastApiOutlets[idx] = updated;
+          }
+          return jsonResponse(updated);
+        }
+        if (url.includes('/v1/items')) {
+          return jsonResponse({
+            items: FIXTURE_MENU_ITEMS,
+            pageInfo: { nextCursor: null, hasMore: false, limit: 200 },
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    // Direct POST /v1/outlets and PATCH /v1/outlets/{id} send is24H (for FastAPI model_validate)
+    const created = await createOutlet({
+      outletId: 'out_24h_test',
+      code: 'TST-24',
+      name: '24H Test Outlet',
+      state: 'Selangor',
+      operatingHours: { openHour: 0, closeHour: 23, is24h: true },
+    });
+    expect(created.operatingHours.is24h).toBe(true);
+    expect(outletMutations[0].body.operatingHours).toEqual({
+      openHour: 0,
+      closeHour: 23,
+      is24H: true,
+    });
+
+    const patched = await patchOutlet('out_klcc_02', {
+      operatingHours: { openHour: 6, closeHour: 22, is24h: false },
+    });
+    expect(patched.operatingHours.is24h).toBe(false);
+    expect(outletMutations[1].body.operatingHours).toEqual({
+      openHour: 6,
+      closeHour: 22,
+      is24H: false,
+    });
+
+    // Live /settings roundtrip with FastAPI is24H response must persist in localStorage without wiping
+    renderAppRoute('/settings');
+    await user.click(await screen.findByRole('tab', { name: /Outlets & Holidays/i }));
+    const nameInput = await screen.findByLabelText('Outlet Name', {
+      selector: '#outlet-name-out_bangsar_01',
+    });
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Bangsar Flagship');
+    await user.click(screen.getByRole('button', { name: /Save Outlets/i }));
+
+    expect(await screen.findByText(/Outlets saved/i)).toBeInTheDocument();
+    const persisted = readStorage<SettingsPersistedState | null>(
+      STORAGE_KEYS.SETTINGS,
+      null,
+    );
+    expect(persisted).not.toBeNull();
+    expect(persisted?.outlets[0]?.name).toBe('Bangsar Flagship');
+    expect(persisted?.outlets[0]?.operatingHours.is24h).toBe(true);
+    expect(outletMutations.at(-1)?.method).toBe('PATCH');
+    expect((outletMutations.at(-1)?.body.operatingHours as Record<string, unknown>)?.is24H).toBe(true);
+  });
+
+  it('drops permanent 4xx errors on Sync Now replay and syncs non-default tenant outlet/item on /today and /forecasts', async () => {
+    const user = userEvent.setup();
+    const requestedUrls: string[] = [];
+
+    const mamakOutlet = {
+      ...FIXTURE_OUTLETS[0],
+      outletId: 'out_mamak_01',
+      chainId: 'chn_mamak_maju',
+      code: 'MMK-01',
+      name: 'Mamak Maju Subang',
+      operatingHours: { openHour: 0, closeHour: 23, is24H: true },
+    };
+    const mamakItem = {
+      ...FIXTURE_MENU_ITEMS[0],
+      itemId: 'itm_roti_canai',
+      chainId: 'chn_mamak_maju',
+      skuCode: 'RT-01',
+      name: 'Roti Canai',
+    };
+
+    writeStorage(STORAGE_KEYS.ONBOARDING_STATE, {
+      ...getDefaultOnboardingState(),
+      chainId: 'chn_mamak_maju',
+    });
+    writeStorage<TodayPrepPersistedState>(STORAGE_KEYS.TODAY_PREP_STATE, {
+      selectedOutletId: 'out_bangsar_01',
+      businessDate: SAMPLE_BUSINESS_DATE,
+      simulateFallback: false,
+      tasksByOutlet: {},
+      pendingMutations: [
+        {
+          idempotencyKey: 'key_422_bad',
+          endpoint: '/v1/prep/tasks/tsk_stale_bad',
+          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'completed' },
+          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:00:00+08:00`,
+        },
+        {
+          idempotencyKey: 'key_503_retry',
+          endpoint: '/v1/prep/tasks/tsk_transient_503',
+          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'completed' },
+          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:01:00+08:00`,
+        },
+      ],
+      lastSyncedAtMyt: `${SAMPLE_BUSINESS_DATE}T06:00:00+08:00`,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        requestedUrls.push(`${init?.method ?? 'GET'} ${url}`);
+        if (url.endsWith('/healthz')) {
+          return jsonResponse({ status: 'ok', mongo: 'ok', redis: 'ok', mlflow: 'ok', timezone: 'Asia/Kuala_Lumpur' });
+        }
+        if (url.endsWith('/v1/outlets')) {
+          return jsonResponse([mamakOutlet]);
+        }
+        if (url.includes('/v1/items')) {
+          return jsonResponse({
+            items: [mamakItem],
+            pageInfo: { nextCursor: null, hasMore: false, limit: 200 },
+          });
+        }
+        if (url.includes('/v1/prep/today')) {
+          return jsonResponse({
+            outletId: 'out_mamak_01',
+            businessDate: SAMPLE_BUSINESS_DATE,
+            timezone: 'Asia/Kuala_Lumpur',
+            modelVersionId: 'lgbm_q_v2.4.0',
+            isFallback: false,
+            freshness: {
+              status: 'READY',
+              sourceRunDate: SAMPLE_BUSINESS_DATE,
+              generatedAtMyt: `${SAMPLE_BUSINESS_DATE}T04:01:00+08:00`,
+              banner: null,
+            },
+            tasks: [],
+          });
+        }
+        if (url.includes('/v1/prep/tasks/tsk_stale_bad')) {
+          return jsonResponse({ detail: 'Unknown task', code: 'NOT_FOUND' }, 404);
+        }
+        if (url.includes('/v1/prep/tasks/tsk_transient_503')) {
+          return jsonResponse({ detail: 'Unavailable' }, 503);
+        }
+        if (url.includes('/v1/forecasts?')) {
+          return jsonResponse({
+            outletId: 'out_mamak_01',
+            itemId: 'itm_roti_canai',
+            timezone: 'Asia/Kuala_Lumpur',
+            modelVersionId: 'lgbm_q_v2.4.0',
+            criticalRatio: 0.7,
+            isFallback: false,
+            freshness: {
+              status: 'READY',
+              sourceRunDate: SAMPLE_BUSINESS_DATE,
+              generatedAtMyt: `${SAMPLE_BUSINESS_DATE}T04:01:00+08:00`,
+              banner: null,
+            },
+            points: LANDING_SAMPLE_FORECAST,
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    renderAppRoute('/today');
+    await waitFor(() =>
+      expect(requestedUrls.some((u) => u.includes('/v1/prep/today?outletId=out_mamak_01'))).toBe(true),
+    );
+
+    await user.click(screen.getByRole('button', { name: /Sync Now/i }));
+    await waitFor(() => {
+      const state = readStorage<TodayPrepPersistedState | null>(STORAGE_KEYS.TODAY_PREP_STATE, null);
+      expect(state?.pendingMutations.map((m) => m.idempotencyKey)).toEqual(['key_503_retry']);
+    });
+
+    renderAppRoute('/forecasts');
+    await waitFor(() =>
+      expect(
+        requestedUrls.some((u) =>
+          u.includes('/v1/forecasts?outletId=out_mamak_01&itemId=itm_roti_canai'),
+        ),
+      ).toBe(true),
+    );
   });
 });
