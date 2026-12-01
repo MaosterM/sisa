@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { Trash2 } from 'lucide-react';
+import { AlertTriangle, Trash2 } from 'lucide-react';
 import {
   WasteBarChart,
 } from '@/components/charts/WasteBarChart';
@@ -9,6 +9,7 @@ import {
   WasteGrid,
   type WasteGridRow,
 } from '@/components/tables/WasteGrid';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -27,10 +28,12 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { FIXTURE_MENU_ITEMS, resolveItemForOutlet } from '@/data/fixtures';
+import { SisaApiHttpError } from '@/lib/api';
 import {
   useCreateWasteLogMutation,
   useSettingsState,
   useWasteLogs,
+  useWasteSummary,
 } from '@/lib/queries';
 import { formatKg, formatMyr } from '@/lib/utils';
 import type { WasteReason } from '@/types/domain';
@@ -60,6 +63,8 @@ export function WastePage() {
   const [filterOutletId, setFilterOutletId] = useState<string>('ALL');
   const [chartMetric, setChartMetric] = useState<'myr' | 'kg'>('myr');
   const [lastLoggedBanner, setLastLoggedBanner] = useState<string | null>(null);
+  const [wasteSubmitError, setWasteSubmitError] = useState<string | null>(null);
+  const { data: wasteSummary } = useWasteSummary(filterOutletId, 7);
 
   const selectedRawItem =
     settings.items.find((it) => it.itemId === entryItemId) ??
@@ -136,20 +141,31 @@ export function WastePage() {
   const handleSubmitWaste = async (event: React.FormEvent) => {
     event.preventDefault();
     if (qtyUnits <= 0) return;
+    setWasteSubmitError(null);
 
-    const result = await createWasteMutation.mutateAsync({
-      outletId: entryOutletId,
-      itemId: selectedItem.itemId,
-      qtyUnits,
-      kg: estimatedKg,
-      reason,
-      notes,
-    });
+    try {
+      const trimmedNotes = notes.trim();
+      const result = await createWasteMutation.mutateAsync({
+        outletId: entryOutletId,
+        itemId: selectedItem.itemId,
+        qtyUnits,
+        ...(estimatedKg > 0 ? { kg: estimatedKg } : {}),
+        reason,
+        ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+      });
 
-    setNotes('');
-    setLastLoggedBanner(
-      `Logged ${result.newEntry.qtyUnits} ${selectedItem.unit} (${formatKg(result.newEntry.kg)}) of ${selectedItem.name} · ${formatMyr(result.newEntry.myrLoss)}`,
-    );
+      setNotes('');
+      setLastLoggedBanner(
+        `Logged ${result.newEntry.qtyUnits} ${selectedItem.unit} (${formatKg(result.newEntry.kg)}) of ${selectedItem.name} · ${formatMyr(result.newEntry.myrLoss)}`,
+      );
+    } catch (err) {
+      setLastLoggedBanner(null);
+      if (err instanceof SisaApiHttpError) {
+        setWasteSubmitError(err.detail);
+      } else {
+        setWasteSubmitError(err instanceof Error ? err.message : 'Failed to log waste.');
+      }
+    }
   };
 
   return (
@@ -325,6 +341,14 @@ export function WastePage() {
               </Button>
             </div>
 
+            {wasteSubmitError && (
+              <Alert variant="destructive" role="alert" data-testid="waste-error-alert">
+                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                <AlertTitle>Waste Log Rejected</AlertTitle>
+                <AlertDescription>{wasteSubmitError}</AlertDescription>
+              </Alert>
+            )}
+
             {lastLoggedBanner && (
               <p className="text-sm font-semibold text-pandan" role="status">
                 {lastLoggedBanner}
@@ -336,9 +360,17 @@ export function WastePage() {
 
       {/* Weekly Totals & Filter */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="font-display text-xl font-bold text-kopi">
-          Weekly Waste Summary
-        </h2>
+        <div>
+          <h2 className="font-display text-xl font-bold text-kopi">
+            Weekly Waste Summary
+          </h2>
+          {wasteSummary && wasteSummary.estimatedSavingsMyr > 0 && (
+            <p className="font-tabular text-xs font-medium text-pandan">
+              Estimated Newsvendor savings: {formatMyr(wasteSummary.estimatedSavingsMyr)} ·{' '}
+              {wasteSummary.avoidedStockoutCount} avoided stockouts
+            </p>
+          )}
+        </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <Select value={filterOutletId} onValueChange={setFilterOutletId}>

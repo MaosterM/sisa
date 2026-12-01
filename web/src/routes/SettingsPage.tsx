@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { AlertTriangle, Building2, Plus, Save, Users, Utensils } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -25,6 +25,7 @@ import {
   getDefaultWeekendPatternForState,
   MALAYSIAN_STATES,
 } from '@/data/fixtures';
+import { SisaApiHttpError } from '@/lib/api';
 import {
   getNowMytIsoString,
   nextUniqueSuffix,
@@ -54,27 +55,52 @@ export function SettingsPage() {
   const [outlets, setOutlets] = useState<Outlet[]>(persisted.outlets);
   const [items, setItems] = useState<MenuItem[]>(persisted.items);
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>(persisted.teamMembers);
+  const [isDirty, setIsDirty] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const activeChainId = persisted.outlets[0]?.chainId ?? 'chn_kopi_kawan';
+
+  // Sync fresh API-loaded outlets/items into form state when user has no unsaved local edits
+  useEffect(() => {
+    if (!isDirty) {
+      setOutlets(persisted.outlets);
+      setItems(persisted.items);
+      setTeamMembers(persisted.teamMembers);
+    }
+  }, [isDirty, persisted.items, persisted.outlets, persisted.teamMembers, persisted.updatedAtMyt]);
 
   const handleSaveAll = async (sourceLabel = 'All settings') => {
-    const saved = await updateSettingsMutation.mutateAsync((current) => ({
-      ...current,
-      outlets,
-      items,
-      teamMembers,
-    }));
-    setOutlets(saved.outlets);
-    setItems(saved.items);
-    setTeamMembers(saved.teamMembers);
-    setSaveNotice(
-      `${sourceLabel} saved (${formatMytDateTime(saved.updatedAtMyt)}). Updated /waste MYR loss, /forecasts CR/Q*, and /today prep targets.`,
-    );
+    setSaveError(null);
+    try {
+      const saved = await updateSettingsMutation.mutateAsync((current) => ({
+        ...current,
+        outlets,
+        items,
+        teamMembers,
+      }));
+      setOutlets(saved.outlets);
+      setItems(saved.items);
+      setTeamMembers(saved.teamMembers);
+      setIsDirty(false);
+      setSaveNotice(
+        `${sourceLabel} saved (${formatMytDateTime(saved.updatedAtMyt)}). Updated /waste MYR loss, /forecasts CR/Q*, and /today prep targets.`,
+      );
+    } catch (err) {
+      setSaveNotice(null);
+      if (err instanceof SisaApiHttpError) {
+        setSaveError(err.detail);
+      } else {
+        setSaveError(err instanceof Error ? err.message : 'Failed to save settings.');
+      }
+    }
   };
 
   const handleOutletChange = (
     outletId: string,
     patch: Partial<Outlet>,
   ) => {
+    setIsDirty(true);
     setOutlets((prev) =>
       prev.map((o) => (o.outletId === outletId ? { ...o, ...patch } : o)),
     );
@@ -89,11 +115,12 @@ export function SettingsPage() {
   };
 
   const handleAddOutlet = () => {
+    setIsDirty(true);
     const idx = outlets.length + 1;
     const nowMyt = getNowMytIsoString();
     const newOutlet: Outlet = {
       outletId: `out_custom_${nextUniqueSuffix()}`,
-      chainId: 'chn_kopi_kawan',
+      chainId: activeChainId,
       code: `OUT-${String(idx).padStart(2, '0')}`,
       name: `New Kopitiam Outlet ${idx}`,
       state: 'Selangor',
@@ -112,6 +139,7 @@ export function SettingsPage() {
   };
 
   const handleItemChange = (itemId: string, patch: Partial<MenuItem>) => {
+    setIsDirty(true);
     setItems((prev) =>
       prev.map((item) => {
         if (item.itemId !== itemId) return item;
@@ -133,6 +161,7 @@ export function SettingsPage() {
   };
 
   const handleAddMenuItem = () => {
+    setIsDirty(true);
     const idx = items.length + 1;
     const nowMyt = getNowMytIsoString();
     const econ = computeNewsvendorMetrics({
@@ -143,7 +172,7 @@ export function SettingsPage() {
     });
     const newItem: MenuItem = {
       itemId: `itm_custom_${nextUniqueSuffix()}`,
-      chainId: 'chn_kopi_kawan',
+      chainId: activeChainId,
       skuCode: `CUS-0${idx}`,
       name: `Seasonal Kuih Batch ${idx}`,
       category: 'pastry',
@@ -168,12 +197,14 @@ export function SettingsPage() {
   };
 
   const handleMemberChange = (userId: string, patch: Partial<TeamMember>) => {
+    setIsDirty(true);
     setTeamMembers((prev) =>
       prev.map((m) => (m.userId === userId ? { ...m, ...patch } : m)),
     );
   };
 
   const handleAddTeamMember = () => {
+    setIsDirty(true);
     const idx = teamMembers.length + 1;
     setTeamMembers((prev) => [
       ...prev,
@@ -230,6 +261,14 @@ export function SettingsPage() {
         >
           {saveNotice}
         </div>
+      )}
+
+      {saveError && (
+        <Alert variant="destructive" role="alert" data-testid="settings-error-alert">
+          <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+          <AlertTitle>Settings Save Rejected</AlertTitle>
+          <AlertDescription>{saveError}</AlertDescription>
+        </Alert>
       )}
 
       <Tabs defaultValue="economics">

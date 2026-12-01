@@ -23,14 +23,23 @@ import {
 } from '@/data/fixtures';
 import {
   checkApiReachable,
+  createItem,
+  createOutlet,
+  createWasteLog,
   fetchForecastSeries,
   fetchForecastsGrid,
+  fetchItems,
   fetchModelBacktests,
   fetchModels,
+  fetchOutlets,
   fetchPrepToday,
   fetchPublicModelCard,
   fetchPublicSampleForecast,
+  fetchWasteLogs,
+  fetchWasteSummary,
   ingestCsv,
+  patchItem,
+  patchOutlet,
   patchPrepTask,
   probeApiReachability,
   promoteModel,
@@ -65,8 +74,11 @@ import type {
   PrepTodayResponse,
   SettingsPersistedState,
   TodayPrepPersistedState,
+  WasteDaySummary,
   WasteLogEntry,
   WasteReason,
+  WasteReasonSummary,
+  WasteSummaryResponse,
 } from '@/types/domain';
 
 let idSequence = 0;
@@ -174,6 +186,8 @@ export const sisaQueryKeys = {
   forecastsGrid: (outletId: string, businessDate: string) =>
     ['app', 'forecasts-grid', outletId, businessDate] as const,
   wasteLogs: ['app', 'waste-logs'] as const,
+  wasteSummary: (outletId: string, days: number) =>
+    ['app', 'waste-summary', outletId, days] as const,
   models: ['app', 'models'] as const,
   backtests: ['app', 'model-backtests'] as const,
 };
@@ -291,8 +305,34 @@ export function useOnboardingState() {
 export function useSettingsState() {
   return useQuery<SettingsPersistedState>({
     queryKey: sisaQueryKeys.settings,
-    queryFn: () => readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState()),
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+      }
+      try {
+        const [outlets, itemsPage] = await Promise.all([
+          fetchOutlets(),
+          fetchItems(undefined, 200),
+        ]);
+        const prev = readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+        if (outlets.length === 0 || itemsPage.items.length === 0) {
+          return prev;
+        }
+        return writeStorage<SettingsPersistedState>(STORAGE_KEYS.SETTINGS, {
+          outlets,
+          items: itemsPage.items,
+          teamMembers: prev.teamMembers,
+          updatedAtMyt: getNowMytIsoString(),
+        });
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+        }
+        throw err;
+      }
+    },
     initialData: () => readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState()),
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -658,8 +698,119 @@ export function useForecastsGrid(
 export function useWasteLogs() {
   return useQuery<WasteLogEntry[]>({
     queryKey: sisaQueryKeys.wasteLogs,
-    queryFn: () => readStorage(STORAGE_KEYS.WASTE_LOGS, FIXTURE_INITIAL_WASTE_LOGS),
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return readStorage(STORAGE_KEYS.WASTE_LOGS, FIXTURE_INITIAL_WASTE_LOGS);
+      }
+      try {
+        const page = await fetchWasteLogs(undefined, undefined, 200);
+        return writeStorage<WasteLogEntry[]>(STORAGE_KEYS.WASTE_LOGS, page.items);
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return readStorage(STORAGE_KEYS.WASTE_LOGS, FIXTURE_INITIAL_WASTE_LOGS);
+        }
+        throw err;
+      }
+    },
     initialData: () => readStorage(STORAGE_KEYS.WASTE_LOGS, FIXTURE_INITIAL_WASTE_LOGS),
+    initialDataUpdatedAt: 0,
+  });
+}
+
+const WASTE_REASON_SUMMARY_LABELS: Record<WasteReason, string> = {
+  end_of_day_unsold: 'End-of-day unsold',
+  burnt_spoiled: 'Burnt / spoiled',
+  over_prepped: 'Over-prepped',
+  quality_reject: 'Quality reject',
+  other: 'Other',
+};
+
+function computeLocalWasteSummary(
+  outletId: string,
+  days: number,
+): WasteSummaryResponse {
+  const logs = readStorage<WasteLogEntry[]>(
+    STORAGE_KEYS.WASTE_LOGS,
+    FIXTURE_INITIAL_WASTE_LOGS,
+  );
+  const filtered =
+    outletId === 'ALL' ? logs : logs.filter((entry) => entry.outletId === outletId);
+
+  let totalKg = 0;
+  let totalMyrLoss = 0;
+  const byReasonMap = new Map<WasteReason, WasteReasonSummary>();
+  const byDayMap = new Map<string, WasteDaySummary>();
+
+  for (const row of filtered) {
+    totalKg += row.kg;
+    totalMyrLoss += row.myrLoss;
+    const prevReason = byReasonMap.get(row.reason) ?? {
+      reason: row.reason,
+      label: WASTE_REASON_SUMMARY_LABELS[row.reason],
+      kg: 0,
+      myrLoss: 0,
+      entryCount: 0,
+    };
+    byReasonMap.set(row.reason, {
+      ...prevReason,
+      kg: Number((prevReason.kg + row.kg).toFixed(2)),
+      myrLoss: Number((prevReason.myrLoss + row.myrLoss).toFixed(2)),
+      entryCount: prevReason.entryCount + 1,
+    });
+
+    const prevDay = byDayMap.get(row.businessDate) ?? {
+      businessDate: row.businessDate,
+      kg: 0,
+      myrLoss: 0,
+      entryCount: 0,
+    };
+    byDayMap.set(row.businessDate, {
+      ...prevDay,
+      kg: Number((prevDay.kg + row.kg).toFixed(2)),
+      myrLoss: Number((prevDay.myrLoss + row.myrLoss).toFixed(2)),
+      entryCount: prevDay.entryCount + 1,
+    });
+  }
+
+  const byReason = Array.from(byReasonMap.values()).sort((a, b) => b.myrLoss - a.myrLoss);
+  const byDay = Array.from(byDayMap.values()).sort((a, b) =>
+    a.businessDate.localeCompare(b.businessDate),
+  );
+
+  return {
+    outletId: outletId === 'ALL' ? null : outletId,
+    days,
+    startDate: byDay[0]?.businessDate ?? SAMPLE_BUSINESS_DATE,
+    endDate: byDay[byDay.length - 1]?.businessDate ?? SAMPLE_BUSINESS_DATE,
+    totalKg: Number(totalKg.toFixed(2)),
+    totalMyrLoss: Number(totalMyrLoss.toFixed(2)),
+    estimatedSavingsMyr: 0,
+    avoidedStockoutCount: 0,
+    entryCount: filtered.length,
+    topReason: byReason[0]?.reason ?? null,
+    byReason,
+    byDay,
+  };
+}
+
+export function useWasteSummary(outletId = 'ALL', days = 7) {
+  return useQuery<WasteSummaryResponse>({
+    queryKey: sisaQueryKeys.wasteSummary(outletId, days),
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return computeLocalWasteSummary(outletId, days);
+      }
+      try {
+        return await fetchWasteSummary(outletId === 'ALL' ? undefined : outletId, days);
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return computeLocalWasteSummary(outletId, days);
+        }
+        throw err;
+      }
+    },
+    initialData: () => computeLocalWasteSummary(outletId, days),
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -1322,11 +1473,41 @@ export function useCreateWasteLogMutation() {
         settings.items.find((it) => it.itemId === vars.itemId) ?? settings.items[0];
       const item = resolveItemForOutlet(rawItem, vars.outletId);
 
-      const safeQty = Math.max(0, Math.round(vars.qtyUnits));
-      const computedKg =
+      const safeQty = Math.max(1, Math.round(vars.qtyUnits));
+      const validKg =
         typeof vars.kg === 'number' && Number.isFinite(vars.kg) && vars.kg > 0
           ? Number(vars.kg.toFixed(2))
-          : Number((safeQty * item.unitWeightKg).toFixed(2));
+          : undefined;
+      const trimmedNotes = vars.notes?.trim() ? vars.notes.trim() : undefined;
+      const idempotencyKey = `waste_${vars.outletId}_${item.itemId}_${nextUniqueSuffix()}`;
+
+      if (await checkApiReachable()) {
+        try {
+          const created = await createWasteLog({
+            outletId: vars.outletId,
+            itemId: item.itemId,
+            qtyUnits: safeQty,
+            ...(validKg !== undefined ? { kg: validKg } : {}),
+            reason: vars.reason,
+            ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+            ...(vars.businessDate ? { businessDate: vars.businessDate } : {}),
+            idempotencyKey,
+          });
+          const updated = updateStorage<WasteLogEntry[]>(
+            STORAGE_KEYS.WASTE_LOGS,
+            FIXTURE_INITIAL_WASTE_LOGS,
+            (prev) => [created, ...prev],
+          );
+          return { newEntry: created, updated };
+        } catch (err) {
+          if (!(err instanceof SisaApiUnavailableError)) {
+            throw err;
+          }
+        }
+      }
+
+      const computedKg =
+        validKg ?? Number((safeQty * item.unitWeightKg).toFixed(2));
       const computedMyr = Number((safeQty * item.wasteCostCoMyr).toFixed(2));
       const nowMyt = getNowMytIsoString();
 
@@ -1342,9 +1523,9 @@ export function useCreateWasteLogMutation() {
         unitCostMyrSnapshot: item.wasteCostCoMyr,
         myrLoss: computedMyr,
         reason: vars.reason,
-        notes: vars.notes?.trim() ? vars.notes.trim() : undefined,
+        notes: trimmedNotes,
         loggedAt: nowMyt,
-        idempotencyKey: `waste_${vars.outletId}_${item.itemId}_${nextUniqueSuffix()}`,
+        idempotencyKey,
       };
 
       const updated = updateStorage<WasteLogEntry[]>(
@@ -1357,6 +1538,7 @@ export function useCreateWasteLogMutation() {
     onSuccess: (res) => {
       queryClient.setQueryData(sisaQueryKeys.wasteLogs, res.updated);
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.wasteLogs });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'waste-summary'] });
     },
   });
 }
@@ -1454,6 +1636,41 @@ export function useTriggerModelBacktestMutation() {
   });
 }
 
+function hasOutletChanged(prev: Outlet, next: Outlet): boolean {
+  return (
+    prev.code !== next.code ||
+    prev.name !== next.name ||
+    prev.state !== next.state ||
+    prev.weekendPattern !== next.weekendPattern ||
+    prev.schoolGroup !== next.schoolGroup ||
+    prev.businessDayCutoffHour !== next.businessDayCutoffHour ||
+    prev.halalStatus !== next.halalStatus ||
+    prev.posProvider !== next.posProvider ||
+    prev.isActive !== next.isActive ||
+    JSON.stringify(prev.operatingHours) !== JSON.stringify(next.operatingHours) ||
+    JSON.stringify(prev.stations) !== JSON.stringify(next.stations)
+  );
+}
+
+function hasItemChanged(prev: MenuItem, next: MenuItem): boolean {
+  return (
+    prev.name !== next.name ||
+    prev.category !== next.category ||
+    prev.station !== next.station ||
+    prev.unit !== next.unit ||
+    prev.unitWeightKg !== next.unitWeightKg ||
+    prev.batchSize !== next.batchSize ||
+    prev.shelfLifeHours !== next.shelfLifeHours ||
+    prev.unitCostMyr !== next.unitCostMyr ||
+    prev.sellingPriceMyr !== next.sellingPriceMyr ||
+    prev.disposalCostMyr !== next.disposalCostMyr ||
+    prev.salvageValueMyr !== next.salvageValueMyr ||
+    prev.isActive !== next.isActive ||
+    JSON.stringify(prev.posAliases) !== JSON.stringify(next.posAliases) ||
+    JSON.stringify(prev.outletOverrides) !== JSON.stringify(next.outletOverrides)
+  );
+}
+
 export function useUpdateSettingsMutation() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -1484,9 +1701,117 @@ export function useUpdateSettingsMutation() {
         };
       });
 
+      let syncedOutlets = draft.outlets;
+      let syncedItems = normalizedItems;
+
+      if (await checkApiReachable()) {
+        try {
+          const prevOutletMap = new Map(current.outlets.map((o) => [o.outletId, o]));
+          const nextOutlets: Outlet[] = [];
+          for (const outlet of draft.outlets) {
+            const prevOutlet = prevOutletMap.get(outlet.outletId);
+            if (!prevOutlet) {
+              nextOutlets.push(
+                await createOutlet({
+                  outletId: outlet.outletId,
+                  code: outlet.code,
+                  name: outlet.name,
+                  state: outlet.state,
+                  weekendPattern: outlet.weekendPattern,
+                  schoolGroup: outlet.schoolGroup,
+                  timezone: outlet.timezone,
+                  businessDayCutoffHour: outlet.businessDayCutoffHour,
+                  halalStatus: outlet.halalStatus,
+                  operatingHours: outlet.operatingHours,
+                  location: outlet.location,
+                  stations: outlet.stations,
+                  posProvider: outlet.posProvider,
+                  isActive: outlet.isActive,
+                }),
+              );
+            } else if (hasOutletChanged(prevOutlet, outlet)) {
+              nextOutlets.push(
+                await patchOutlet(outlet.outletId, {
+                  code: outlet.code,
+                  name: outlet.name,
+                  state: outlet.state,
+                  weekendPattern: outlet.weekendPattern,
+                  schoolGroup: outlet.schoolGroup,
+                  businessDayCutoffHour: outlet.businessDayCutoffHour,
+                  halalStatus: outlet.halalStatus,
+                  operatingHours: outlet.operatingHours,
+                  stations: outlet.stations,
+                  posProvider: outlet.posProvider,
+                  isActive: outlet.isActive,
+                }),
+              );
+            } else {
+              nextOutlets.push(outlet);
+            }
+          }
+
+          const prevItemMap = new Map(current.items.map((it) => [it.itemId, it]));
+          const nextItems: MenuItem[] = [];
+          for (const item of normalizedItems) {
+            const prevItem = prevItemMap.get(item.itemId);
+            if (!prevItem) {
+              nextItems.push(
+                await createItem({
+                  itemId: item.itemId,
+                  skuCode: item.skuCode,
+                  name: item.name,
+                  category: item.category,
+                  station: item.station,
+                  unit: item.unit,
+                  unitWeightKg: item.unitWeightKg,
+                  batchSize: item.batchSize,
+                  shelfLifeHours: item.shelfLifeHours,
+                  unitCostMyr: item.unitCostMyr,
+                  sellingPriceMyr: item.sellingPriceMyr,
+                  disposalCostMyr: item.disposalCostMyr,
+                  salvageValueMyr: item.salvageValueMyr,
+                  posAliases: item.posAliases,
+                  outletOverrides: item.outletOverrides,
+                  isActive: item.isActive,
+                }),
+              );
+            } else if (hasItemChanged(prevItem, item)) {
+              nextItems.push(
+                await patchItem(item.itemId, {
+                  name: item.name,
+                  category: item.category,
+                  station: item.station,
+                  unit: item.unit,
+                  unitWeightKg: item.unitWeightKg,
+                  batchSize: item.batchSize,
+                  shelfLifeHours: item.shelfLifeHours,
+                  unitCostMyr: item.unitCostMyr,
+                  sellingPriceMyr: item.sellingPriceMyr,
+                  disposalCostMyr: item.disposalCostMyr,
+                  salvageValueMyr: item.salvageValueMyr,
+                  posAliases: item.posAliases,
+                  outletOverrides: item.outletOverrides,
+                  isActive: item.isActive,
+                }),
+              );
+            } else {
+              nextItems.push(item);
+            }
+          }
+
+          syncedOutlets = nextOutlets;
+          syncedItems = nextItems;
+        } catch (err) {
+          if (!(err instanceof SisaApiUnavailableError)) {
+            throw err;
+          }
+        }
+      }
+
       const savedSettings = writeStorage<SettingsPersistedState>(STORAGE_KEYS.SETTINGS, {
         ...draft,
-        items: normalizedItems,
+        outlets: syncedOutlets,
+        items: syncedItems,
         updatedAtMyt: nowMyt,
       });
 
