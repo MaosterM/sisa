@@ -55,12 +55,49 @@ function sisaPrecacheManifestPlugin(): Plugin {
   };
 }
 
-// Target backend API for Vite dev proxy and opt-in preview proxy
-const apiProxyTarget = process.env.VITE_API_PROXY_TARGET ?? 'http://127.0.0.1:8000';
-const previewProxyTarget = process.env.VITE_API_PROXY_TARGET?.trim();
+// --- Proxy Target Resolution ---
+// Unset defaults to http://127.0.0.1:8000 for dev & preview; explicit '' or 'off' disables both with {}
+const rawProxyTarget = process.env.VITE_API_PROXY_TARGET;
+const trimmedProxyTarget = rawProxyTarget?.trim();
+const isProxyDisabled =
+  rawProxyTarget !== undefined &&
+  (trimmedProxyTarget === '' || trimmedProxyTarget?.toLowerCase() === 'off');
+const apiProxyTarget = isProxyDisabled
+  ? null
+  : trimmedProxyTarget || 'http://127.0.0.1:8000';
+const apiProxyConfig = apiProxyTarget
+  ? {
+      '/v1': { target: apiProxyTarget, changeOrigin: true },
+      '/healthz': { target: apiProxyTarget, changeOrigin: true },
+    }
+  : {};
+
+/**
+ * When VITE_API_PROXY_TARGET is explicitly disabled (offline Playwright preview),
+ * serve 200 text/html for /healthz so vite preview matches static SPA hosting
+ * (returning mode: 'static_html' without 404/502 console errors).
+ */
+function sisaOfflinePreviewHealthzPlugin(enabled: boolean): Plugin {
+  return {
+    name: 'sisa-offline-preview-healthz',
+    configurePreviewServer(server) {
+      if (!enabled) return;
+      server.middlewares.use('/healthz', (_req, res) => {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end('<!doctype html><html><body>Sisa Static Preview</body></html>');
+      });
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), sisaPrecacheManifestPlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    sisaPrecacheManifestPlugin(),
+    sisaOfflinePreviewHealthzPlugin(isProxyDisabled),
+  ],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -69,23 +106,13 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 5173,
-    proxy: {
-      '/v1': { target: apiProxyTarget, changeOrigin: true },
-      '/healthz': { target: apiProxyTarget, changeOrigin: true },
-    },
+    proxy: apiProxyConfig,
   },
   preview: {
     host: '127.0.0.1',
     port: 4173,
     strictPort: true,
-    // Enable preview proxy only when explicitly configured so offline Playwright preview stays error-free
-    ...(previewProxyTarget
-      ? {
-          proxy: {
-            '/v1': { target: previewProxyTarget, changeOrigin: true },
-            '/healthz': { target: previewProxyTarget, changeOrigin: true },
-          },
-        }
-      : {}),
+    // Always set explicit object ({} when disabled) so Vite 8 never falls back to server.proxy unexpectedly
+    proxy: apiProxyConfig,
   },
 });

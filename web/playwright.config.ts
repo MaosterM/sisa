@@ -23,6 +23,10 @@ export default defineConfig({
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: false,
     timeout: 120_000,
+    env: {
+      // Disable vite preview /v1 & /healthz proxy during offline Playwright suite
+      VITE_API_PROXY_TARGET: '',
+    },
   },
   projects: [
     {
