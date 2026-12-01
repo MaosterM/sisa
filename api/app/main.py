@@ -1,11 +1,14 @@
-"""FastAPI entrypoint for Sisa API with lifespan, CORS, and error handlers."""
+"""FastAPI entrypoint for Sisa API wiring lifespan, CORS, errors, and all /v1 routers."""
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from arq import create_pool
+from arq.connections import RedisSettings
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -15,7 +18,14 @@ from app.core.time import SISA_TIMEZONE
 from app.db.indexes import ensure_collections_and_indexes
 from app.db.mongo import create_mongo_client, ping_mongo
 from app.db.redis import create_redis_client, ping_redis
+from app.routers.forecasts import router as forecasts_router
 from app.routers.health import router as health_router
+from app.routers.ingest import router as ingest_router
+from app.routers.models import router as models_router
+from app.routers.prep import router as prep_router
+from app.routers.public import router as public_router
+from app.routers.settings import router as settings_router
+from app.routers.waste import router as waste_router
 
 # --- Operational Constants ---
 __all__ = ["SISA_TIMEZONE", "app", "create_app"]
@@ -24,13 +34,13 @@ __all__ = ["SISA_TIMEZONE", "app", "create_app"]
 # --- Lifespan Management ---
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialize MongoDB 7, Redis 7, and idempotent indexes on startup."""
+    """Initialize MongoDB 7, Redis 7, ARQ pool, and idempotent indexes on startup."""
     settings = get_settings()
     app.state.settings = settings
 
-    # Respect pre-injected test doubles if already attached to app.state
     owned_mongo_client: Any = None
     owned_redis_client: Any = None
+    owned_arq_pool: Any = None
 
     if getattr(app.state, "db", None) is None:
         owned_mongo_client = create_mongo_client(settings.mongo_uri)
@@ -44,14 +54,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         owned_redis_client = create_redis_client(settings.redis_url)
         if await ping_redis(owned_redis_client, timeout_s=0.6) == "ok":
             app.state.redis = owned_redis_client
+            with contextlib.suppress(Exception):
+                owned_arq_pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+                app.state.arq_pool = owned_arq_pool
         else:
             await owned_redis_client.aclose()
             owned_redis_client = None
             app.state.redis = None
+            app.state.arq_pool = None
 
     try:
         yield
     finally:
+        if owned_arq_pool is not None:
+            await owned_arq_pool.aclose()
+            app.state.arq_pool = None
         if owned_redis_client is not None:
             await owned_redis_client.aclose()
             app.state.redis = None
@@ -63,7 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 # --- FastAPI Application Factory ---
 def create_app() -> FastAPI:
-    """Create and configure the Sisa FastAPI application."""
+    """Create and configure the Sisa FastAPI application with all Slice 1-5 routers."""
     settings = get_settings()
     application = FastAPI(
         title="Sisa API",
@@ -78,7 +95,16 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     register_exception_handlers(application)
+
+    # Register public health & showcase routes plus chain-scoped /v1 routes
     application.include_router(health_router)
+    application.include_router(public_router)
+    application.include_router(ingest_router)
+    application.include_router(prep_router)
+    application.include_router(forecasts_router)
+    application.include_router(models_router)
+    application.include_router(waste_router)
+    application.include_router(settings_router)
     return application
 
 
