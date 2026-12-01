@@ -157,6 +157,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Never intercept or cache live API (/v1/*) or healthcheck (/healthz) requests
+  if (
+    url.origin === self.location.origin &&
+    (url.pathname === '/healthz' || url.pathname === '/v1' || url.pathname.startsWith('/v1/'))
+  ) {
+    return;
+  }
+
   // Google Fonts stale-while-revalidate + offline empty-200 fallback
   if (
     url.hostname === 'fonts.googleapis.com' ||

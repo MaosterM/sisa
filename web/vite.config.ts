@@ -55,6 +55,10 @@ function sisaPrecacheManifestPlugin(): Plugin {
   };
 }
 
+// Target backend API for Vite dev proxy and opt-in preview proxy
+const apiProxyTarget = process.env.VITE_API_PROXY_TARGET ?? 'http://127.0.0.1:8000';
+const previewProxyTarget = process.env.VITE_API_PROXY_TARGET?.trim();
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), sisaPrecacheManifestPlugin()],
   resolve: {
@@ -65,10 +69,23 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 5173,
+    proxy: {
+      '/v1': { target: apiProxyTarget, changeOrigin: true },
+      '/healthz': { target: apiProxyTarget, changeOrigin: true },
+    },
   },
   preview: {
     host: '127.0.0.1',
     port: 4173,
     strictPort: true,
+    // Enable preview proxy only when explicitly configured so offline Playwright preview stays error-free
+    ...(previewProxyTarget
+      ? {
+          proxy: {
+            '/v1': { target: previewProxyTarget, changeOrigin: true },
+            '/healthz': { target: previewProxyTarget, changeOrigin: true },
+          },
+        }
+      : {}),
   },
 });
