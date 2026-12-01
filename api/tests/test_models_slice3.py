@@ -1,0 +1,123 @@
+"""Slice 3 Model Lab versions, backtests, 5-gate promotion, and live re-score tests."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from httpx import AsyncClient
+from tests.conftest import chain_headers
+
+from app.db.redis import fc_ver_key
+
+
+# --- Slice 3: Model Registry, Backtests & Promotion Tests ---
+async def test_list_models_and_backtests(api_client: AsyncClient) -> None:
+    """Verify /v1/models and /v1/models/{id}/backtests expose seeded ML artifacts."""
+    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+    models_resp = await api_client.get("/v1/models", headers=hdrs)
+    assert models_resp.status_code == 200
+    payload = models_resp.json()
+    assert payload["championModelId"] == "seasonal_naive_v1.0.0"
+    algos = {v["algorithm"] for v in payload["versions"]}
+    assert algos == {"seasonal_naive", "ets", "lgbm_quantile"}
+
+    bt_resp = await api_client.get("/v1/models/lgbm_q_v2.5.0/backtests", headers=hdrs)
+    assert bt_resp.status_code == 200
+    bt = bt_resp.json()
+    assert bt["modelVersionId"] == "lgbm_q_v2.5.0"
+    assert len(bt["folds"]) >= 2
+    assert len(bt["drift"]) >= 2
+    comp_algos = {c["algorithm"] for c in bt["comparison"]}
+    assert {"seasonal_naive", "lgbm_quantile"}.issubset(comp_algos)
+
+
+async def test_promote_gates_reject_422_and_accept_passing_lgbm(
+    api_client: AsyncClient, test_env: dict[str, Any]
+) -> None:
+    """Block failing promotion gates with 422 PROMOTION_GATE_FAILED; promote passing LGBM."""
+    db = test_env["db"]
+    rds = test_env["redis"]
+    today_str = test_env["today_str"]
+    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+
+    # Configure failing ETS challenger violating pinball, wape, bias, coverage_80, and slice_guard
+    await db["model_versions"].update_one(
+        {"chain_id": "__global__", "model_version_id": "ets_mstl_v1.4.0"},
+        {
+            "$set": {
+                "wape": 0.95,
+                "bias": 0.12,
+                "pinball_loss": 99.0,
+                "metrics_detail": {
+                    "pinball_p10": 50.0,
+                    "pinball_p50": 99.0,
+                    "pinball_p90": 60.0,
+                    "coverage_80": 0.55,
+                },
+            }
+        },
+    )
+    fail_resp = await api_client.post("/v1/models/ets_mstl_v1.4.0/promote", headers=hdrs)
+    assert fail_resp.status_code == 422
+    fail_body = fail_resp.json()
+    assert fail_body["code"] == "PROMOTION_GATE_FAILED"
+    failed_gate_ids = {g["gateId"] for g in fail_body["failedGates"] if not g["passed"]}
+    assert {"pinball", "wape", "bias", "coverage_80", "slice_guard"}.issubset(failed_gate_ids)
+
+    # Configure LightGBM challenger passing all 5 gates against SeasonalNaive
+    await db["model_versions"].update_one(
+        {"chain_id": "__global__", "model_version_id": "seasonal_naive_v1.0.0"},
+        {"$set": {"wape": 0.28, "pinball_loss": 0.55}},
+    )
+    await db["model_versions"].update_one(
+        {"chain_id": "__global__", "model_version_id": "lgbm_q_v2.5.0"},
+        {
+            "$set": {
+                "wape": 0.16,
+                "bias": 0.008,
+                "pinball_loss": 0.30,
+                "metrics_detail": {
+                    "pinball_p10": 0.18,
+                    "pinball_p50": 0.35,
+                    "pinball_p90": 0.22,
+                    "coverage_80": 0.80,
+                },
+            }
+        },
+    )
+
+    fc_ver_before = await rds.get(fc_ver_key("chn_kopi_kawan", today_str))
+    ok_resp = await api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=hdrs)
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["championModelId"] == "lgbm_q_v2.5.0"
+
+    # Single-champion invariant in DB for caller.chain_id
+    champs = (
+        await db["model_versions"]
+        .find({"chain_id": "chn_kopi_kawan", "status": "champion"})
+        .to_list(length=10)
+    )
+    assert len(champs) == 1
+    assert champs[0]["model_version_id"] == "lgbm_q_v2.5.0"
+
+    # fc_ver bumped & forecasts re-scored with promoted LightGBM model
+    fc_ver_after = await rds.get(fc_ver_key("chn_kopi_kawan", today_str))
+    assert fc_ver_after is not None and fc_ver_after != fc_ver_before
+
+    fc_after = await api_client.get(
+        f"/v1/forecasts?outletId=out_bangsar_01&itemId=itm_curry_puff&startDate={today_str}&days=1",
+        headers=hdrs,
+    )
+    assert fc_after.status_code == 200
+    assert fc_after.json()["modelVersionId"] == "lgbm_q_v2.5.0"
+
+
+async def test_trigger_chain_backtest_runs_live_sisa_ml(api_client: AsyncClient) -> None:
+    """Verify POST /v1/models/backtest executes genuine sisa_ml backtesting on chain sales."""
+    hdrs = chain_headers("chn_mamak_maju", role="ds_admin")
+    resp = await api_client.post("/v1/models/backtest", headers=hdrs, json={"nFolds": 2})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "completed"
+    assert body["championModelId"]
