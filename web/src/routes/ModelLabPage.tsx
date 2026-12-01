@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router';
 import { CheckCircle2, ShieldAlert, Sparkles } from 'lucide-react';
 import { BacktestChart } from '@/components/charts/BacktestChart';
 import { DriftChart } from '@/components/charts/DriftChart';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -22,13 +23,14 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card';
+import { SisaApiHttpError } from '@/lib/api';
 import {
   useModelBacktests,
   useModelVersions,
   usePromoteModelMutation,
 } from '@/lib/queries';
 import { formatMytDateTime } from '@/lib/utils';
-import type { ModelVersion } from '@/types/domain';
+import type { ModelVersion, PromotionGateDetail } from '@/types/domain';
 
 function formatSignedPct(ratio: number, decimals = 1): string {
   if (!Number.isFinite(ratio)) return '+0.0%';
@@ -39,7 +41,13 @@ function formatSignedPct(ratio: number, decimals = 1): string {
 
 export function ModelLabPage() {
   const { data: modelState } = useModelVersions();
-  const { data: backtestData } = useModelBacktests();
+
+  const champion =
+    modelState.versions.find(
+      (v) => v.modelVersionId === modelState.championModelId,
+    ) ?? modelState.versions[0];
+
+  const { data: backtestData } = useModelBacktests(champion.modelVersionId);
   const promoteMutation = usePromoteModelMutation();
 
   const [backtestMetric, setBacktestMetric] = useState<'wape' | 'pinball'>('wape');
@@ -48,11 +56,10 @@ export function ModelLabPage() {
     null,
   );
   const [promotionBanner, setPromotionBanner] = useState<string | null>(null);
-
-  const champion =
-    modelState.versions.find(
-      (v) => v.modelVersionId === modelState.championModelId,
-    ) ?? modelState.versions[0];
+  const [promotionError, setPromotionError] = useState<{
+    message: string;
+    failedGates?: PromotionGateDetail[];
+  } | null>(null);
 
   const challenger =
     modelState.versions.find((v) => v.status === 'challenger') ??
@@ -97,14 +104,31 @@ export function ModelLabPage() {
 
   const handleConfirmPromote = async () => {
     if (!candidateToPromote) return;
-    await promoteMutation.mutateAsync({
-      modelVersionId: candidateToPromote.modelVersionId,
-      promotedBy: 'usr_ds_admin',
-    });
-    setPromotionBanner(
-      `Promoted ${candidateToPromote.name} (${candidateToPromote.modelVersionId}) to active Champion across /forecasts and /today.`,
-    );
-    setCandidateToPromote(null);
+    setPromotionError(null);
+    try {
+      await promoteMutation.mutateAsync({
+        modelVersionId: candidateToPromote.modelVersionId,
+        promotedBy: 'usr_ds_admin',
+      });
+      setPromotionBanner(
+        `Promoted ${candidateToPromote.name} (${candidateToPromote.modelVersionId}) to active Champion across /forecasts and /today.`,
+      );
+    } catch (err) {
+      // Catch 422 PROMOTION_GATE_FAILED cleanly so Radix AlertDialog never leaves an unhandled rejection
+      setPromotionBanner(null);
+      if (err instanceof SisaApiHttpError) {
+        setPromotionError({
+          message: err.detail || 'Model promotion blocked by governance gates.',
+          failedGates: err.failedGates,
+        });
+      } else {
+        setPromotionError({
+          message: err instanceof Error ? err.message : 'Model promotion failed.',
+        });
+      }
+    } finally {
+      setCandidateToPromote(null);
+    }
   };
 
   return (
@@ -147,6 +171,27 @@ export function ModelLabPage() {
         >
           {promotionBanner}
         </div>
+      )}
+
+      {promotionError && (
+        <Alert variant="destructive" role="alert" data-testid="promotion-error-alert">
+          <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+          <AlertTitle>Promotion Blocked</AlertTitle>
+          <AlertDescription className="space-y-2">
+            <p>{promotionError.message}</p>
+            {promotionError.failedGates && promotionError.failedGates.length > 0 && (
+              <ul className="list-disc pl-4 text-xs">
+                {promotionError.failedGates
+                  .filter((gate) => !gate.passed)
+                  .map((gate) => (
+                    <li key={gate.gateId}>
+                      <span className="font-semibold">{gate.label}:</span> {gate.detail}
+                    </li>
+                  ))}
+              </ul>
+            )}
+          </AlertDescription>
+        </Alert>
       )}
 
       {/* Champion vs Challenger Cards */}

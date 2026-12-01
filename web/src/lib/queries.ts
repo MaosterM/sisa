@@ -25,13 +25,17 @@ import {
   checkApiReachable,
   fetchForecastSeries,
   fetchForecastsGrid,
+  fetchModelBacktests,
+  fetchModels,
   fetchPrepToday,
   fetchPublicModelCard,
   fetchPublicSampleForecast,
   ingestCsv,
   patchPrepTask,
   probeApiReachability,
+  promoteModel,
   SisaApiUnavailableError,
+  triggerModelBacktest,
 } from '@/lib/api';
 import {
   isSafeIdentifierKey,
@@ -662,22 +666,82 @@ export function useWasteLogs() {
 export function useModelVersions() {
   return useQuery<ModelChampionPersistedState>({
     queryKey: sisaQueryKeys.models,
-    queryFn: () => readStorage(STORAGE_KEYS.MODEL_CHAMPION, getDefaultModelChampionState()),
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return readStorage(STORAGE_KEYS.MODEL_CHAMPION, getDefaultModelChampionState());
+      }
+      try {
+        const resp = await fetchModels();
+        if (!Array.isArray(resp.versions) || resp.versions.length === 0) {
+          return readStorage(STORAGE_KEYS.MODEL_CHAMPION, getDefaultModelChampionState());
+        }
+        const prev = readStorage(
+          STORAGE_KEYS.MODEL_CHAMPION,
+          getDefaultModelChampionState(),
+        );
+        const derivedHistory = resp.versions
+          .filter((v) => typeof v.promotedAt === 'string' && v.promotedAt.length > 0)
+          .map((v) => ({
+            modelVersionId: v.modelVersionId,
+            promotedAtMyt: v.promotedAt as string,
+            promotedBy: v.promotedBy ?? 'usr_ds_admin',
+          }));
+        const nextState: ModelChampionPersistedState = {
+          championModelId: resp.championModelId || resp.versions[0].modelVersionId,
+          versions: resp.versions,
+          promotedHistory:
+            derivedHistory.length > 0 ? derivedHistory : prev.promotedHistory ?? [],
+        };
+        return writeStorage(STORAGE_KEYS.MODEL_CHAMPION, nextState);
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return readStorage(STORAGE_KEYS.MODEL_CHAMPION, getDefaultModelChampionState());
+        }
+        throw err;
+      }
+    },
     initialData: () => readStorage(STORAGE_KEYS.MODEL_CHAMPION, getDefaultModelChampionState()),
+    initialDataUpdatedAt: 0,
   });
 }
 
-export function useModelBacktests() {
+export function useModelBacktests(modelVersionId?: string) {
   return useQuery<{ folds: BacktestFoldResult[]; drift: DriftPoint[] }>({
-    queryKey: sisaQueryKeys.backtests,
-    queryFn: () => ({
-      folds: FIXTURE_BACKTEST_FOLDS,
-      drift: FIXTURE_DRIFT_SERIES,
-    }),
+    queryKey: [...sisaQueryKeys.backtests, modelVersionId ?? 'default'],
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return {
+          folds: FIXTURE_BACKTEST_FOLDS,
+          drift: FIXTURE_DRIFT_SERIES,
+        };
+      }
+      const storedModel = readStorage(
+        STORAGE_KEYS.MODEL_CHAMPION,
+        getDefaultModelChampionState(),
+      );
+      const targetId =
+        modelVersionId || storedModel.championModelId || 'lgbm_q_v2.4.0';
+      try {
+        const resp = await fetchModelBacktests(targetId);
+        return {
+          folds: resp.folds,
+          drift: resp.drift,
+        };
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return {
+            folds: FIXTURE_BACKTEST_FOLDS,
+            drift: FIXTURE_DRIFT_SERIES,
+          };
+        }
+        throw err;
+      }
+    },
     initialData: () => ({
       folds: FIXTURE_BACKTEST_FOLDS,
       drift: FIXTURE_DRIFT_SERIES,
     }),
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -1304,6 +1368,33 @@ export function usePromoteModelMutation() {
       const nowMyt = getNowMytIsoString();
       const promotedBy = vars.promotedBy ?? 'usr_ds_admin';
 
+      if (await checkApiReachable()) {
+        try {
+          const resp = await promoteModel(vars.modelVersionId, promotedBy);
+          return updateStorage<ModelChampionPersistedState>(
+            STORAGE_KEYS.MODEL_CHAMPION,
+            getDefaultModelChampionState(),
+            (prev) => ({
+              championModelId: resp.championModelId,
+              versions: resp.versions,
+              promotedHistory: [
+                {
+                  modelVersionId: vars.modelVersionId,
+                  promotedAtMyt: nowMyt,
+                  promotedBy,
+                },
+                ...(prev.promotedHistory ?? []),
+              ],
+            }),
+          );
+        } catch (err) {
+          // Propagate 4xx gate rejections (e.g. 422 PROMOTION_GATE_FAILED) without mutating local champion
+          if (!(err instanceof SisaApiUnavailableError)) {
+            throw err;
+          }
+        }
+      }
+
       const nextModelState = updateStorage<ModelChampionPersistedState>(
         STORAGE_KEYS.MODEL_CHAMPION,
         getDefaultModelChampionState(),
@@ -1342,8 +1433,23 @@ export function usePromoteModelMutation() {
     onSuccess: (saved) => {
       queryClient.setQueryData(sisaQueryKeys.models, saved);
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.models });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.backtests });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.publicModelCard });
       void queryClient.invalidateQueries({ queryKey: ['app', 'forecasts'] });
       void queryClient.invalidateQueries({ queryKey: ['app', 'today-prep'] });
+    },
+  });
+}
+
+export function useTriggerModelBacktestMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (nFolds?: number) => {
+      return triggerModelBacktest(nFolds ?? 4);
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.models });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.backtests });
     },
   });
 }
