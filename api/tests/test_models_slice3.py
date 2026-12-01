@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from httpx import AsyncClient
 from tests.conftest import chain_headers
 
+from app.core.time import today_myt_date
 from app.db.redis import fc_ver_key
+from app.services.ml_pipeline import _derive_drivers
+from sisa_features.schema import FEATURE_COLUMNS
 
 
 # --- Slice 3: Model Registry, Backtests & Promotion Tests ---
@@ -121,3 +125,121 @@ async def test_trigger_chain_backtest_runs_live_sisa_ml(api_client: AsyncClient)
     body = resp.json()
     assert body["status"] == "completed"
     assert body["championModelId"]
+
+
+async def test_promote_invalidates_tomorrow_forecasts_and_prep_today_caches(
+    api_client: AsyncClient, test_env: dict[str, Any]
+) -> None:
+    """Verify promote_model bumps fc_ver across today+1..today+6 so tomorrow caches invalidate."""
+    db = test_env["db"]
+    rds = test_env["redis"]
+    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+    tomorrow_str = (today_myt_date() + timedelta(days=1)).isoformat()
+
+    # Warm Redis caches for tomorrow before promotion
+    fc_before = await api_client.get(
+        f"/v1/forecasts?outletId=out_bangsar_01&itemId=itm_curry_puff&startDate={tomorrow_str}&days=1",
+        headers=hdrs,
+    )
+    assert fc_before.status_code == 200
+    assert fc_before.json()["modelVersionId"] == "seasonal_naive_v1.0.0"
+
+    prep_before = await api_client.get(
+        f"/v1/prep/today?outletId=out_bangsar_01&businessDate={tomorrow_str}",
+        headers=hdrs,
+    )
+    assert prep_before.status_code == 200
+    assert prep_before.json()["modelVersionId"] == "seasonal_naive_v1.0.0"
+
+    tmrw_ver_before = await rds.get(fc_ver_key("chn_kopi_kawan", tomorrow_str))
+
+    # Configure LightGBM challenger to pass all 5 gates and promote
+    await db["model_versions"].update_one(
+        {"chain_id": "__global__", "model_version_id": "seasonal_naive_v1.0.0"},
+        {"$set": {"wape": 0.28, "pinball_loss": 0.55}},
+    )
+    await db["model_versions"].update_one(
+        {"chain_id": "__global__", "model_version_id": "lgbm_q_v2.5.0"},
+        {
+            "$set": {
+                "wape": 0.16,
+                "bias": 0.008,
+                "pinball_loss": 0.30,
+                "metrics_detail": {
+                    "pinball_p10": 0.18,
+                    "pinball_p50": 0.35,
+                    "pinball_p90": 0.22,
+                    "coverage_80": 0.80,
+                },
+            }
+        },
+    )
+
+    promote_resp = await api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=hdrs)
+    assert promote_resp.status_code == 200
+    assert promote_resp.json()["championModelId"] == "lgbm_q_v2.5.0"
+
+    tmrw_ver_after = await rds.get(fc_ver_key("chn_kopi_kawan", tomorrow_str))
+    assert tmrw_ver_after is not None and tmrw_ver_after != tmrw_ver_before
+
+    # Both /v1/forecasts and /v1/prep/today for tomorrow must immediately reflect new champion
+    fc_after = await api_client.get(
+        f"/v1/forecasts?outletId=out_bangsar_01&itemId=itm_curry_puff&startDate={tomorrow_str}&days=1",
+        headers=hdrs,
+    )
+    assert fc_after.status_code == 200
+    assert fc_after.json()["modelVersionId"] == "lgbm_q_v2.5.0"
+
+    prep_after = await api_client.get(
+        f"/v1/prep/today?outletId=out_bangsar_01&businessDate={tomorrow_str}",
+        headers=hdrs,
+    )
+    assert prep_after.status_code == 200
+    assert prep_after.json()["modelVersionId"] == "lgbm_q_v2.5.0"
+
+
+def test_derive_drivers_uses_real_sisa_features_columns() -> None:
+    """Verify _derive_drivers emits drivers from real sisa_features schema columns."""
+    expected_cols = {
+        "hour_of_day",
+        "is_buka_puasa_peak",
+        "is_pre_buka_tapau_surge",
+        "is_ramadan_daytime_fast",
+        "is_national_holiday",
+        "is_state_holiday",
+        "is_weekend",
+        "is_heavy_rain",
+        "is_rain",
+        "is_school_holiday",
+        "is_payday_window",
+    }
+    assert expected_cols.issubset(set(FEATURE_COLUMNS))
+
+    assert _derive_drivers(
+        {
+            "hour_of_day": 19,
+            "is_buka_puasa_peak": 1,
+            "is_national_holiday": 1,
+            "is_heavy_rain": 1,
+        }
+    ) == ["Ramadan Buka Puasa", "Public Holiday", "Heavy Rain"]
+
+    assert _derive_drivers(
+        {
+            "hour_of_day": 8,
+            "is_state_holiday": 1,
+            "is_rain": 1,
+        }
+    ) == ["Morning Rush", "Public Holiday", "Light Rain"]
+
+    assert _derive_drivers(
+        {
+            "hour_of_day": 17,
+            "is_pre_buka_tapau_surge": 1,
+            "is_weekend": 1,
+            "is_school_holiday": 1,
+        }
+    ) == ["Ramadan Tapau Surge", "Weekend Surge", "School Holiday"]
+
+    assert _derive_drivers({"hour_of_day": 10, "is_payday_window": 1}) == ["Payday Window"]
+    assert _derive_drivers({"hour_of_day": 10}) == ["Baseline Service"]

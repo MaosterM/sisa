@@ -268,3 +268,66 @@ async def test_pos_webhook_all_vendors_dedup_void_and_batch_limit(
     )
     assert too_many.status_code == 422
     assert too_many.json()["code"] == "BATCH_TOO_LARGE"
+
+
+async def test_csv_overlap_reconciles_intra_hour_pos_webhook_in_final_hour(
+    api_client: AsyncClient, test_env: dict[str, Any]
+) -> None:
+    """Reconcile an intra-hour POS webhook sale (HH:30:00) inside the final CSV hour."""
+    db = test_env["db"]
+    hdrs = chain_headers("chn_kopi_kawan")
+    d_pos = (today_myt_date() + timedelta(days=10)).isoformat()
+
+    # POS webhook sale at 14:30 MYT (intra-hour in final CSV hour 14:00)
+    wh_resp = await api_client.post(
+        "/v1/ingest/pos-webhook",
+        headers=hdrs,
+        json={
+            "provider": "storehub",
+            "events": [
+                {
+                    "storeId": "BGS-01",
+                    "sku": "PST-KRP-01",
+                    "quantity": 5,
+                    "unitPrice": 3.5,
+                    "transactionTime": f"{d_pos}T14:30:00+08:00",
+                    "receiptNumber": "SH-INTRA-1430",
+                    "lineId": "1",
+                }
+            ],
+        },
+    )
+    assert wh_resp.status_code == 200
+    assert wh_resp.json()["acceptedCount"] == 1
+
+    # Upload CSV whose final hour truncates to 14:00 MYT (reporting 8 total units for hour 14)
+    csv_body = "\n".join(
+        [
+            "timestamp,outlet,sku,units_sold,price",
+            f"{d_pos} 13:00,BGS-01,PST-KRP-01,2,3.50",
+            f"{d_pos} 14:15,BGS-01,PST-KRP-01,8,3.50",
+        ]
+    )
+    csv_resp = await api_client.post(
+        "/v1/ingest/csv",
+        headers=hdrs,
+        files={"file": ("reconcile_intra.csv", csv_body.encode("utf-8"), "text/csv")},
+    )
+    assert csv_resp.status_code == 200
+    assert csv_resp.json()["isReadyToComplete"] is True
+
+    h14_docs = (
+        await db["sales"]
+        .find(
+            {
+                "meta.chain_id": "chn_kopi_kawan",
+                "meta.outlet_id": "out_bangsar_01",
+                "meta.item_id": "itm_curry_puff",
+                "business_date": d_pos,
+                "hour_myt": 14,
+            }
+        )
+        .to_list(length=20)
+    )
+    assert sum(int(doc["units_sold"]) for doc in h14_docs) == 8
+    assert any(doc["event_type"] == "csv_adjustment" and doc["units_sold"] == 3 for doc in h14_docs)

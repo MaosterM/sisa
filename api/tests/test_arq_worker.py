@@ -11,6 +11,8 @@ import pytest
 from arq import Retry
 
 from app.core.time import today_myt_date
+from app.db.mongo import to_decimal128
+from app.db.redis import fc_status_key, fc_ver_key
 from app.worker.arq_app import (
     DLQ_REDIS_KEY,
     WorkerSettings,
@@ -86,3 +88,93 @@ async def test_arq_retry_backoff_and_deterministic_dlq(test_env: dict[str, Any])
 
     redis_dlq = await rds.lrange(DLQ_REDIS_KEY, 0, -1)
     assert any(json.loads(item)["chainId"] == "chn_nonexistent_chain" for item in redis_dlq)
+
+
+class _RecordingRedisProxy:
+    """Pass-through Redis proxy recording set() key order without altering live Redis calls."""
+
+    def __init__(self, target: Any) -> None:
+        self._target = target
+        self.set_calls: list[tuple[str, str]] = []
+
+    async def set(self, key: str, value: str, *args: Any, **kwargs: Any) -> Any:
+        self.set_calls.append((key, value))
+        return await self._target.set(key, value, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+
+async def test_infer_chain_forecasts_prewarms_override_cr_before_fc_ver_and_bumps_7_days(
+    test_env: dict[str, Any],
+) -> None:
+    """Pre-warm today/fc_series with outlet-override CR before flipping fc_ver across 7 days."""
+    db = test_env["db"]
+    rds = test_env["redis"]
+    settings = test_env["settings"]
+    ref_date = today_myt_date() + timedelta(days=2)
+    run_date = ref_date.isoformat()
+    target_dates = [(ref_date + timedelta(days=d)).isoformat() for d in range(7)]
+
+    # Set an outlet-specific pricing override on out_bangsar_01 (CR = 1 / 32 = 0.0313)
+    await db["items"].update_one(
+        {"chain_id": "chn_kopi_kawan", "item_id": "itm_curry_puff"},
+        {
+            "$set": {
+                "outlet_overrides": {
+                    "out_bangsar_01": {
+                        "selling_price_myr": to_decimal128(32.00, 2),
+                        "unit_cost_myr": to_decimal128(31.00, 2),
+                        "disposal_cost_myr": to_decimal128(0.00, 2),
+                        "salvage_value_myr": to_decimal128(0.00, 2),
+                    }
+                }
+            }
+        },
+    )
+
+    # Seed stale fc_ver values across all 7 dates to prove all 7 are bumped
+    for idx, tdate in enumerate(target_dates):
+        await rds.set(fc_ver_key("chn_kopi_kawan", tdate), f"stale_ver_{idx}")
+
+    proxy = _RecordingRedisProxy(rds)
+    ctx = {"db": db, "redis": proxy, "settings": settings, "job_try": 1}
+    res = await infer_chain_forecasts(ctx, "chn_kopi_kawan", run_date)
+    assert res["status"] == "completed"
+
+    keys_written = [k for k, _ in proxy.set_calls]
+    prewarm_indices = [
+        i
+        for i, k in enumerate(keys_written)
+        if k.startswith("sisa:v1:today:chn_kopi_kawan:")
+        or k.startswith("sisa:v1:fc:chn_kopi_kawan:")
+    ]
+    ver_indices = [
+        i for i, k in enumerate(keys_written) if k.startswith("sisa:v1:fc_ver:chn_kopi_kawan:")
+    ]
+    status_indices = [
+        i for i, k in enumerate(keys_written) if k.startswith("sisa:v1:fc_status:chn_kopi_kawan:")
+    ]
+    assert prewarm_indices and ver_indices and status_indices
+    assert max(prewarm_indices) < min(ver_indices)
+    assert max(prewarm_indices) < min(status_indices)
+
+    # Verify all 7 target dates got fresh fc_ver and READY fc_status
+    for idx, tdate in enumerate(target_dates):
+        new_ver = await rds.get(fc_ver_key("chn_kopi_kawan", tdate))
+        assert new_ver is not None and new_ver != f"stale_ver_{idx}"
+        status_raw = await rds.get(fc_status_key("chn_kopi_kawan", tdate))
+        assert status_raw is not None and json.loads(status_raw)["status"] == "READY"
+
+    # Verify pre-warmed fc_series_key stores outlet-override criticalRatio for out_bangsar_01
+    run_ver = await rds.get(fc_ver_key("chn_kopi_kawan", run_date))
+    assert run_ver is not None
+    bangsar_raw = await rds.get(
+        f"sisa:v1:fc:chn_kopi_kawan:out_bangsar_01:itm_curry_puff:{run_date}:d7:v{run_ver}"
+    )
+    gtown_raw = await rds.get(
+        f"sisa:v1:fc:chn_kopi_kawan:out_gtown_02:itm_curry_puff:{run_date}:d7:v{run_ver}"
+    )
+    assert bangsar_raw is not None and gtown_raw is not None
+    assert json.loads(bangsar_raw)["criticalRatio"] == 0.0313
+    assert json.loads(gtown_raw)["criticalRatio"] != 0.0313
