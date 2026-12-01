@@ -4,8 +4,9 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# Pin sqlalchemy <2.1 so MLflow 2.x SQLite backend avoids 2.1 incompatibilities
 RUN pip install --no-cache-dir --upgrade pip \
-  && pip install --no-cache-dir "mlflow>=2.17,<3.0"
+  && pip install --no-cache-dir "mlflow>=2.17,<3.0" "sqlalchemy>=2.0,<2.1"
 
 # --- Persistent SQLite & Artifact Storage ---
 RUN mkdir -p /mlflow/artifacts
