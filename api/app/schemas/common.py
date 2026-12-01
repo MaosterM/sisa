@@ -30,6 +30,7 @@ FreshnessStatus = Literal[
     "CLIENT_OFFLINE_CACHE",
 ]
 
+
 # --- Base CamelCase Model ---
 class SisaCamelModel(BaseModel):
     """Base model automatically converting snake_case attributes to camelCase JSON."""
