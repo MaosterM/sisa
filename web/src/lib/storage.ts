@@ -77,6 +77,7 @@ function isValidOutletOverride(val: unknown): boolean {
 
 function isValidOnboardingState(val: unknown): boolean {
   if (!isPlainObject(val)) return false;
+  if (val.chainId !== undefined && !isSafeIdentifierKey(val.chainId)) return false;
   if (
     val.signedInRole !== 'supervisor' &&
     val.signedInRole !== 'hq_ops' &&

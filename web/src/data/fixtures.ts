@@ -862,6 +862,7 @@ export const FIXTURE_TEAM_MEMBERS: TeamMember[] = [
 
 export function getDefaultOnboardingState(): OnboardingState {
   return {
+    chainId: 'chn_kopi_kawan',
     signedInRole: 'hq_ops',
     signedInEmail: 'meiling@kopikawan.my',
     signedInAtMyt: `${SAMPLE_BUSINESS_DATE}T08:00:00+08:00`,

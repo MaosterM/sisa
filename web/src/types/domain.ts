@@ -269,6 +269,7 @@ export interface PendingMutation {
 }
 
 export interface OnboardingState {
+  chainId?: string;
   signedInRole: UserRole;
   signedInEmail?: string;
   signedInAtMyt?: string | null;
@@ -317,4 +318,122 @@ export interface ModelChampionPersistedState {
     promotedAtMyt: string;
     promotedBy: string;
   }>;
+}
+
+// --- M4 API DTO Contracts (matching FastAPI /v1 schemas) ---
+
+export interface HealthzResponse {
+  status: string;
+  mongo: string;
+  redis: string;
+  mlflow: string;
+  timezone: string;
+}
+
+export interface PosWebhookErrorItem {
+  index: number;
+  reason: string;
+  posTxId: string | null;
+}
+
+export interface PosWebhookResponse {
+  acceptedCount: number;
+  deduplicatedCount: number;
+  rejectedCount: number;
+  errors: PosWebhookErrorItem[];
+}
+
+export interface PromotionGateDetail {
+  gateId: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ModelComparisonSummary {
+  modelVersionId: string;
+  name: string;
+  algorithm: ModelAlgorithm;
+  status: ModelStatus;
+  wape: number;
+  bias: number;
+  pinballLoss: number;
+  coverage80: number;
+}
+
+export interface ModelsListResponse {
+  championModelId: string;
+  versions: ModelVersion[];
+}
+
+export interface ModelBacktestsResponse {
+  modelVersionId: string;
+  folds: BacktestFoldResult[];
+  drift: DriftPoint[];
+  comparison: ModelComparisonSummary[];
+}
+
+export interface BacktestTriggerResponse {
+  status: 'queued' | 'completed';
+  jobId: string;
+  championModelId: string | null;
+}
+
+export interface PublicModelCardResponse {
+  champion: ModelVersion;
+  versions: ModelVersion[];
+  folds: BacktestFoldResult[];
+  drift: DriftPoint[];
+}
+
+export interface WasteReasonSummary {
+  reason: WasteReason;
+  label: string;
+  kg: number;
+  myrLoss: number;
+  entryCount: number;
+}
+
+export interface WasteDaySummary {
+  businessDate: string;
+  kg: number;
+  myrLoss: number;
+  entryCount: number;
+}
+
+export interface WasteSummaryResponse {
+  outletId: string | null;
+  days: number;
+  startDate: string;
+  endDate: string;
+  totalKg: number;
+  totalMyrLoss: number;
+  estimatedSavingsMyr: number;
+  avoidedStockoutCount: number;
+  entryCount: number;
+  topReason: WasteReason | null;
+  byReason: WasteReasonSummary[];
+  byDay: WasteDaySummary[];
+}
+
+export interface ForecastGridRow {
+  outletId: string;
+  outletCode: string;
+  itemId: string;
+  itemName: string;
+  skuCode: string;
+  station: string;
+  unit: MenuItemUnit;
+  targetDate: string;
+  modelVersionId: string;
+  criticalRatio: number;
+  hour: number;
+  tsMyt: string;
+  p10: number;
+  p50: number;
+  p90: number;
+  actual: number | null;
+  lastWeekActual: number | null;
+  recommendedPrepQty: number;
+  drivers?: string[];
 }
