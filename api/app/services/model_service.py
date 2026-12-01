@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import timedelta
 from typing import Any
 
 from pymongo.errors import DuplicateKeyError
@@ -10,7 +11,7 @@ from pymongo.errors import DuplicateKeyError
 from app.config import Settings
 from app.core.context import CallerContext
 from app.core.errors import ConflictError, NotFoundError, UnprocessableError
-from app.core.time import now_utc, to_myt_iso, today_myt_str
+from app.core.time import now_utc, to_myt_iso, today_myt_date, today_myt_str
 from app.db.redis import bump_fc_ver
 from app.schemas.models import (
     BacktestFoldResult,
@@ -307,7 +308,8 @@ async def promote_model(
     promoted_doc = await db["model_versions"].find_one(
         {"chain_id": caller.chain_id, "model_version_id": model_version_id}
     )
-    today_str = today_myt_str()
+    today_d = today_myt_date()
+    today_str = today_d.isoformat()
 
     # Re-score live forecasts via sisa_ml if sales data exists, else update active forecast tags
     has_sales = await db["sales"].find_one({"meta.chain_id": caller.chain_id}) is not None
@@ -324,11 +326,24 @@ async def promote_model(
                 allow_local_mlflow_fallback=settings.mlflow_local_fallback_enabled,
             )
 
+    active_future = (
+        await db["forecasts"]
+        .find({"chain_id": caller.chain_id, "target_date": {"$gte": today_str}, "is_active": True})
+        .to_list(length=5000)
+    )
+    affected_dates: set[str] = {(today_d + timedelta(days=d)).isoformat() for d in range(7)}
+    for fdoc in active_future:
+        tdate = fdoc.get("target_date")
+        if isinstance(tdate, str) and tdate:
+            affected_dates.add(tdate)
+
     await db["forecasts"].update_many(
         {"chain_id": caller.chain_id, "target_date": {"$gte": today_str}, "is_active": True},
         {"$set": {"model_version_id": model_version_id}},
     )
-    await bump_fc_ver(rds, caller.chain_id, today_str)
+    # Bump fc_ver across all affected horizon dates so today+1..today+6 caches invalidate
+    for tdate in sorted(affected_dates):
+        await bump_fc_ver(rds, caller.chain_id, tdate)
 
     if arq_pool is not None:
         with contextlib.suppress(Exception):

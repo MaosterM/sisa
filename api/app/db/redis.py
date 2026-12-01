@@ -153,7 +153,7 @@ async def bump_fc_ver(rds: Any, chain_id: str, business_date: str) -> str:
 
     try:
         prev = await rds.get(key)
-        if prev == candidate:
+        if prev is not None and (prev == candidate or prev.startswith(f"{candidate}_")):
             # Ensure strictly distinct version when bumped multiple times within one second
             candidate = f"{candidate}_{uuid4().hex[:6]}"
         await rds.set(key, candidate, ex=172800)

@@ -7,6 +7,7 @@ import contextlib
 import json
 from datetime import date, datetime, time, timedelta
 from typing import Any
+from uuid import uuid4
 
 import polars as pl
 from pymongo import UpdateOne
@@ -14,9 +15,9 @@ from pymongo import UpdateOne
 from app.core.time import MYT_TZ, UTC_TZ, now_utc, today_myt_date
 from app.db.mongo import round_half_up_float
 from app.db.redis import (
-    bump_fc_ver,
     fc_series_key,
     fc_status_key,
+    fc_ver_key,
     jittered_ttl,
     prep_state_key,
     today_key,
@@ -136,23 +137,38 @@ def _mongo_sales_to_polars(sales_docs: list[dict[str, Any]]) -> pl.DataFrame:
 
 
 def _derive_drivers(row: dict[str, Any]) -> list[str]:
-    """Derive human-readable demand drivers matching bootstrap.py."""
+    """Derive human-readable demand drivers matching sisa_features schema and bootstrap.py."""
     drivers: list[str] = []
-    if row.get("is_ramadan"):
-        drivers.append("Ramadan Buka Puasa curve")
-    if row.get("is_public_holiday"):
-        drivers.append("Malaysian public holiday")
-    elif row.get("is_school_holiday"):
-        drivers.append("KPM school holiday")
-    if row.get("is_weekend"):
-        drivers.append("Weekend traffic pattern")
-    if row.get("is_payday_window"):
-        drivers.append("Payday window lift")
-    if float(row.get("rain_mm", 0.0) or 0.0) >= 8.0:
-        drivers.append("Heavy rain moderation")
-    if not drivers:
-        drivers.append("Trailing 4-week seasonal curve")
-    return drivers[:3]
+    hour_raw = row.get("hour_of_day")
+    hour = int(hour_raw) if hour_raw is not None else -1
+    if int(row.get("is_buka_puasa_peak") or 0) == 1:
+        drivers.append("Ramadan Buka Puasa")
+    elif int(row.get("is_pre_buka_tapau_surge") or 0) == 1:
+        drivers.append("Ramadan Tapau Surge")
+    elif int(row.get("is_ramadan_daytime_fast") or 0) == 1:
+        drivers.append("Ramadan Daytime Fast")
+    elif 6 <= hour <= 9:
+        drivers.append("Morning Rush")
+    elif 12 <= hour <= 13:
+        drivers.append("Lunch Peak")
+    elif 15 <= hour <= 17:
+        drivers.append("Minum Petang")
+    elif 19 <= hour <= 22:
+        drivers.append("Evening Supper")
+
+    if int(row.get("is_national_holiday") or 0) == 1 or int(row.get("is_state_holiday") or 0) == 1:
+        drivers.append("Public Holiday")
+    elif int(row.get("is_weekend") or 0) == 1:
+        drivers.append("Weekend Surge")
+    if int(row.get("is_heavy_rain") or 0) == 1:
+        drivers.append("Heavy Rain")
+    elif int(row.get("is_rain") or 0) == 1:
+        drivers.append("Light Rain")
+    if int(row.get("is_school_holiday") or 0) == 1:
+        drivers.append("School Holiday")
+    if int(row.get("is_payday_window") or 0) == 1:
+        drivers.append("Payday Window")
+    return drivers[:3] if drivers else ["Baseline Service"]
 
 
 def _run_sync_inference(
@@ -309,6 +325,7 @@ async def infer_and_persist_chain_forecasts(
     forecast_ops: list[UpdateOne] = []
     prep_task_ops: list[UpdateOne] = []
     redis_fc_series: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    redis_cr_used: dict[tuple[str, str], float] = {}
     redis_today_tasks: dict[str, list[dict[str, Any]]] = {}
 
     for (_cid_raw, oid_raw, iid_raw), group_df in joined_fc.group_by(
@@ -434,6 +451,7 @@ async def infer_and_persist_chain_forecasts(
                 )
 
         redis_fc_series[(oid, iid)] = series_camel
+        redis_cr_used[(oid, iid)] = cr_used
         for tdate_str, hours_bucket in by_date.items():
             tdate_obj = date.fromisoformat(tdate_str)
             h_day = (tdate_obj - ref_date).days + 1
@@ -479,7 +497,7 @@ async def infer_and_persist_chain_forecasts(
         for idx in range(0, len(prep_task_ops), 500):
             await db["prep_tasks"].bulk_write(prep_task_ops[idx : idx + 500], ordered=False)
 
-    # Pre-warm Redis payloads before atomically flipping fc_ver and fc_status
+    # Pre-warm Redis payloads under candidate version before atomically setting fc_ver/fc_status
     if rds is not None:
         with contextlib.suppress(Exception):
             freshness_payload = {
@@ -488,7 +506,19 @@ async def infer_and_persist_chain_forecasts(
                 "generatedAtMyt": generated_myt_iso,
                 "banner": None,
             }
-            new_ver = await bump_fc_ver(rds, chain_id, run_date_str)
+            freshness_json = json.dumps(freshness_payload)
+            base_ver = now_utc().strftime("%Y%m%dT%H%M%SZ")
+            ver_by_date: dict[str, str] = {}
+            for tdate_str in target_dates:
+                prev_ver = await rds.get(fc_ver_key(chain_id, tdate_str))
+                if prev_ver is not None and (
+                    prev_ver == base_ver or prev_ver.startswith(f"{base_ver}_")
+                ):
+                    ver_by_date[tdate_str] = f"{base_ver}_{uuid4().hex[:6]}"
+                else:
+                    ver_by_date[tdate_str] = base_ver
+
+            run_ver = ver_by_date[run_date_str]
             for outlet in outlet_docs:
                 oid = str(outlet["outlet_id"])
                 tasks_sorted = sorted(
@@ -505,7 +535,7 @@ async def infer_and_persist_chain_forecasts(
                     "tasks": tasks_sorted,
                 }
                 await rds.set(
-                    today_key(chain_id, oid, run_date_str, new_ver),
+                    today_key(chain_id, oid, run_date_str, run_ver),
                     json.dumps(today_payload),
                     ex=jittered_ttl(86400, 1800),
                 )
@@ -516,27 +546,49 @@ async def infer_and_persist_chain_forecasts(
 
                 for it in item_docs:
                     iid = str(it["item_id"])
+                    cr_val = redis_cr_used.get((oid, iid))
+                    if cr_val is None:
+                        ov = (it.get("outlet_overrides") or {}).get(oid) or {}
+                        _, _, cr_val = compute_newsvendor_decimal(
+                            selling_price_myr=ov.get(
+                                "selling_price_myr", it.get("selling_price_myr", 0)
+                            ),
+                            unit_cost_myr=ov.get("unit_cost_myr", it.get("unit_cost_myr", 0)),
+                            disposal_cost_myr=ov.get(
+                                "disposal_cost_myr", it.get("disposal_cost_myr", 0)
+                            ),
+                            salvage_value_myr=ov.get(
+                                "salvage_value_myr", it.get("salvage_value_myr", 0)
+                            ),
+                        )
                     fc_payload = {
                         "outletId": oid,
                         "itemId": iid,
                         "timezone": "Asia/Kuala_Lumpur",
                         "modelVersionId": mvid,
-                        "criticalRatio": float(it.get("critical_ratio", 0.5)),
+                        "criticalRatio": cr_val,
                         "isFallback": False,
                         "freshness": freshness_payload,
                         "points": redis_fc_series.get((oid, iid), []),
                     }
                     await rds.set(
-                        fc_series_key(chain_id, oid, iid, run_date_str, 7, new_ver),
+                        fc_series_key(chain_id, oid, iid, run_date_str, 7, run_ver),
                         json.dumps(fc_payload),
                         ex=jittered_ttl(43200, 900),
                     )
 
-            await rds.set(
-                fc_status_key(chain_id, run_date_str),
-                json.dumps(freshness_payload),
-                ex=172800,
-            )
+            # Only after pre-warming completes, flip fc_status and fc_ver across all 7 dates
+            for tdate_str in target_dates:
+                await rds.set(
+                    fc_status_key(chain_id, tdate_str),
+                    freshness_json,
+                    ex=172800,
+                )
+                await rds.set(
+                    fc_ver_key(chain_id, tdate_str),
+                    ver_by_date[tdate_str],
+                    ex=172800,
+                )
 
     return {
         "forecasts_upserted": len(forecast_ops),
