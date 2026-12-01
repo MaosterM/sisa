@@ -1,0 +1,26 @@
+# --- Version Control & Virtual Environments ---
+.git/
+.venv/
+
+# --- Node / Vite / Playwright Build & Test Artifacts (web/ context) ---
+node_modules/
+dist/
+dist-ssr/
+.vite/
+playwright-report*
+test-results*
+blob-report/
+coverage/
+web/node_modules/
+web/dist/
+web/playwright-report*
+web/test-results*
+
+# --- Python Caches & Environment Secrets ---
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.pyc
+.env
+.env.*

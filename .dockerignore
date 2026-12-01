@@ -1,0 +1,35 @@
+# --- Version Control & Virtual Environments ---
+.git/
+.venv/
+venv/
+
+# --- Node / Vite / Playwright Build & Test Artifacts ---
+web/node_modules/
+web/dist/
+web/dist-ssr/
+web/.vite/
+web/playwright-report*
+web/test-results*
+web/blob-report/
+
+# --- Python Caches & Artifacts ---
+__pycache__/
+**/__pycache__/
+*.pyc
+**/*.pyc
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+**/.mypy_cache/
+.ruff_cache/
+**/.ruff_cache/
+*.egg-info/
+mlruns/
+mlartifacts/
+
+# --- Environment & Local Logs ---
+.env
+.env.*
+!.env.example
+*.log
