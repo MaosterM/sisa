@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import {
   AlertTriangle,
@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { generateSample90DayCsv } from '@/data/fixtures';
+import { SisaApiHttpError } from '@/lib/api';
 import {
   CSV_FIELD_LABELS,
   evaluateCsvDataQuality,
@@ -38,6 +39,7 @@ import {
 } from '@/lib/csv';
 import {
   getNowMytIsoString,
+  useIngestCsvMutation,
   useOnboardingState,
   useSaveOnboardingMutation,
   useSettingsState,
@@ -85,6 +87,15 @@ export function OnboardingPage() {
   const { data: persisted } = useOnboardingState();
   const { data: settings } = useSettingsState();
   const saveMutation = useSaveOnboardingMutation();
+  const ingestCsvMutation = useIngestCsvMutation();
+
+  // Retain raw CSV file/text in memory for live POST /v1/ingest/csv on upload & column remapping
+  const rawCsvRef = useRef<{ file: File | null; fileName: string; text: string } | null>(
+    null,
+  );
+  const uploadSeqRef = useRef(0);
+  const activeChainId =
+    persisted.chainId ?? settings.outlets[0]?.chainId ?? 'chn_kopi_kawan';
 
   const [chainName, setChainName] = useState(
     typeof persisted.chainName === 'string'
@@ -124,6 +135,7 @@ export function OnboardingPage() {
     persisted.dataQualityReport,
   );
   const [profileNotice, setProfileNotice] = useState<string | null>(null);
+  const [ingestError, setIngestError] = useState<string | null>(null);
 
   const buildSnapshot = (
     overrides?: Partial<OnboardingState>,
@@ -131,6 +143,7 @@ export function OnboardingPage() {
     const safeEmail = typeof signedInEmail === 'string' ? signedInEmail.trim() : '';
     const safeChainName = typeof chainName === 'string' ? chainName.trim() : '';
     return {
+      chainId: activeChainId,
       signedInRole,
       signedInEmail: safeEmail || 'ops@kopikawan.my',
       signedInAtMyt,
@@ -139,7 +152,7 @@ export function OnboardingPage() {
       posProvider,
       posWebhookUrl:
         persisted.posWebhookUrl ??
-        'https://api.sisa.my/v1/ingest/pos-webhook/chn_kopi_kawan',
+        `https://api.sisa.my/v1/ingest/pos-webhook/${activeChainId}`,
       posConnectedAtMyt,
       uploadedFileName,
       csvHeaders,
@@ -159,7 +172,56 @@ export function OnboardingPage() {
     saveMutation.mutate(buildSnapshot({ signedInAtMyt: nowMyt }));
   };
 
-  const applyParsedCsv = (fileName: string, rawText: string) => {
+  const syncCsvToApi = async (
+    seq: number,
+    fileName: string,
+    rawText: string,
+    mapping: Record<string, string>,
+    fallbackReport: DataQualityReport,
+    fileObj?: File | null,
+    parsedHeaders?: string[],
+    parsedRows?: string[][],
+  ) => {
+    try {
+      const res = await ingestCsvMutation.mutateAsync({
+        file: fileObj ?? null,
+        fileName,
+        rawText,
+        columnMapping: mapping,
+        posProvider: 'csv',
+        fallbackReport,
+      });
+      if (seq !== uploadSeqRef.current || res.source !== 'api') {
+        return;
+      }
+      setIngestError(null);
+      setReport(res.report);
+      setColumnMapping(res.report.columnMapping);
+      saveMutation.mutate(
+        buildSnapshot({
+          connectionMode: 'csv',
+          uploadedFileName: fileName,
+          ...(parsedHeaders ? { csvHeaders: parsedHeaders } : {}),
+          ...(parsedRows ? { csvPreviewRows: parsedRows.slice(0, 5) } : {}),
+          columnMapping: res.report.columnMapping,
+          dataQualityReport: res.report,
+        }),
+      );
+    } catch (err) {
+      if (seq !== uploadSeqRef.current) return;
+      if (err instanceof SisaApiHttpError) {
+        setIngestError(err.detail);
+      } else {
+        setIngestError(err instanceof Error ? err.message : 'CSV upload failed.');
+      }
+    }
+  };
+
+  const applyParsedCsv = (fileName: string, rawText: string, fileObj?: File | null) => {
+    const seq = ++uploadSeqRef.current;
+    rawCsvRef.current = { file: fileObj ?? null, fileName, text: rawText };
+    setIngestError(null);
+
     const parsed = parseCsvText(rawText);
     const suggested =
       parsed.headers.length > 0
@@ -190,18 +252,29 @@ export function OnboardingPage() {
         dataQualityReport: evaluated,
       }),
     );
+
+    void syncCsvToApi(
+      seq,
+      fileName,
+      rawText,
+      suggested,
+      evaluated,
+      fileObj ?? null,
+      parsed.headers,
+      parsed.rows,
+    );
   };
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
     const text = await file.text();
-    applyParsedCsv(file.name, text);
+    applyParsedCsv(file.name, text, file);
   };
 
   const handleLoadSampleCsv = () => {
     const sampleCsv = generateSample90DayCsv();
-    applyParsedCsv('kopi_kawan_90day_pos_sample.csv', sampleCsv);
+    applyParsedCsv('kopi_kawan_90day_pos_sample.csv', sampleCsv, null);
   };
 
   const handleColumnMapChange = (field: CanonicalCsvField, selectedValue: string) => {
@@ -227,6 +300,18 @@ export function OnboardingPage() {
           dataQualityReport: evaluated,
         }),
       );
+
+      if (rawCsvRef.current) {
+        const seq = ++uploadSeqRef.current;
+        void syncCsvToApi(
+          seq,
+          rawCsvRef.current.fileName,
+          rawCsvRef.current.text,
+          nextMapping,
+          evaluated,
+          rawCsvRef.current.file,
+        );
+      }
     }
   };
 
@@ -680,6 +765,13 @@ export function OnboardingPage() {
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
+          {ingestError && (
+            <Alert variant="destructive" role="alert" data-testid="ingest-error-alert">
+              <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+              <AlertTitle>CSV Ingestion Rejected</AlertTitle>
+              <AlertDescription>{ingestError}</AlertDescription>
+            </Alert>
+          )}
           {!report ? (
             <p className="text-sm text-pass">
               Upload a POS CSV, click <strong>Load 90-Day Sample CSV</strong>, or connect a POS

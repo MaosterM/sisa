@@ -143,7 +143,9 @@ export function LandingPage() {
               </div>
               <div className="rounded-lg border border-marble/15 bg-kopi/80 px-3 py-2 text-center">
                 <div className="text-[11px] uppercase tracking-wider text-marble/70">Actual Sold</div>
-                <div className="font-tabular text-sm font-bold text-marble">{worked.actual} pcs</div>
+                <div className="font-tabular text-sm font-bold text-marble">
+                  {worked.actual !== null ? `${worked.actual} pcs` : 'Pending'}
+                </div>
               </div>
               <div className="col-span-2 rounded-lg border border-amber/50 bg-amber px-3 py-2 text-center text-kopi sm:col-span-1">
                 <div className="text-[11px] font-semibold uppercase tracking-wider">Target Q*</div>

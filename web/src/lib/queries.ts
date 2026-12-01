@@ -22,6 +22,13 @@ import {
   SAMPLE_BUSINESS_DATE,
 } from '@/data/fixtures';
 import {
+  checkApiReachable,
+  fetchPublicModelCard,
+  fetchPublicSampleForecast,
+  ingestCsv,
+  SisaApiUnavailableError,
+} from '@/lib/api';
+import {
   isSafeIdentifierKey,
   readStorage,
   STORAGE_KEYS,
@@ -31,6 +38,7 @@ import {
 import { computeNewsvendorMetrics, interpolateNewsvendorQty } from '@/lib/utils';
 import type {
   BacktestFoldResult,
+  DataQualityReport,
   DriftPoint,
   ForecastSeriesResponse,
   HourlyForecastPoint,
@@ -40,6 +48,7 @@ import type {
   OnboardingState,
   Outlet,
   PendingMutation,
+  PosProvider,
   PrepTask,
   PrepTodayResponse,
   SettingsPersistedState,
@@ -163,35 +172,55 @@ export interface LandingSamplePayload {
   modelVersionId: string;
 }
 
+function buildFixtureLandingSample(): LandingSamplePayload {
+  const settings = getDefaultSettingsState();
+  const outlet = settings.outlets[0];
+  const item = settings.items[0];
+  const workedHour =
+    LANDING_SAMPLE_FORECAST.find((pt) => pt.hour === 8) ?? LANDING_SAMPLE_FORECAST[8];
+  return {
+    outlet,
+    item,
+    points: LANDING_SAMPLE_FORECAST,
+    workedHour,
+    modelVersionId: 'lgbm_q_v2.4.0',
+  };
+}
+
 export function useLandingSampleForecast() {
   return useQuery<LandingSamplePayload>({
     queryKey: sisaQueryKeys.landingSample,
-    queryFn: () => {
-      const settings = getDefaultSettingsState();
-      const outlet = settings.outlets[0];
-      const item = settings.items[0];
-      const workedHour =
-        LANDING_SAMPLE_FORECAST.find((pt) => pt.hour === 8) ?? LANDING_SAMPLE_FORECAST[8];
-      return {
-        outlet,
-        item,
-        points: LANDING_SAMPLE_FORECAST,
-        workedHour,
-        modelVersionId: 'lgbm_q_v2.4.0',
-      };
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return buildFixtureLandingSample();
+      }
+      try {
+        const resp = await fetchPublicSampleForecast('out_bangsar_01', 'itm_curry_puff', 1);
+        const settings = getDefaultSettingsState();
+        const outlet =
+          settings.outlets.find((o) => o.outletId === resp.outletId) ?? settings.outlets[0];
+        const rawItem =
+          settings.items.find((it) => it.itemId === resp.itemId) ?? settings.items[0];
+        const item: MenuItem = {
+          ...rawItem,
+          criticalRatio: resp.criticalRatio,
+        };
+        const points = resp.points.length > 0 ? resp.points : LANDING_SAMPLE_FORECAST;
+        const workedHour = points.find((pt) => pt.hour === 8) ?? points[0];
+        return {
+          outlet,
+          item,
+          points,
+          workedHour,
+          modelVersionId: resp.modelVersionId,
+        };
+      } catch {
+        // Public showcase falls back cleanly to local fixtures when API/data is unavailable
+        return buildFixtureLandingSample();
+      }
     },
-    initialData: () => {
-      const settings = getDefaultSettingsState();
-      const workedHour =
-        LANDING_SAMPLE_FORECAST.find((pt) => pt.hour === 8) ?? LANDING_SAMPLE_FORECAST[8];
-      return {
-        outlet: settings.outlets[0],
-        item: settings.items[0],
-        points: LANDING_SAMPLE_FORECAST,
-        workedHour,
-        modelVersionId: 'lgbm_q_v2.4.0',
-      };
-    },
+    initialData: buildFixtureLandingSample,
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -201,31 +230,38 @@ export interface PublicModelCardPayload {
   folds: BacktestFoldResult[];
 }
 
+function buildFixturePublicModelCard(): PublicModelCardPayload {
+  const state = getDefaultModelChampionState();
+  const champion =
+    state.versions.find((m) => m.modelVersionId === state.championModelId) ??
+    state.versions[2];
+  return {
+    champion,
+    models: state.versions.filter((m) => m.status !== 'challenger'),
+    folds: FIXTURE_BACKTEST_FOLDS,
+  };
+}
+
 export function usePublicModelCard() {
   return useQuery<PublicModelCardPayload>({
     queryKey: sisaQueryKeys.publicModelCard,
-    queryFn: () => {
-      const state = getDefaultModelChampionState();
-      const champion =
-        state.versions.find((m) => m.modelVersionId === state.championModelId) ??
-        state.versions[2];
-      return {
-        champion,
-        models: state.versions.filter((m) => m.status !== 'challenger'),
-        folds: FIXTURE_BACKTEST_FOLDS,
-      };
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return buildFixturePublicModelCard();
+      }
+      try {
+        const resp = await fetchPublicModelCard();
+        return {
+          champion: resp.champion,
+          models: resp.versions.length > 0 ? resp.versions : [resp.champion],
+          folds: resp.folds,
+        };
+      } catch {
+        return buildFixturePublicModelCard();
+      }
     },
-    initialData: () => {
-      const state = getDefaultModelChampionState();
-      const champion =
-        state.versions.find((m) => m.modelVersionId === state.championModelId) ??
-        state.versions[2];
-      return {
-        champion,
-        models: state.versions.filter((m) => m.status !== 'challenger'),
-        folds: FIXTURE_BACKTEST_FOLDS,
-      };
-    },
+    initialData: buildFixturePublicModelCard,
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -234,6 +270,7 @@ export function useOnboardingState() {
     queryKey: sisaQueryKeys.onboarding,
     queryFn: () => readStorage(STORAGE_KEYS.ONBOARDING_STATE, getDefaultOnboardingState()),
     initialData: () => readStorage(STORAGE_KEYS.ONBOARDING_STATE, getDefaultOnboardingState()),
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -447,6 +484,38 @@ export function useSaveOnboardingMutation() {
     onSuccess: (saved) => {
       queryClient.setQueryData(sisaQueryKeys.onboarding, saved);
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.onboarding });
+    },
+  });
+}
+
+export function useIngestCsvMutation() {
+  return useMutation({
+    mutationFn: async (vars: {
+      file?: File | null;
+      fileName: string;
+      rawText: string;
+      columnMapping: Record<string, string>;
+      posProvider?: PosProvider;
+      fallbackReport: DataQualityReport;
+    }): Promise<{ report: DataQualityReport; source: 'api' | 'offline' }> => {
+      if (!(await checkApiReachable())) {
+        return { report: vars.fallbackReport, source: 'offline' };
+      }
+      try {
+        const blob = vars.file ?? new Blob([vars.rawText], { type: 'text/csv' });
+        const report = await ingestCsv(
+          blob,
+          vars.fileName,
+          vars.columnMapping,
+          vars.posProvider ?? 'csv',
+        );
+        return { report, source: 'api' };
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return { report: vars.fallbackReport, source: 'offline' };
+        }
+        throw err;
+      }
     },
   });
 }
