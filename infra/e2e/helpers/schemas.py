@@ -41,7 +41,8 @@ def assert_no_snake_case_keys(payload: Any, *, _parent_key: str | None = None) -
             assert_no_snake_case_keys(val, _parent_key=key if isinstance(key, str) else None)
     elif isinstance(payload, list):
         for item in payload:
-            assert_no_snake_case_keys(item, _parent_key=_parent_key)
+            # Reset parent key so list items (e.g., byReason/byDay) still get snake_case checked.
+            assert_no_snake_case_keys(item, _parent_key=None)
 
 
 def assert_myt_offset(ts_value: str) -> None:
@@ -225,10 +226,14 @@ class ForecastGridRowModel(CamelCaseModel):
     """Row returned in GET /v1/forecasts/grid paginated items."""
 
     outletId: str
+    outletCode: str
     itemId: str
     itemName: str | None = None
     skuCode: str | None = None
     station: str | None = None
+    unit: Literal["pcs", "cups", "portions", "bowls"]
+    targetDate: str
+    modelVersionId: str
     hour: int = Field(ge=0, le=23)
     tsMyt: str | None = None
     businessDate: str | None = None
@@ -311,8 +316,12 @@ class DriftPointModel(CamelCaseModel):
 
 
 class ModelComparisonSummaryModel(CamelCaseModel):
+    """High-level metric comparison row across candidate models."""
+
     algorithm: Literal["seasonal_naive", "ets", "lgbm_quantile"]
     modelVersionId: str | None = None
+    name: str
+    status: Literal["champion", "challenger", "archived"]
     wape: float = Field(ge=0)
     bias: float
     pinballLoss: float = Field(ge=0)
@@ -359,14 +368,55 @@ class WasteLogPageModel(CamelCaseModel):
     pageInfo: PageInfoModel
 
 
+class WasteReasonSummaryModel(CamelCaseModel):
+    """Aggregated waste totals per waste reason."""
+
+    reason: Literal[
+        "end_of_day_unsold",
+        "burnt_spoiled",
+        "over_prepped",
+        "quality_reject",
+        "other",
+    ]
+    label: str
+    kg: float = Field(ge=0)
+    myrLoss: float = Field(ge=0)
+    entryCount: int = Field(ge=0)
+
+
+class WasteDaySummaryModel(CamelCaseModel):
+    """Daily waste aggregation bucket."""
+
+    businessDate: str
+    kg: float = Field(ge=0)
+    myrLoss: float = Field(ge=0)
+    entryCount: int = Field(ge=0)
+
+
 class WasteSummaryResponseModel(CamelCaseModel):
+    """GET /v1/waste-logs/summary response matching api/app/schemas/waste.py."""
+
+    outletId: str | None = None
+    days: int = Field(ge=1)
+    startDate: str
+    endDate: str
     totalKg: float = Field(ge=0)
     totalMyrLoss: float = Field(ge=0)
     estimatedSavingsMyr: float = Field(ge=0)
     avoidedStockoutCount: int = Field(ge=0)
     entryCount: int = Field(ge=0)
-    byReason: dict[str, Any]
-    byDay: list[Any] | dict[str, Any]
+    topReason: (
+        Literal[
+            "end_of_day_unsold",
+            "burnt_spoiled",
+            "over_prepped",
+            "quality_reject",
+            "other",
+        ]
+        | None
+    ) = None
+    byReason: list[WasteReasonSummaryModel]
+    byDay: list[WasteDaySummaryModel]
 
 
 class OutletLocationModel(CamelCaseModel):
