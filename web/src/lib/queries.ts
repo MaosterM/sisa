@@ -23,9 +23,14 @@ import {
 } from '@/data/fixtures';
 import {
   checkApiReachable,
+  fetchForecastSeries,
+  fetchForecastsGrid,
+  fetchPrepToday,
   fetchPublicModelCard,
   fetchPublicSampleForecast,
   ingestCsv,
+  patchPrepTask,
+  probeApiReachability,
   SisaApiUnavailableError,
 } from '@/lib/api';
 import {
@@ -40,6 +45,7 @@ import type {
   BacktestFoldResult,
   DataQualityReport,
   DriftPoint,
+  ForecastGridRow,
   ForecastSeriesResponse,
   HourlyForecastPoint,
   MenuItem,
@@ -47,9 +53,11 @@ import type {
   ModelVersion,
   OnboardingState,
   Outlet,
+  PaginatedResponse,
   PendingMutation,
   PosProvider,
   PrepTask,
+  PrepTaskStatus,
   PrepTodayResponse,
   SettingsPersistedState,
   TodayPrepPersistedState,
@@ -159,6 +167,8 @@ export const sisaQueryKeys = {
   todayPrep: (outletId: string) => ['app', 'today-prep', outletId] as const,
   forecasts: (outletId: string, itemId: string, days: number) =>
     ['app', 'forecasts', outletId, itemId, days] as const,
+  forecastsGrid: (outletId: string, businessDate: string) =>
+    ['app', 'forecasts-grid', outletId, businessDate] as const,
   wasteLogs: ['app', 'waste-logs'] as const,
   models: ['app', 'models'] as const,
   backtests: ['app', 'model-backtests'] as const,
@@ -319,6 +329,7 @@ export function useTodayMeta() {
         lastSyncedAtMyt: stored.lastSyncedAtMyt,
       };
     },
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -383,11 +394,115 @@ function loadTodayPrepResponse(outletId: string): PrepTodayResponse {
   };
 }
 
+/** Overlay queued offline prep mutations onto server tasks so local checkoffs are never lost. */
+function overlayPendingPrepMutations(
+  tasks: PrepTask[],
+  outletId: string,
+  pendingMutations: PendingMutation[],
+): PrepTask[] {
+  if (!Array.isArray(pendingMutations) || pendingMutations.length === 0) {
+    return tasks;
+  }
+  const byTaskId = new Map<
+    string,
+    { status?: PrepTaskStatus; actualPreppedQty?: number | null; updatedAt?: string; idempotencyKey?: string }
+  >();
+  for (const mutation of pendingMutations) {
+    if (!mutation.endpoint.startsWith('/v1/prep/tasks/')) continue;
+    const taskId = mutation.endpoint.slice('/v1/prep/tasks/'.length);
+    const payload =
+      mutation.payload && typeof mutation.payload === 'object'
+        ? (mutation.payload as Record<string, unknown>)
+        : {};
+    if (typeof payload.outletId === 'string' && payload.outletId !== outletId) {
+      continue;
+    }
+    const prevOverlay = byTaskId.get(taskId) ?? {};
+    byTaskId.set(taskId, {
+      status:
+        payload.status === 'pending' ||
+        payload.status === 'completed' ||
+        payload.status === 'skipped'
+          ? payload.status
+          : prevOverlay.status,
+      actualPreppedQty:
+        typeof payload.actualPreppedQty === 'number' || payload.actualPreppedQty === null
+          ? payload.actualPreppedQty
+          : prevOverlay.actualPreppedQty,
+      updatedAt: mutation.createdAtMyt,
+      idempotencyKey: mutation.idempotencyKey,
+    });
+  }
+  if (byTaskId.size === 0) return tasks;
+  return tasks.map((task) => {
+    const patch = byTaskId.get(task.taskId);
+    if (!patch) return task;
+    return {
+      ...task,
+      ...(patch.status ? { status: patch.status } : {}),
+      ...(patch.actualPreppedQty !== undefined
+        ? { actualPreppedQty: patch.actualPreppedQty }
+        : {}),
+      ...(patch.updatedAt ? { updatedAt: patch.updatedAt } : {}),
+      ...(patch.idempotencyKey ? { idempotencyKey: patch.idempotencyKey } : {}),
+    };
+  });
+}
+
 export function useTodayPrep(outletId = 'out_bangsar_01') {
   return useQuery<PrepTodayResponse>({
     queryKey: sisaQueryKeys.todayPrep(outletId),
-    queryFn: () => loadTodayPrepResponse(outletId),
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return loadTodayPrepResponse(outletId);
+      }
+      try {
+        const resp = await fetchPrepToday(outletId);
+        const stored = readStorage<TodayPrepPersistedState>(
+          STORAGE_KEYS.TODAY_PREP_STATE,
+          getDefaultTodayPrepState(),
+        );
+        const overlaidTasks = overlayPendingPrepMutations(
+          resp.tasks,
+          outletId,
+          stored.pendingMutations ?? [],
+        );
+        const nowMyt = getNowMytIsoString();
+        updateStorage<TodayPrepPersistedState>(
+          STORAGE_KEYS.TODAY_PREP_STATE,
+          getDefaultTodayPrepState(),
+          (prev) => ({
+            ...prev,
+            businessDate: resp.businessDate || prev.businessDate,
+            tasksByOutlet: cloneAndSetOutletTasks(
+              prev.tasksByOutlet,
+              outletId,
+              overlaidTasks,
+            ),
+            lastSyncedAtMyt:
+              (prev.pendingMutations ?? []).length === 0 ? nowMyt : prev.lastSyncedAtMyt,
+          }),
+        );
+
+        const isFallback = resp.isFallback || Boolean(stored.simulateFallback);
+        return {
+          ...resp,
+          isFallback,
+          freshness:
+            !resp.isFallback && stored.simulateFallback
+              ? FALLBACK_PRIOR_FRESHNESS
+              : resp.freshness,
+          tasks: overlaidTasks,
+        };
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return loadTodayPrepResponse(outletId);
+        }
+        throw err;
+      }
+    },
     initialData: () => loadTodayPrepResponse(outletId),
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -440,8 +555,99 @@ export function useForecastSeries(
 ) {
   return useQuery<ForecastSeriesResponse>({
     queryKey: sisaQueryKeys.forecasts(outletId, itemId, days),
-    queryFn: () => loadForecastSeriesResponse(outletId, itemId, days),
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return loadForecastSeriesResponse(outletId, itemId, days);
+      }
+      try {
+        const resp = await fetchForecastSeries(outletId, itemId, days);
+        const todayState = readStorage<TodayPrepPersistedState>(
+          STORAGE_KEYS.TODAY_PREP_STATE,
+          getDefaultTodayPrepState(),
+        );
+        if (todayState.simulateFallback && !resp.isFallback) {
+          return {
+            ...resp,
+            isFallback: true,
+            freshness: FALLBACK_PRIOR_FRESHNESS,
+          };
+        }
+        return resp;
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return loadForecastSeriesResponse(outletId, itemId, days);
+        }
+        throw err;
+      }
+    },
     initialData: () => loadForecastSeriesResponse(outletId, itemId, days),
+    initialDataUpdatedAt: 0,
+  });
+}
+
+function buildOfflineForecastGridPage(
+  outletId: string,
+  businessDate: string,
+): PaginatedResponse<ForecastGridRow> {
+  const settings = readStorage<SettingsPersistedState>(
+    STORAGE_KEYS.SETTINGS,
+    getDefaultSettingsState(),
+  );
+  const modelState = readStorage<ModelChampionPersistedState>(
+    STORAGE_KEYS.MODEL_CHAMPION,
+    getDefaultModelChampionState(),
+  );
+  const outlet =
+    settings.outlets.find((o) => o.outletId === outletId) ?? settings.outlets[0];
+  const item = resolveItemForOutlet(settings.items[0], outlet.outletId);
+  const points = buildForecastSeries(
+    outlet.outletId,
+    item.itemId,
+    1,
+    settings.items,
+    settings.outlets,
+    businessDate,
+    modelState.championModelId,
+  );
+  return {
+    items: points.map((pt) => ({
+      outletId: outlet.outletId,
+      outletCode: outlet.code,
+      itemId: item.itemId,
+      itemName: item.name,
+      skuCode: item.skuCode,
+      station: item.station,
+      unit: item.unit,
+      targetDate: businessDate,
+      modelVersionId: modelState.championModelId,
+      criticalRatio: item.criticalRatio,
+      ...pt,
+    })),
+    pageInfo: { nextCursor: null, hasMore: false, limit: 100 },
+  };
+}
+
+export function useForecastsGrid(
+  outletId = 'out_bangsar_01',
+  businessDate = SAMPLE_BUSINESS_DATE,
+) {
+  return useQuery<PaginatedResponse<ForecastGridRow>>({
+    queryKey: sisaQueryKeys.forecastsGrid(outletId, businessDate),
+    queryFn: async () => {
+      if (!(await checkApiReachable())) {
+        return buildOfflineForecastGridPage(outletId, businessDate);
+      }
+      try {
+        return await fetchForecastsGrid({ outletId, businessDate });
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return buildOfflineForecastGridPage(outletId, businessDate);
+        }
+        throw err;
+      }
+    },
+    initialData: () => buildOfflineForecastGridPage(outletId, businessDate),
+    initialDataUpdatedAt: 0,
   });
 }
 
@@ -567,6 +773,17 @@ export function useSelectTodayOutletMutation() {
   });
 }
 
+function enqueuePendingPrepMutation(
+  state: TodayPrepPersistedState,
+  mutation: PendingMutation,
+): PendingMutation[] {
+  const existing = state.pendingMutations ?? [];
+  if (existing.some((m) => m.idempotencyKey === mutation.idempotencyKey)) {
+    return existing;
+  }
+  return [...existing, mutation];
+}
+
 export function useTogglePrepTaskMutation() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -580,10 +797,15 @@ export function useTogglePrepTaskMutation() {
       const isOffline =
         vars.isOffline ?? (typeof navigator !== 'undefined' ? !navigator.onLine : false);
 
-      return updateStorage<TodayPrepPersistedState>(
+      let updatedTargetTask: PrepTask | undefined;
+      let activeBusinessDate = SAMPLE_BUSINESS_DATE;
+
+      // Apply optimistic local update immediately so tablet UI and offline persistence stay instant
+      const optimisticState = updateStorage<TodayPrepPersistedState>(
         STORAGE_KEYS.TODAY_PREP_STATE,
         getDefaultTodayPrepState(),
         (prev) => {
+          activeBusinessDate = prev.businessDate || SAMPLE_BUSINESS_DATE;
           const settings = readStorage<SettingsPersistedState>(
             STORAGE_KEYS.SETTINGS,
             getDefaultSettingsState(),
@@ -614,20 +836,20 @@ export function useTogglePrepTaskMutation() {
             };
           });
 
-          const targetTask = updatedList.find((t) => t.taskId === vars.taskId);
+          updatedTargetTask = updatedList.find((t) => t.taskId === vars.taskId);
+          const pendingPayload = {
+            outletId: vars.outletId,
+            businessDate: activeBusinessDate,
+            status: updatedTargetTask?.status,
+            actualPreppedQty: updatedTargetTask?.actualPreppedQty,
+          };
           const nextPending = isOffline
-            ? [
-                ...(prev.pendingMutations ?? []),
-                {
-                  idempotencyKey,
-                  endpoint: `/v1/prep/tasks/${vars.taskId}`,
-                  payload: {
-                    status: targetTask?.status,
-                    actualPreppedQty: targetTask?.actualPreppedQty,
-                  },
-                  createdAtMyt: nowMyt,
-                },
-              ]
+            ? enqueuePendingPrepMutation(prev, {
+                idempotencyKey,
+                endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                payload: pendingPayload,
+                createdAtMyt: nowMyt,
+              })
             : prev.pendingMutations ?? [];
 
           return {
@@ -642,6 +864,86 @@ export function useTogglePrepTaskMutation() {
           };
         },
       );
+
+      if (isOffline || !updatedTargetTask) {
+        return optimisticState;
+      }
+
+      const probe = await probeApiReachability();
+      if (!probe.reachable) {
+        if (probe.mode === 'unreachable') {
+          return updateStorage<TodayPrepPersistedState>(
+            STORAGE_KEYS.TODAY_PREP_STATE,
+            getDefaultTodayPrepState(),
+            (prev) => ({
+              ...prev,
+              pendingMutations: enqueuePendingPrepMutation(prev, {
+                idempotencyKey,
+                endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                payload: {
+                  outletId: vars.outletId,
+                  businessDate: activeBusinessDate,
+                  status: updatedTargetTask?.status,
+                  actualPreppedQty: updatedTargetTask?.actualPreppedQty,
+                },
+                createdAtMyt: nowMyt,
+              }),
+            }),
+          );
+        }
+        return optimisticState;
+      }
+
+      try {
+        const syncedTask = await patchPrepTask(vars.taskId, {
+          outletId: vars.outletId,
+          businessDate: activeBusinessDate,
+          status: updatedTargetTask.status,
+          actualPreppedQty: updatedTargetTask.actualPreppedQty,
+          idempotencyKey,
+        });
+        return updateStorage<TodayPrepPersistedState>(
+          STORAGE_KEYS.TODAY_PREP_STATE,
+          getDefaultTodayPrepState(),
+          (prev) => {
+            const existing = getOwnOutletTasks(prev.tasksByOutlet, vars.outletId) ?? [];
+            const merged = existing.map((t) =>
+              t.taskId === syncedTask.taskId ? syncedTask : t,
+            );
+            return {
+              ...prev,
+              tasksByOutlet: cloneAndSetOutletTasks(
+                prev.tasksByOutlet,
+                vars.outletId,
+                merged,
+              ),
+              lastSyncedAtMyt: getNowMytIsoString(),
+            };
+          },
+        );
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return updateStorage<TodayPrepPersistedState>(
+            STORAGE_KEYS.TODAY_PREP_STATE,
+            getDefaultTodayPrepState(),
+            (prev) => ({
+              ...prev,
+              pendingMutations: enqueuePendingPrepMutation(prev, {
+                idempotencyKey,
+                endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                payload: {
+                  outletId: vars.outletId,
+                  businessDate: activeBusinessDate,
+                  status: updatedTargetTask?.status,
+                  actualPreppedQty: updatedTargetTask?.actualPreppedQty,
+                },
+                createdAtMyt: nowMyt,
+              }),
+            }),
+          );
+        }
+        throw err;
+      }
     },
     onSuccess: (_saved, vars) => {
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
@@ -665,10 +967,14 @@ export function useOverridePrepQtyMutation() {
       const isOffline =
         vars.isOffline ?? (typeof navigator !== 'undefined' ? !navigator.onLine : false);
 
-      return updateStorage<TodayPrepPersistedState>(
+      let updatedTargetTask: PrepTask | undefined;
+      let activeBusinessDate = SAMPLE_BUSINESS_DATE;
+
+      const optimisticState = updateStorage<TodayPrepPersistedState>(
         STORAGE_KEYS.TODAY_PREP_STATE,
         getDefaultTodayPrepState(),
         (prev) => {
+          activeBusinessDate = prev.businessDate || SAMPLE_BUSINESS_DATE;
           const settings = readStorage<SettingsPersistedState>(
             STORAGE_KEYS.SETTINGS,
             getDefaultSettingsState(),
@@ -699,17 +1005,19 @@ export function useOverridePrepQtyMutation() {
             };
           });
 
-          const targetTask = updatedList.find((t) => t.taskId === vars.taskId);
+          updatedTargetTask = updatedList.find((t) => t.taskId === vars.taskId);
+          const pendingPayload = {
+            outletId: vars.outletId,
+            businessDate: activeBusinessDate,
+            actualPreppedQty: updatedTargetTask?.actualPreppedQty,
+          };
           const nextPending = isOffline
-            ? [
-                ...(prev.pendingMutations ?? []),
-                {
-                  idempotencyKey,
-                  endpoint: `/v1/prep/tasks/${vars.taskId}`,
-                  payload: { actualPreppedQty: targetTask?.actualPreppedQty },
-                  createdAtMyt: nowMyt,
-                },
-              ]
+            ? enqueuePendingPrepMutation(prev, {
+                idempotencyKey,
+                endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                payload: pendingPayload,
+                createdAtMyt: nowMyt,
+              })
             : prev.pendingMutations ?? [];
 
           return {
@@ -724,6 +1032,83 @@ export function useOverridePrepQtyMutation() {
           };
         },
       );
+
+      if (isOffline || !updatedTargetTask) {
+        return optimisticState;
+      }
+
+      const probe = await probeApiReachability();
+      if (!probe.reachable) {
+        if (probe.mode === 'unreachable') {
+          return updateStorage<TodayPrepPersistedState>(
+            STORAGE_KEYS.TODAY_PREP_STATE,
+            getDefaultTodayPrepState(),
+            (prev) => ({
+              ...prev,
+              pendingMutations: enqueuePendingPrepMutation(prev, {
+                idempotencyKey,
+                endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                payload: {
+                  outletId: vars.outletId,
+                  businessDate: activeBusinessDate,
+                  actualPreppedQty: updatedTargetTask?.actualPreppedQty,
+                },
+                createdAtMyt: nowMyt,
+              }),
+            }),
+          );
+        }
+        return optimisticState;
+      }
+
+      try {
+        const syncedTask = await patchPrepTask(vars.taskId, {
+          outletId: vars.outletId,
+          businessDate: activeBusinessDate,
+          actualPreppedQty: updatedTargetTask.actualPreppedQty,
+          idempotencyKey,
+        });
+        return updateStorage<TodayPrepPersistedState>(
+          STORAGE_KEYS.TODAY_PREP_STATE,
+          getDefaultTodayPrepState(),
+          (prev) => {
+            const existing = getOwnOutletTasks(prev.tasksByOutlet, vars.outletId) ?? [];
+            const merged = existing.map((t) =>
+              t.taskId === syncedTask.taskId ? syncedTask : t,
+            );
+            return {
+              ...prev,
+              tasksByOutlet: cloneAndSetOutletTasks(
+                prev.tasksByOutlet,
+                vars.outletId,
+                merged,
+              ),
+              lastSyncedAtMyt: getNowMytIsoString(),
+            };
+          },
+        );
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          return updateStorage<TodayPrepPersistedState>(
+            STORAGE_KEYS.TODAY_PREP_STATE,
+            getDefaultTodayPrepState(),
+            (prev) => ({
+              ...prev,
+              pendingMutations: enqueuePendingPrepMutation(prev, {
+                idempotencyKey,
+                endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                payload: {
+                  outletId: vars.outletId,
+                  businessDate: activeBusinessDate,
+                  actualPreppedQty: updatedTargetTask?.actualPreppedQty,
+                },
+                createdAtMyt: nowMyt,
+              }),
+            }),
+          );
+        }
+        throw err;
+      }
     },
     onSuccess: (_saved, vars) => {
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
@@ -758,19 +1143,97 @@ export function useSyncTodayNowMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async () => {
+      const probe = await probeApiReachability();
+      const current = readStorage<TodayPrepPersistedState>(
+        STORAGE_KEYS.TODAY_PREP_STATE,
+        getDefaultTodayPrepState(),
+      );
+
+      if (!probe.reachable) {
+        if (
+          probe.mode === 'static_html' &&
+          (typeof navigator === 'undefined' || navigator.onLine)
+        ) {
+          return updateStorage<TodayPrepPersistedState>(
+            STORAGE_KEYS.TODAY_PREP_STATE,
+            getDefaultTodayPrepState(),
+            (prev) => ({
+              ...prev,
+              pendingMutations: [],
+              lastSyncedAtMyt: getNowMytIsoString(),
+            }),
+          );
+        }
+        return current;
+      }
+
+      // Replay queued offline prep mutations sequentially; remove only succeeded items
+      const remaining: PendingMutation[] = [];
+      const syncedTasksByOutlet = new Map<string, PrepTask[]>();
+
+      for (const mutation of current.pendingMutations ?? []) {
+        if (!mutation.endpoint.startsWith('/v1/prep/tasks/')) {
+          remaining.push(mutation);
+          continue;
+        }
+        const taskId = mutation.endpoint.slice('/v1/prep/tasks/'.length);
+        const payload =
+          mutation.payload && typeof mutation.payload === 'object'
+            ? (mutation.payload as Record<string, unknown>)
+            : {};
+        try {
+          const updated = await patchPrepTask(taskId, {
+            outletId:
+              typeof payload.outletId === 'string'
+                ? payload.outletId
+                : current.selectedOutletId,
+            businessDate:
+              typeof payload.businessDate === 'string'
+                ? payload.businessDate
+                : current.businessDate || SAMPLE_BUSINESS_DATE,
+            ...(payload.status === 'pending' ||
+            payload.status === 'completed' ||
+            payload.status === 'skipped'
+              ? { status: payload.status }
+              : {}),
+            ...(typeof payload.actualPreppedQty === 'number' ||
+            payload.actualPreppedQty === null
+              ? { actualPreppedQty: payload.actualPreppedQty }
+              : {}),
+            idempotencyKey: mutation.idempotencyKey,
+          });
+          const list = syncedTasksByOutlet.get(updated.outletId) ?? [];
+          list.push(updated);
+          syncedTasksByOutlet.set(updated.outletId, list);
+        } catch {
+          remaining.push(mutation);
+        }
+      }
+
       const nowMyt = getNowMytIsoString();
       return updateStorage<TodayPrepPersistedState>(
         STORAGE_KEYS.TODAY_PREP_STATE,
         getDefaultTodayPrepState(),
-        (prev) => ({
-          ...prev,
-          pendingMutations: [],
-          lastSyncedAtMyt: nowMyt,
-        }),
+        (prev) => {
+          let nextMap = prev.tasksByOutlet;
+          for (const [outletKey, syncedTasks] of syncedTasksByOutlet.entries()) {
+            const existing = getOwnOutletTasks(nextMap, outletKey) ?? [];
+            const byId = new Map(syncedTasks.map((t) => [t.taskId, t]));
+            const merged = existing.map((t) => byId.get(t.taskId) ?? t);
+            nextMap = cloneAndSetOutletTasks(nextMap, outletKey, merged);
+          }
+          return {
+            ...prev,
+            tasksByOutlet: nextMap,
+            pendingMutations: remaining,
+            lastSyncedAtMyt: remaining.length === 0 ? nowMyt : prev.lastSyncedAtMyt,
+          };
+        },
       );
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'today-prep'] });
     },
   });
 }
