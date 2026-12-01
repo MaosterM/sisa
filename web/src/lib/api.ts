@@ -352,9 +352,22 @@ export function normalizeOutletOverride(
   return out;
 }
 
+type RawOperatingHours = OperatingHours & { is24H?: boolean };
+
+/** Normalize Outlet DTO, mapping FastAPI OperatingHours.is24H -> frontend is24h for storage.ts. */
 export function normalizeOutlet(raw: Outlet): Outlet {
+  const rawOh = (raw.operatingHours ?? {
+    openHour: 7,
+    closeHour: 22,
+    is24h: false,
+  }) as RawOperatingHours;
   const normalized: Outlet = {
     ...raw,
+    operatingHours: {
+      openHour: typeof rawOh.openHour === 'number' ? rawOh.openHour : 7,
+      closeHour: typeof rawOh.closeHour === 'number' ? rawOh.closeHour : 22,
+      is24h: Boolean(rawOh.is24h ?? rawOh.is24H),
+    },
     stations: Array.isArray(raw.stations) ? raw.stations : [],
   };
   if (raw.location === null || raw.location === undefined) {
@@ -721,10 +734,24 @@ export interface OutletCreateBody {
 
 export type OutletPatchBody = Partial<Omit<OutletCreateBody, 'outletId' | 'timezone'>>;
 
+/** Serialize OperatingHours using FastAPI Pydantic v2 camelCase alias (is24H). */
+function serializeOperatingHoursForApi(
+  oh: OperatingHours,
+): { openHour: number; closeHour: number; is24H: boolean } {
+  return {
+    openHour: oh.openHour,
+    closeHour: oh.closeHour,
+    is24H: Boolean(oh.is24h),
+  };
+}
+
 export async function createOutlet(body: OutletCreateBody): Promise<Outlet> {
+  const payload = body.operatingHours
+    ? { ...body, operatingHours: serializeOperatingHoursForApi(body.operatingHours) }
+    : body;
   const raw = await requestJson<Outlet>('/v1/outlets', {
     method: 'POST',
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
   });
   return normalizeOutlet(raw);
 }
@@ -733,9 +760,12 @@ export async function patchOutlet(
   outletId: string,
   body: OutletPatchBody,
 ): Promise<Outlet> {
+  const payload = body.operatingHours
+    ? { ...body, operatingHours: serializeOperatingHoursForApi(body.operatingHours) }
+    : body;
   const raw = await requestJson<Outlet>(`/v1/outlets/${encodeURIComponent(outletId)}`, {
     method: 'PATCH',
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
   });
   return normalizeOutlet(raw);
 }
