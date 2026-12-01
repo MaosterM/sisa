@@ -38,6 +38,7 @@ import { createSisaRouter } from '@/router';
 import type {
   DataQualityReport,
   ModelChampionPersistedState,
+  PrepTaskStatus,
   SettingsPersistedState,
   TodayPrepPersistedState,
   WasteLogEntry,
@@ -56,6 +57,10 @@ function htmlResponse(html = '<!doctype html><html><body>SPA</body></html>'): Re
     headers: { 'Content-Type': 'text/html; charset=utf-8' },
   });
 }
+
+// Explicit timeouts keep parallel jsdom workers deterministic under CPU contention
+const FIND_OPTS = { timeout: 5_000 };
+const INTEGRATION_TEST_TIMEOUT_MS = 30_000;
 
 function renderAppRoute(initialPath: string) {
   const queryClient = createSisaQueryClient();
@@ -251,9 +256,12 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
       'kopi_test.csv',
       { type: 'text/csv' },
     );
-    await user.upload(await screen.findByLabelText(/Upload 90-day POS CSV/i), csvFile);
+    await user.upload(
+      await screen.findByLabelText(/Upload 90-day POS CSV/i, {}, FIND_OPTS),
+      csvFile,
+    );
 
-    await waitFor(() => expect(ingestRequests.length).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(ingestRequests.length).toBeGreaterThanOrEqual(1), FIND_OPTS);
     expect(ingestRequests[0]).toMatchObject({
       fileName: 'kopi_test.csv',
       posProvider: 'csv',
@@ -266,13 +274,13 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
       units_sold: 'qty',
       price: 'unit_price_myr',
     });
-    expect(await screen.findByText(/118 \/ 120/i)).toBeInTheDocument();
+    expect(await screen.findByText(/118 \/ 120/i, {}, FIND_OPTS)).toBeInTheDocument();
 
     // Remapping column re-submits POST /v1/ingest/csv with retained CSV content
     await user.click(screen.getByRole('combobox', { name: /Map price column/i }));
-    await user.click(await screen.findByRole('option', { name: '-- Unmapped --' }));
-    await waitFor(() => expect(ingestRequests.length).toBeGreaterThanOrEqual(2));
-  });
+    await user.click(await screen.findByRole('option', { name: '-- Unmapped --' }, FIND_OPTS));
+    await waitFor(() => expect(ingestRequests.length).toBeGreaterThanOrEqual(2), FIND_OPTS);
+  }, INTEGRATION_TEST_TIMEOUT_MS);
 
   // --- Section 3: Slice 2 (/today prep tasks, offline queue replay, /forecasts) ---
 
@@ -352,8 +360,12 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
 
     renderAppRoute('/today');
 
-    const qtyEl = await screen.findByTestId('prep-qty-tsk_out_bangsar_01_itm_curry_puff_08');
-    await waitFor(() => expect(qtyEl).toHaveTextContent('52 pcs'));
+    const qtyEl = await screen.findByTestId(
+      'prep-qty-tsk_out_bangsar_01_itm_curry_puff_08',
+      {},
+      FIND_OPTS,
+    );
+    await waitFor(() => expect(qtyEl).toHaveTextContent('52 pcs'), FIND_OPTS);
 
     // Verify storage.ts accepted normalized task without wiping localStorage
     const storedToday = readStorage<TodayPrepPersistedState | null>(
@@ -364,7 +376,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
 
     // Online toggle fires PATCH /v1/prep/tasks/{taskId}
     await user.click(screen.getByTestId('prep-toggle-tsk_out_bangsar_01_itm_curry_puff_08'));
-    await waitFor(() => expect(patchPayloads).toHaveLength(1));
+    await waitFor(() => expect(patchPayloads).toHaveLength(1), FIND_OPTS);
     expect(patchPayloads[0].body).toMatchObject({
       outletId: 'out_bangsar_01',
       businessDate: SAMPLE_BUSINESS_DATE,
@@ -394,7 +406,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     failSecondPatch = true;
     await user.click(screen.getByRole('button', { name: /Sync Now/i }));
 
-    await waitFor(() => expect(patchPayloads).toHaveLength(3));
+    await waitFor(() => expect(patchPayloads).toHaveLength(3), FIND_OPTS);
     const afterReplay = readStorage<TodayPrepPersistedState | null>(
       STORAGE_KEYS.TODAY_PREP_STATE,
       null,
@@ -403,7 +415,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     // Failed newer mutation (status: pending, qty: 54) must remain overlaid over earlier succeeded one
     expect(afterReplay?.tasksByOutlet.out_bangsar_01[0]?.status).toBe('pending');
     expect(afterReplay?.tasksByOutlet.out_bangsar_01[0]?.actualPreppedQty).toBe(54);
-  });
+  }, INTEGRATION_TEST_TIMEOUT_MS);
 
   // --- Section 4: Slice 3 (/model-lab 422 PROMOTION_GATE_FAILED handling) ---
 
@@ -463,14 +475,16 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
       );
 
       renderAppRoute('/model-lab');
-      expect(await screen.findByTestId('active-champion-badge')).toHaveTextContent(
+      expect(await screen.findByTestId('active-champion-badge', {}, FIND_OPTS)).toHaveTextContent(
         'lgbm_q_v2.4.0',
       );
 
       await user.click(screen.getByTestId('promote-btn-seasonal_naive_v1.0.0'));
-      await user.click(await screen.findByRole('button', { name: /Confirm Promotion/i }));
+      await user.click(
+        await screen.findByRole('button', { name: /Confirm Promotion/i }, FIND_OPTS),
+      );
 
-      const errAlert = await screen.findByTestId('promotion-error-alert');
+      const errAlert = await screen.findByTestId('promotion-error-alert', {}, FIND_OPTS);
       expect(errAlert).toHaveAttribute('role', 'alert');
       expect(errAlert).toHaveTextContent(/Failed promotion gate\(s\): pinball, wape/i);
       expect(errAlert).toHaveTextContent(/1\.89 > 1\.39/);
@@ -488,7 +502,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
-  });
+  }, INTEGRATION_TEST_TIMEOUT_MS);
 
   // --- Section 5: Slice 4 (/waste & /settings CRUD) ---
 
@@ -578,11 +592,14 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
 
     // Test /waste GET logs + summary + POST waste log
     renderAppRoute('/waste');
-    expect(await screen.findByText(/Estimated Newsvendor savings: RM 128\.50/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Estimated Newsvendor savings: RM 128\.50/i, {}, FIND_OPTS),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByTestId('submit-waste-btn'));
-    await waitFor(() =>
-      expect(screen.getByTestId('waste-entry-count')).toHaveTextContent('5'),
+    await waitFor(
+      () => expect(screen.getByTestId('waste-entry-count')).toHaveTextContent('5'),
+      FIND_OPTS,
     );
     const postWasteCall = apiCalls.find(
       (c) => c.method === 'POST' && c.url.endsWith('/v1/waste-logs'),
@@ -593,13 +610,15 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
 
     // Test /settings PATCH /v1/items/{itemId} while preserving teamMembers
     renderAppRoute('/settings');
-    const priceInput = await screen.findByLabelText('Selling Price (RM)', {
-      selector: '#price-itm_curry_puff',
-    });
+    const priceInput = await screen.findByLabelText(
+      'Selling Price (RM)',
+      { selector: '#price-itm_curry_puff' },
+      FIND_OPTS,
+    );
     await user.clear(priceInput);
     await user.type(priceInput, '4.00');
     await user.click(screen.getByTestId('save-economics-btn'));
-    expect(await screen.findByText(/Item economics saved/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Item economics saved/i, {}, FIND_OPTS)).toBeInTheDocument();
 
     const patchItemCall = apiCalls.find(
       (c) => c.method === 'PATCH' && c.url.includes('/v1/items/itm_curry_puff'),
@@ -612,7 +631,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     expect(persistedSettings?.teamMembers).toHaveLength(
       getDefaultSettingsState().teamMembers.length,
     );
-  });
+  }, INTEGRATION_TEST_TIMEOUT_MS);
 
   // --- Section 6: Slice 5 (Public Pages live API + actual: null guard) ---
 
@@ -656,14 +675,14 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     );
 
     renderAppRoute('/');
-    expect(await screen.findByText('Pending')).toBeInTheDocument();
+    expect(await screen.findByText('Pending', {}, FIND_OPTS)).toBeInTheDocument();
     expect(screen.getByText('49 pcs')).toBeInTheDocument();
 
     renderAppRoute('/how-it-works');
     expect(
-      await screen.findByText(/LightGBM Quantile v2\.5 RC1/i),
+      await screen.findByText(/LightGBM Quantile v2\.5 RC1/i, {}, FIND_OPTS),
     ).toBeInTheDocument();
-  });
+  }, INTEGRATION_TEST_TIMEOUT_MS);
 
   // --- Section 7: FastAPI OperatingHours.is24H <-> is24h Schema Parity ---
 
@@ -781,15 +800,17 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
 
     // Live /settings roundtrip with FastAPI is24H response must persist in localStorage without wiping
     renderAppRoute('/settings');
-    await user.click(await screen.findByRole('tab', { name: /Outlets & Holidays/i }));
-    const nameInput = await screen.findByLabelText('Outlet Name', {
-      selector: '#outlet-name-out_bangsar_01',
-    });
+    await user.click(await screen.findByRole('tab', { name: /Outlets & Holidays/i }, FIND_OPTS));
+    const nameInput = await screen.findByLabelText(
+      'Outlet Name',
+      { selector: '#outlet-name-out_bangsar_01' },
+      FIND_OPTS,
+    );
     await user.clear(nameInput);
     await user.type(nameInput, 'Bangsar Flagship');
     await user.click(screen.getByRole('button', { name: /Save Outlets/i }));
 
-    expect(await screen.findByText(/Outlets saved/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Outlets saved/i, {}, FIND_OPTS)).toBeInTheDocument();
     const persisted = readStorage<SettingsPersistedState | null>(
       STORAGE_KEYS.SETTINGS,
       null,
@@ -799,11 +820,13 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     expect(persisted?.outlets[0]?.operatingHours.is24h).toBe(true);
     expect(outletMutations.at(-1)?.method).toBe('PATCH');
     expect((outletMutations.at(-1)?.body.operatingHours as Record<string, unknown>)?.is24H).toBe(true);
-  });
+  }, INTEGRATION_TEST_TIMEOUT_MS);
 
-  it('drops permanent 4xx errors on Sync Now replay and syncs non-default tenant outlet/item on /today and /forecasts', async () => {
+  // --- Section 8: Multi-Tenant Zero-404 Isolation, Per-Task FIFO Replay & Offline Preservation ---
+
+  it('emits zero out_bangsar_01 / itm_curry_puff requests and zero 404s on fresh chn_mamak_maju /today, /forecasts, and /waste', async () => {
     const user = userEvent.setup();
-    const requestedUrls: string[] = [];
+    const traffic: Array<{ method: string; url: string; status: number; body?: string }> = [];
 
     const mamakOutlet = {
       ...FIXTURE_OUTLETS[0],
@@ -821,37 +844,297 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
       name: 'Roti Canai',
     };
 
+    // Start with ONLY sisa:onboarding-state set (sisa:settings intentionally absent)
     writeStorage(STORAGE_KEYS.ONBOARDING_STATE, {
       ...getDefaultOnboardingState(),
       chainId: 'chn_mamak_maju',
     });
-    writeStorage<TodayPrepPersistedState>(STORAGE_KEYS.TODAY_PREP_STATE, {
-      selectedOutletId: 'out_bangsar_01',
-      businessDate: SAMPLE_BUSINESS_DATE,
-      simulateFallback: false,
-      tasksByOutlet: {},
-      pendingMutations: [
-        {
-          idempotencyKey: 'key_422_bad',
-          endpoint: '/v1/prep/tasks/tsk_stale_bad',
-          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'completed' },
-          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:00:00+08:00`,
-        },
-        {
-          idempotencyKey: 'key_503_retry',
-          endpoint: '/v1/prep/tasks/tsk_transient_503',
-          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'completed' },
-          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:01:00+08:00`,
-        },
-      ],
-      lastSyncedAtMyt: `${SAMPLE_BUSINESS_DATE}T06:00:00+08:00`,
-    });
+    expect(localStorage.getItem(STORAGE_KEYS.SETTINGS)).toBeNull();
 
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString();
-        requestedUrls.push(`${init?.method ?? 'GET'} ${url}`);
+        const method = init?.method ?? 'GET';
+        const bodyText = init?.body ? String(init.body) : undefined;
+        const respond = (payload: unknown, status = 200) => {
+          traffic.push({ method, url, status, body: bodyText });
+          return jsonResponse(payload, status);
+        };
+
+        if (url.endsWith('/healthz')) {
+          return respond({ status: 'ok', mongo: 'ok', redis: 'ok', mlflow: 'ok', timezone: 'Asia/Kuala_Lumpur' });
+        }
+        if (url.endsWith('/v1/outlets')) {
+          return respond([mamakOutlet]);
+        }
+        if (url.includes('/v1/items')) {
+          return respond({
+            items: [mamakItem],
+            pageInfo: { nextCursor: null, hasMore: false, limit: 200 },
+          });
+        }
+        if (url.includes('/v1/prep/today')) {
+          if (url.includes('out_bangsar_01')) {
+            return respond({ detail: 'Outlet not found', code: 'OUTLET_NOT_FOUND' }, 404);
+          }
+          return respond({
+            outletId: 'out_mamak_01',
+            businessDate: SAMPLE_BUSINESS_DATE,
+            timezone: 'Asia/Kuala_Lumpur',
+            modelVersionId: 'lgbm_q_v2.4.0',
+            isFallback: false,
+            freshness: {
+              status: 'READY',
+              sourceRunDate: SAMPLE_BUSINESS_DATE,
+              generatedAtMyt: `${SAMPLE_BUSINESS_DATE}T04:01:00+08:00`,
+              banner: null,
+            },
+            tasks: [
+              {
+                taskId: 'tsk_out_mamak_01_itm_roti_canai_08',
+                outletId: 'out_mamak_01',
+                itemId: 'itm_roti_canai',
+                itemName: 'Roti Canai',
+                station: 'Pastry Counter',
+                hour: 8,
+                recommendedPrepQty: 40,
+                p10: 25,
+                p50: 36,
+                p90: 50,
+                criticalRatio: 0.7,
+                drivers: ['Morning Rush'],
+                status: 'pending',
+                actualPreppedQty: null,
+                updatedAt: null,
+                idempotencyKey: null,
+              },
+            ],
+          });
+        }
+        if (url.includes('/v1/forecasts?')) {
+          if (url.includes('out_bangsar_01') || url.includes('itm_curry_puff')) {
+            return respond({ detail: 'Outlet or item not found', code: 'OUTLET_NOT_FOUND' }, 404);
+          }
+          return respond({
+            outletId: 'out_mamak_01',
+            itemId: 'itm_roti_canai',
+            timezone: 'Asia/Kuala_Lumpur',
+            modelVersionId: 'lgbm_q_v2.4.0',
+            criticalRatio: 0.7,
+            isFallback: false,
+            freshness: {
+              status: 'READY',
+              sourceRunDate: SAMPLE_BUSINESS_DATE,
+              generatedAtMyt: `${SAMPLE_BUSINESS_DATE}T04:01:00+08:00`,
+              banner: null,
+            },
+            points: LANDING_SAMPLE_FORECAST,
+          });
+        }
+        if (url.includes('/v1/waste-logs/summary')) {
+          return respond({
+            outletId: null,
+            days: 7,
+            startDate: '2026-11-20',
+            endDate: '2026-11-26',
+            totalKg: 0,
+            totalMyrLoss: 0,
+            estimatedSavingsMyr: 15.0,
+            avoidedStockoutCount: 3,
+            entryCount: 0,
+            topReason: null,
+            byReason: [],
+            byDay: [],
+          });
+        }
+        if (url.includes('/v1/waste-logs') && method === 'GET') {
+          return respond({
+            items: [],
+            pageInfo: { nextCursor: null, hasMore: false, limit: 200 },
+          });
+        }
+        if (url.endsWith('/v1/waste-logs') && method === 'POST') {
+          const body = JSON.parse(bodyText ?? '{}') as Record<string, unknown>;
+          if (body.outletId === 'out_bangsar_01' || body.itemId === 'itm_curry_puff') {
+            return respond({ detail: 'Outlet not found', code: 'OUTLET_NOT_FOUND' }, 404);
+          }
+          return respond(
+            {
+              wasteLogId: 'wst_mamak_001',
+              outletId: body.outletId,
+              itemId: body.itemId,
+              itemName: 'Roti Canai',
+              station: 'Pastry Counter',
+              businessDate: SAMPLE_BUSINESS_DATE,
+              kg: body.kg ?? 0.43,
+              qtyUnits: body.qtyUnits,
+              unitCostMyrSnapshot: 1.1,
+              myrLoss: 5.5,
+              reason: body.reason,
+              notes: body.notes ?? null,
+              loggedAt: `${SAMPLE_BUSINESS_DATE}T22:05:00+08:00`,
+              idempotencyKey: body.idempotencyKey ?? null,
+            },
+            201,
+          );
+        }
+        return respond({}, 404);
+      }),
+    );
+
+    // 1. /today must wait for /v1/outlets and fetch out_mamak_01 directly
+    renderAppRoute('/today');
+    const mamakQtyEl = await screen.findByTestId(
+      'prep-qty-tsk_out_mamak_01_itm_roti_canai_08',
+      {},
+      FIND_OPTS,
+    );
+    await waitFor(() => expect(mamakQtyEl).toHaveTextContent('40 pcs'), FIND_OPTS);
+
+    // 2. /forecasts must fetch out_mamak_01 + itm_roti_canai directly
+    renderAppRoute('/forecasts');
+    await waitFor(
+      () =>
+        expect(
+          traffic.some((t) =>
+            t.url.includes('/v1/forecasts?outletId=out_mamak_01&itemId=itm_roti_canai'),
+          ),
+        ).toBe(true),
+      FIND_OPTS,
+    );
+
+    // 3. /waste must resolve entryOutletId to out_mamak_01 before POST /v1/waste-logs
+    renderAppRoute('/waste');
+    expect(
+      await screen.findByText(/Estimated Newsvendor savings: RM 15\.00/i, {}, FIND_OPTS),
+    ).toBeInTheDocument();
+    const submitWasteBtn = screen.getByTestId('submit-waste-btn');
+    await waitFor(() => expect(submitWasteBtn).toBeEnabled(), FIND_OPTS);
+    await user.click(submitWasteBtn);
+    expect(await screen.findByText(/Logged 5 pcs.*Roti Canai/i, {}, FIND_OPTS)).toBeInTheDocument();
+
+    // Assert zero cross-tenant fixture leaks and zero 404s across all routes
+    const badFixtureRequests = traffic.filter(
+      (t) =>
+        t.url.includes('out_bangsar_01') ||
+        t.url.includes('itm_curry_puff') ||
+        (t.body ?? '').includes('out_bangsar_01') ||
+        (t.body ?? '').includes('itm_curry_puff'),
+    );
+    expect(badFixtureRequests).toEqual([]);
+    expect(traffic.filter((t) => t.status === 404)).toEqual([]);
+
+    const postWaste = traffic.find(
+      (t) => t.method === 'POST' && t.url.endsWith('/v1/waste-logs'),
+    );
+    expect(postWaste).toBeDefined();
+    expect(JSON.parse(postWaste?.body ?? '{}')).toMatchObject({
+      outletId: 'out_mamak_01',
+      itemId: 'itm_roti_canai',
+    });
+  }, INTEGRATION_TEST_TIMEOUT_MS);
+
+  it('preserves per-task FIFO replay order on transient 503 while dropping permanent 4xx errors', async () => {
+    const user = userEvent.setup();
+    const patchCalls: Array<{ taskId: string; idempotencyKey: unknown }> = [];
+
+    const mamakOutlet = {
+      ...FIXTURE_OUTLETS[0],
+      outletId: 'out_mamak_01',
+      chainId: 'chn_mamak_maju',
+      code: 'MMK-01',
+      name: 'Mamak Maju Subang',
+      operatingHours: { openHour: 0, closeHour: 23, is24H: true },
+    };
+    const mamakItem = {
+      ...FIXTURE_MENU_ITEMS[0],
+      itemId: 'itm_roti_canai',
+      chainId: 'chn_mamak_maju',
+      skuCode: 'RT-01',
+      name: 'Roti Canai',
+    };
+    const rotiTask = {
+      taskId: 'tsk_mamak_roti_08',
+      outletId: 'out_mamak_01',
+      itemId: 'itm_roti_canai',
+      itemName: 'Roti Canai',
+      station: 'Pastry Counter',
+      hour: 8,
+      recommendedPrepQty: 40,
+      p10: 25,
+      p50: 36,
+      p90: 50,
+      criticalRatio: 0.7,
+      drivers: ['Morning Rush'],
+      status: 'pending' as const,
+      actualPreppedQty: 54,
+      updatedAt: `${SAMPLE_BUSINESS_DATE}T07:02:00+08:00`,
+      idempotencyKey: 'k_fifo_2',
+    };
+    const tehTask = {
+      ...rotiTask,
+      taskId: 'tsk_mamak_teh_08',
+      itemId: 'itm_teh_tarik',
+      itemName: 'Teh Tarik',
+      recommendedPrepQty: 30,
+      actualPreppedQty: 30,
+      idempotencyKey: 'k_other_ok',
+    };
+
+    writeStorage(STORAGE_KEYS.ONBOARDING_STATE, {
+      ...getDefaultOnboardingState(),
+      chainId: 'chn_mamak_maju',
+    });
+    writeStorage<TodayPrepPersistedState>(STORAGE_KEYS.TODAY_PREP_STATE, {
+      selectedOutletId: 'out_mamak_01',
+      businessDate: SAMPLE_BUSINESS_DATE,
+      simulateFallback: false,
+      tasksByOutlet: { out_mamak_01: [rotiTask, tehTask] },
+      pendingMutations: [
+        {
+          idempotencyKey: 'k_404_drop',
+          endpoint: '/v1/prep/tasks/tsk_stale_bad',
+          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'completed' },
+          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:00:00+08:00`,
+        },
+        {
+          idempotencyKey: 'k_fifo_1',
+          endpoint: '/v1/prep/tasks/tsk_mamak_roti_08',
+          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'completed', actualPreppedQty: 53 },
+          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:01:00+08:00`,
+        },
+        {
+          idempotencyKey: 'k_fifo_2',
+          endpoint: '/v1/prep/tasks/tsk_mamak_roti_08',
+          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'pending', actualPreppedQty: 54 },
+          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:02:00+08:00`,
+        },
+        {
+          idempotencyKey: 'k_other_ok',
+          endpoint: '/v1/prep/tasks/tsk_mamak_teh_08',
+          payload: { outletId: 'out_mamak_01', businessDate: SAMPLE_BUSINESS_DATE, status: 'completed', actualPreppedQty: 30 },
+          createdAtMyt: `${SAMPLE_BUSINESS_DATE}T07:03:00+08:00`,
+        },
+      ],
+      lastSyncedAtMyt: `${SAMPLE_BUSINESS_DATE}T06:00:00+08:00`,
+    });
+
+    const serverRotiTask = {
+      ...rotiTask,
+      status: 'pending' as PrepTaskStatus,
+      actualPreppedQty: null as number | null,
+    };
+    let serverTehTask = {
+      ...tehTask,
+      status: 'pending' as PrepTaskStatus,
+      actualPreppedQty: null as number | null,
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
         if (url.endsWith('/healthz')) {
           return jsonResponse({ status: 'ok', mongo: 'ok', redis: 'ok', mlflow: 'ok', timezone: 'Asia/Kuala_Lumpur' });
         }
@@ -877,54 +1160,102 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
               generatedAtMyt: `${SAMPLE_BUSINESS_DATE}T04:01:00+08:00`,
               banner: null,
             },
-            tasks: [],
+            tasks: [serverRotiTask, serverTehTask],
           });
         }
-        if (url.includes('/v1/prep/tasks/tsk_stale_bad')) {
-          return jsonResponse({ detail: 'Unknown task', code: 'NOT_FOUND' }, 404);
-        }
-        if (url.includes('/v1/prep/tasks/tsk_transient_503')) {
-          return jsonResponse({ detail: 'Unavailable' }, 503);
-        }
-        if (url.includes('/v1/forecasts?')) {
-          return jsonResponse({
-            outletId: 'out_mamak_01',
-            itemId: 'itm_roti_canai',
-            timezone: 'Asia/Kuala_Lumpur',
-            modelVersionId: 'lgbm_q_v2.4.0',
-            criticalRatio: 0.7,
-            isFallback: false,
-            freshness: {
-              status: 'READY',
-              sourceRunDate: SAMPLE_BUSINESS_DATE,
-              generatedAtMyt: `${SAMPLE_BUSINESS_DATE}T04:01:00+08:00`,
-              banner: null,
-            },
-            points: LANDING_SAMPLE_FORECAST,
-          });
+        if (url.includes('/v1/prep/tasks/') && init?.method === 'PATCH') {
+          const taskId = url.split('/v1/prep/tasks/')[1];
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          patchCalls.push({ taskId, idempotencyKey: body.idempotencyKey });
+          if (taskId === 'tsk_stale_bad') {
+            return jsonResponse({ detail: 'Unknown task', code: 'NOT_FOUND' }, 404);
+          }
+          if (taskId === 'tsk_mamak_roti_08') {
+            return jsonResponse({ detail: 'Transient unavailable' }, 503);
+          }
+          serverTehTask = {
+            ...tehTask,
+            status: (body.status as 'pending' | 'completed' | 'skipped') ?? 'completed',
+            actualPreppedQty: (body.actualPreppedQty as number | null | undefined) ?? 30,
+            idempotencyKey: String(body.idempotencyKey ?? ''),
+          };
+          return jsonResponse(serverTehTask);
         }
         return jsonResponse({}, 404);
       }),
     );
 
     renderAppRoute('/today');
-    await waitFor(() =>
-      expect(requestedUrls.some((u) => u.includes('/v1/prep/today?outletId=out_mamak_01'))).toBe(true),
+    expect(await screen.findByTestId('prep-qty-tsk_mamak_roti_08', {}, FIND_OPTS)).toBeInTheDocument();
+    await waitFor(
+      () => expect(screen.getByTestId('prep-toggle-tsk_mamak_teh_08')).toHaveTextContent('Completed'),
+      FIND_OPTS,
     );
 
     await user.click(screen.getByRole('button', { name: /Sync Now/i }));
     await waitFor(() => {
       const state = readStorage<TodayPrepPersistedState | null>(STORAGE_KEYS.TODAY_PREP_STATE, null);
-      expect(state?.pendingMutations.map((m) => m.idempotencyKey)).toEqual(['key_503_retry']);
+      expect(state?.pendingMutations.map((m) => m.idempotencyKey)).toEqual([
+        'k_fifo_1',
+        'k_fifo_2',
+      ]);
+    }, FIND_OPTS);
+
+    // k_fifo_2 must NOT be dispatched after k_fifo_1 failed transiently for the same taskId
+    expect(patchCalls.map((c) => c.idempotencyKey)).toEqual([
+      'k_404_drop',
+      'k_fifo_1',
+      'k_other_ok',
+    ]);
+    const finalState = readStorage<TodayPrepPersistedState | null>(
+      STORAGE_KEYS.TODAY_PREP_STATE,
+      null,
+    );
+    expect(finalState?.tasksByOutlet.out_mamak_01[0]).toMatchObject({
+      taskId: 'tsk_mamak_roti_08',
+      status: 'pending',
+      actualPreppedQty: 54,
+    });
+    expect(finalState?.tasksByOutlet.out_mamak_01[1]).toMatchObject({
+      taskId: 'tsk_mamak_teh_08',
+      status: 'completed',
+      actualPreppedQty: 30,
+    });
+  }, INTEGRATION_TEST_TIMEOUT_MS);
+
+  it('preserves static_html offline fallback on /today, /forecasts, and /waste even with non-default onboarding chainId', async () => {
+    writeStorage(STORAGE_KEYS.ONBOARDING_STATE, {
+      ...getDefaultOnboardingState(),
+      chainId: 'chn_mamak_maju',
     });
 
-    renderAppRoute('/forecasts');
-    await waitFor(() =>
-      expect(
-        requestedUrls.some((u) =>
-          u.includes('/v1/forecasts?outletId=out_mamak_01&itemId=itm_roti_canai'),
-        ),
-      ).toBe(true),
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/healthz')) {
+          return htmlResponse();
+        }
+        throw new Error(`Unexpected API call in offline mode: ${url}`);
+      }),
     );
-  });
+
+    renderAppRoute('/today');
+    expect(
+      await screen.findByText(/Today's Kitchen Prep List/i, {}, FIND_OPTS),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByTestId('prep-qty-tsk_out_bangsar_01_itm_curry_puff_08', {}, FIND_OPTS),
+    ).toBeInTheDocument();
+
+    renderAppRoute('/forecasts');
+    expect(
+      await screen.findByText(/HQ Forecast Explorer/i, {}, FIND_OPTS),
+    ).toBeInTheDocument();
+
+    renderAppRoute('/waste');
+    expect(
+      await screen.findByText(/10-Second Waste Log/i, {}, FIND_OPTS),
+    ).toBeInTheDocument();
+  }, INTEGRATION_TEST_TIMEOUT_MS);
 });
