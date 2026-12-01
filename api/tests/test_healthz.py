@@ -1,7 +1,10 @@
-"""Smoke and contract tests for Sisa API skeleton, DB index specs, and ARQ worker."""
+"""Smoke and contract tests for Sisa API skeleton, live /healthz, DB specs, and ARQ."""
+
+from typing import Any
 
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from tests.conftest import LIVE_MONGO_AVAILABLE, LIVE_REDIS_AVAILABLE
 
 from app.db.indexes import COLLECTION_SPECS, SALES_TIMESERIES_CONFIG
 from app.main import SISA_TIMEZONE, app
@@ -10,7 +13,7 @@ from app.worker.arq_app import WorkerSettings, health_ping
 
 # --- /healthz Endpoint Tests ---
 def test_healthz_sync_client() -> None:
-    """Verify GET /healthz returns the M1 health contract via TestClient."""
+    """Verify GET /healthz returns the health contract via TestClient."""
     with TestClient(app) as client:
         response = client.get("/healthz")
 
@@ -29,6 +32,21 @@ async def test_healthz_async_client() -> None:
 
     assert response.status_code == 200
     assert response.json()["timezone"] == "Asia/Kuala_Lumpur"
+
+
+async def test_healthz_reports_live_mongo_and_redis(
+    api_client: AsyncClient, test_env: dict[str, Any]
+) -> None:
+    """Verify GET /healthz reports ok for active MongoDB and Redis handles."""
+    response = await api_client.get("/healthz")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "ok"
+    assert payload["mongo"] == "ok"
+    assert payload["redis"] == "ok"
+    assert payload["timezone"] == "Asia/Kuala_Lumpur"
+    if LIVE_MONGO_AVAILABLE and LIVE_REDIS_AVAILABLE:
+        assert test_env["db_mode"] == "live"
 
 
 # --- Cross-Package ML Import Test ---
@@ -60,7 +78,6 @@ def test_mongodb_collection_and_index_specs() -> None:
     }
     assert set(spec_by_name.keys()) == expected_collections
 
-    # Verify sales time-series specification
     assert spec_by_name["sales"].timeseries == SALES_TIMESERIES_CONFIG
     assert SALES_TIMESERIES_CONFIG == {
         "timeField": "ts",
@@ -68,7 +85,6 @@ def test_mongodb_collection_and_index_specs() -> None:
         "granularity": "hours",
     }
 
-    # Verify prep_tasks & waste_logs use partialFilterExpression instead of sparse
     for coll_name in ("prep_tasks", "waste_logs"):
         idem_indexes = [
             idx.document
@@ -82,7 +98,6 @@ def test_mongodb_collection_and_index_specs() -> None:
             "idempotency_key": {"$type": "string"}
         }
 
-    # Verify model_versions enforces single champion per chain_id
     champion_indexes = [
         idx.document
         for idx in spec_by_name["model_versions"].indexes
