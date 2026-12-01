@@ -23,6 +23,7 @@ import {
 } from '@/data/fixtures';
 import {
   useForecastSeries,
+  useOnboardingState,
   useSettingsState,
   useToggleFallbackMutation,
 } from '@/lib/queries';
@@ -31,7 +32,9 @@ import { formatMyr, formatMytDateTime, formatMytHour } from '@/lib/utils';
 type HorizonOption = '1' | '3' | '7';
 
 export function ForecastsPage() {
-  const { data: settings } = useSettingsState();
+  const { data: onboarding } = useOnboardingState();
+  const settingsQuery = useSettingsState();
+  const settings = settingsQuery.data;
   const [outletId, setOutletId] = useState(
     settings.outlets[0]?.outletId ?? 'out_bangsar_01',
   );
@@ -56,8 +59,18 @@ export function ForecastsPage() {
   const effectiveOutletId = activeOutlet.outletId;
   const effectiveItemId = rawItem.itemId;
   const activeItem = resolveItemForOutlet(rawItem, effectiveOutletId);
+  // Gate tenant-scoped forecast query until /v1/outlets & /v1/items resolve for non-default chains
+  const isTenantSettingsPending =
+    Boolean(onboarding.chainId) &&
+    settingsQuery.isFetching &&
+    settings.outlets[0]?.chainId !== onboarding.chainId;
 
-  const { data } = useForecastSeries(effectiveOutletId, effectiveItemId, days);
+  const { data } = useForecastSeries(
+    effectiveOutletId,
+    effectiveItemId,
+    days,
+    !isTenantSettingsPending,
+  );
   const toggleFallbackMutation = useToggleFallbackMutation();
 
   const points = data?.points ?? [];

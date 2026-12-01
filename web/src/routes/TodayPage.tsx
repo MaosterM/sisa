@@ -27,6 +27,7 @@ import {
 } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
+  useOnboardingState,
   useOnlineStatus,
   useOverridePrepQtyMutation,
   useSelectTodayOutletMutation,
@@ -49,7 +50,9 @@ const HOUR_WAVE_LABELS: Record<number, string> = {
 
 export function TodayPage() {
   const isOnline = useOnlineStatus();
-  const { data: settings } = useSettingsState();
+  const { data: onboarding } = useOnboardingState();
+  const settingsQuery = useSettingsState();
+  const settings = settingsQuery.data;
   const { data: meta } = useTodayMeta();
   const candidateOutletId =
     meta.selectedOutletId || settings.outlets[0]?.outletId || 'out_bangsar_01';
@@ -57,8 +60,13 @@ export function TodayPage() {
     settings.outlets.find((o) => o.outletId === candidateOutletId) ?? settings.outlets[0];
   // Resolve against loaded tenant outlets so non-default chains do not query stale fixture outletId
   const activeOutletId = activeOutlet?.outletId ?? candidateOutletId;
+  // Gate tenant-scoped prep query until /v1/outlets resolves when onboarding chain differs from cached settings
+  const isTenantSettingsPending =
+    Boolean(onboarding.chainId) &&
+    settingsQuery.isFetching &&
+    settings.outlets[0]?.chainId !== onboarding.chainId;
 
-  const { data: todayData } = useTodayPrep(activeOutletId);
+  const { data: todayData } = useTodayPrep(activeOutletId, !isTenantSettingsPending);
   const selectOutletMutation = useSelectTodayOutletMutation();
   const toggleTaskMutation = useTogglePrepTaskMutation();
   const overrideQtyMutation = useOverridePrepQtyMutation();

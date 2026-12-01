@@ -504,9 +504,10 @@ function overlayPendingPrepMutations(
   });
 }
 
-export function useTodayPrep(outletId = 'out_bangsar_01') {
+export function useTodayPrep(outletId = 'out_bangsar_01', enabled = true) {
   return useQuery<PrepTodayResponse>({
     queryKey: sisaQueryKeys.todayPrep(outletId),
+    enabled,
     queryFn: async () => {
       if (!(await checkApiReachable())) {
         return loadTodayPrepResponse(outletId);
@@ -607,9 +608,11 @@ export function useForecastSeries(
   outletId = 'out_bangsar_01',
   itemId = 'itm_curry_puff',
   days = 7,
+  enabled = true,
 ) {
   return useQuery<ForecastSeriesResponse>({
     queryKey: sisaQueryKeys.forecasts(outletId, itemId, days),
+    enabled,
     queryFn: async () => {
       if (!(await checkApiReachable())) {
         return loadForecastSeriesResponse(outletId, itemId, days);
@@ -685,9 +688,11 @@ function buildOfflineForecastGridPage(
 export function useForecastsGrid(
   outletId = 'out_bangsar_01',
   businessDate = SAMPLE_BUSINESS_DATE,
+  enabled = true,
 ) {
   return useQuery<PaginatedResponse<ForecastGridRow>>({
     queryKey: sisaQueryKeys.forecastsGrid(outletId, businessDate),
+    enabled,
     queryFn: async () => {
       if (!(await checkApiReachable())) {
         return buildOfflineForecastGridPage(outletId, businessDate);
@@ -1411,6 +1416,7 @@ export function useSyncTodayNowMutation() {
 
       // Replay queued offline prep mutations sequentially; remove only succeeded items
       const remaining: PendingMutation[] = [];
+      const blockedTaskIds = new Set<string>();
       const syncedTasksByOutlet = new Map<string, PrepTask[]>();
 
       for (const mutation of current.pendingMutations ?? []) {
@@ -1419,6 +1425,11 @@ export function useSyncTodayNowMutation() {
           continue;
         }
         const taskId = mutation.endpoint.slice('/v1/prep/tasks/'.length);
+        // Preserve strict per-task FIFO order when an earlier mutation for the same task failed transiently
+        if (blockedTaskIds.has(taskId)) {
+          remaining.push(mutation);
+          continue;
+        }
         const payload =
           mutation.payload && typeof mutation.payload === 'object'
             ? (mutation.payload as Record<string, unknown>)
@@ -1460,6 +1471,7 @@ export function useSyncTodayNowMutation() {
           ) {
             continue;
           }
+          blockedTaskIds.add(taskId);
           remaining.push(mutation);
         }
       }
