@@ -10,7 +10,6 @@ import socket
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -434,7 +433,7 @@ class SeedBundle:
 
 
 @pytest.fixture(scope="session")
-def seed_bundle() -> Iterator[SeedBundle]:
+def seed_bundle(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SeedBundle]:
     """Generate a 65-day synthetic dataset and train real ML models once per test session."""
     today_d = today_myt_date()
     end_d = today_d - timedelta(days=1)
@@ -491,10 +490,7 @@ def seed_bundle() -> Iterator[SeedBundle]:
             }
         )
 
-    mlflow_dir = Path(
-        r"C:\Users\romeo\.gemini\antigravity\scratch\teamwork_tmp\18cf5fc2-e9bc-4118-a123-bec12e447a63\mlflow_test"
-    )
-    mlflow_dir.mkdir(parents=True, exist_ok=True)
+    mlflow_dir = tmp_path_factory.mktemp("mlflow_test")
     mlflow_uri = mlflow_dir.as_uri()
 
     report = run_rolling_backtest(
@@ -735,7 +731,7 @@ def seed_bundle() -> Iterator[SeedBundle]:
             mlflow_uri=mlflow_uri,
         )
     finally:
-        shutil.rmtree(mlflow_dir.parent, ignore_errors=True)
+        shutil.rmtree(mlflow_dir, ignore_errors=True)
 
 
 # --- Per-Test Isolated Live MongoDB 7 + Redis 7 Fixture ---
