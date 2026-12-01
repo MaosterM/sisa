@@ -43,6 +43,7 @@ import {
   patchPrepTask,
   probeApiReachability,
   promoteModel,
+  SisaApiHttpError,
   SisaApiUnavailableError,
   triggerModelBacktest,
 } from '@/lib/api';
@@ -80,6 +81,8 @@ import type {
   WasteReasonSummary,
   WasteSummaryResponse,
 } from '@/types/domain';
+
+// --- Section 1: Unique IDs, State Map Helpers, & Connectivity Hook ---
 
 let idSequence = 0;
 
@@ -157,6 +160,8 @@ export function useOnlineStatus(): boolean {
   );
 }
 
+// --- Section 2: TanStack Query Client & Cache Keys ---
+
 export function createSisaQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
@@ -191,6 +196,8 @@ export const sisaQueryKeys = {
   models: ['app', 'models'] as const,
   backtests: ['app', 'model-backtests'] as const,
 };
+
+// --- Section 3: Slice 5 Public Showcase Queries ---
 
 export interface LandingSamplePayload {
   outlet: Outlet;
@@ -293,6 +300,8 @@ export function usePublicModelCard() {
   });
 }
 
+// --- Section 4: Onboarding & Settings Queries ---
+
 export function useOnboardingState() {
   return useQuery<OnboardingState>({
     queryKey: sisaQueryKeys.onboarding,
@@ -335,6 +344,8 @@ export function useSettingsState() {
     initialDataUpdatedAt: 0,
   });
 }
+
+// --- Section 5: Slice 2 Today Prep & Forecast Queries ---
 
 export interface TodayPersistedMeta {
   selectedOutletId: string;
@@ -695,6 +706,8 @@ export function useForecastsGrid(
   });
 }
 
+// --- Section 6: Slice 4 Waste Log & Summary Queries ---
+
 export function useWasteLogs() {
   return useQuery<WasteLogEntry[]>({
     queryKey: sisaQueryKeys.wasteLogs,
@@ -814,6 +827,8 @@ export function useWasteSummary(outletId = 'ALL', days = 7) {
   });
 }
 
+// --- Section 7: Slice 3 Model Registry & Backtest Queries ---
+
 export function useModelVersions() {
   return useQuery<ModelChampionPersistedState>({
     queryKey: sisaQueryKeys.models,
@@ -896,6 +911,8 @@ export function useModelBacktests(modelVersionId?: string) {
   });
 }
 
+// --- Section 8: Slice 1 Onboarding & CSV Ingestion Mutations ---
+
 export function useSaveOnboardingMutation() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -940,6 +957,8 @@ export function useIngestCsvMutation() {
     },
   });
 }
+
+// --- Section 9: Slice 2 Today Prep Mutations & Offline Sync Replay ---
 
 export function useSelectTodayOutletMutation() {
   const queryClient = useQueryClient();
@@ -1428,7 +1447,19 @@ export function useSyncTodayNowMutation() {
           const list = syncedTasksByOutlet.get(updated.outletId) ?? [];
           list.push(updated);
           syncedTasksByOutlet.set(updated.outletId, list);
-        } catch {
+        } catch (err) {
+          // Drop permanent 4xx rejections (except auth/rate-limit/timeout) so stale mutations do not block replay
+          if (
+            err instanceof SisaApiHttpError &&
+            err.status >= 400 &&
+            err.status < 500 &&
+            err.status !== 401 &&
+            err.status !== 403 &&
+            err.status !== 408 &&
+            err.status !== 429
+          ) {
+            continue;
+          }
           remaining.push(mutation);
         }
       }
@@ -1443,7 +1474,9 @@ export function useSyncTodayNowMutation() {
             const existing = getOwnOutletTasks(nextMap, outletKey) ?? [];
             const byId = new Map(syncedTasks.map((t) => [t.taskId, t]));
             const merged = existing.map((t) => byId.get(t.taskId) ?? t);
-            nextMap = cloneAndSetOutletTasks(nextMap, outletKey, merged);
+            // Re-apply remaining failed mutations so newer local edits are not overwritten by older synced ones
+            const overlaid = overlayPendingPrepMutations(merged, outletKey, remaining);
+            nextMap = cloneAndSetOutletTasks(nextMap, outletKey, overlaid);
           }
           return {
             ...prev,
@@ -1460,6 +1493,8 @@ export function useSyncTodayNowMutation() {
     },
   });
 }
+
+// --- Section 10: Slice 4 Waste Log Mutation ---
 
 export function useCreateWasteLogMutation() {
   const queryClient = useQueryClient();
@@ -1550,6 +1585,8 @@ export function useCreateWasteLogMutation() {
     },
   });
 }
+
+// --- Section 11: Slice 3 Model Promotion & Backtest Trigger Mutations ---
 
 export function usePromoteModelMutation() {
   const queryClient = useQueryClient();
@@ -1643,6 +1680,8 @@ export function useTriggerModelBacktestMutation() {
     },
   });
 }
+
+// --- Section 12: Slice 4 Settings Mutations & Newsvendor Re-Projection ---
 
 function hasOutletChanged(prev: Outlet, next: Outlet): boolean {
   return (

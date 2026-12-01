@@ -51,8 +51,12 @@ export function TodayPage() {
   const isOnline = useOnlineStatus();
   const { data: settings } = useSettingsState();
   const { data: meta } = useTodayMeta();
-  const activeOutletId =
+  const candidateOutletId =
     meta.selectedOutletId || settings.outlets[0]?.outletId || 'out_bangsar_01';
+  const activeOutlet =
+    settings.outlets.find((o) => o.outletId === candidateOutletId) ?? settings.outlets[0];
+  // Resolve against loaded tenant outlets so non-default chains do not query stale fixture outletId
+  const activeOutletId = activeOutlet?.outletId ?? candidateOutletId;
 
   const { data: todayData } = useTodayPrep(activeOutletId);
   const selectOutletMutation = useSelectTodayOutletMutation();
@@ -63,9 +67,6 @@ export function TodayPage() {
 
   const [selectedStation, setSelectedStation] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
-
-  const activeOutlet =
-    settings.outlets.find((o) => o.outletId === activeOutletId) ?? settings.outlets[0];
 
   const tasks = todayData?.tasks ?? [];
   const isFallback = todayData?.isFallback ?? meta.simulateFallback;

@@ -44,9 +44,6 @@ export function ForecastsPage() {
   const [showNewsvendorQ, setShowNewsvendorQ] = useState(true);
 
   const days = Number(horizon);
-  const { data } = useForecastSeries(outletId, itemId, days);
-  const toggleFallbackMutation = useToggleFallbackMutation();
-
   const activeOutlet =
     settings.outlets.find((o) => o.outletId === outletId) ??
     settings.outlets[0] ??
@@ -55,7 +52,13 @@ export function ForecastsPage() {
     settings.items.find((it) => it.itemId === itemId) ??
     settings.items[0] ??
     FIXTURE_MENU_ITEMS[0];
-  const activeItem = resolveItemForOutlet(rawItem, activeOutlet.outletId);
+  // Sync effective IDs to loaded tenant outlets/items so non-default chains switch off fixture defaults
+  const effectiveOutletId = activeOutlet.outletId;
+  const effectiveItemId = rawItem.itemId;
+  const activeItem = resolveItemForOutlet(rawItem, effectiveOutletId);
+
+  const { data } = useForecastSeries(effectiveOutletId, effectiveItemId, days);
+  const toggleFallbackMutation = useToggleFallbackMutation();
 
   const points = data?.points ?? [];
   const isFallback = data?.isFallback ?? false;
@@ -163,7 +166,7 @@ export function ForecastsPage() {
               <span className="block text-xs font-semibold uppercase tracking-wide text-pass">
                 Outlet ({activeOutlet.state} · {activeOutlet.weekendPattern})
               </span>
-              <Select value={outletId} onValueChange={setOutletId}>
+              <Select value={effectiveOutletId} onValueChange={setOutletId}>
                 <SelectTrigger aria-label="Select Forecast Outlet">
                   <SelectValue />
                 </SelectTrigger>
@@ -181,7 +184,7 @@ export function ForecastsPage() {
               <span className="block text-xs font-semibold uppercase tracking-wide text-pass">
                 Menu Item ({activeItem.station})
               </span>
-              <Select value={itemId} onValueChange={setItemId}>
+              <Select value={effectiveItemId} onValueChange={setItemId}>
                 <SelectTrigger aria-label="Select Forecast Menu Item">
                   <SelectValue />
                 </SelectTrigger>
