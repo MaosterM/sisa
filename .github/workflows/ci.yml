@@ -155,8 +155,12 @@ jobs:
         run: |
           docker compose --env-file .env.example up -d
           trap 'docker compose --env-file .env.example logs --tail=50; docker compose --env-file .env.example down -v' EXIT
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/healthz && curl -fsS http://127.0.0.1:4173/healthz; then
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/healthz \
+              && curl -fsS http://127.0.0.1:4173/healthz \
+              && curl -fsS -o /dev/null http://127.0.0.1:8000/v1/public/sample-forecast \
+              && curl -fsS -o /dev/null http://127.0.0.1:8000/v1/public/model-card \
+              && curl -fsS -o /dev/null -H "X-Sisa-Chain-Id: chn_kopi_kawan" http://127.0.0.1:8000/v1/prep/today; then
               echo "Compose smoke check passed"
               exit 0
             fi
