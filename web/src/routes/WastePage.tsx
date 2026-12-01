@@ -27,10 +27,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { FIXTURE_MENU_ITEMS, resolveItemForOutlet } from '@/data/fixtures';
+import {
+  FIXTURE_MENU_ITEMS,
+  FIXTURE_OUTLETS,
+  resolveItemForOutlet,
+} from '@/data/fixtures';
 import { SisaApiHttpError } from '@/lib/api';
 import {
   useCreateWasteLogMutation,
+  useOnboardingState,
   useSettingsState,
   useWasteLogs,
   useWasteSummary,
@@ -48,7 +53,9 @@ const WASTE_REASONS: WasteReason[] = [
 
 export function WastePage() {
   const { data: logs } = useWasteLogs();
-  const { data: settings } = useSettingsState();
+  const { data: onboarding } = useOnboardingState();
+  const settingsQuery = useSettingsState();
+  const settings = settingsQuery.data;
   const createWasteMutation = useCreateWasteLogMutation();
 
   const [entryOutletId, setEntryOutletId] = useState(
@@ -64,13 +71,30 @@ export function WastePage() {
   const [chartMetric, setChartMetric] = useState<'myr' | 'kg'>('myr');
   const [lastLoggedBanner, setLastLoggedBanner] = useState<string | null>(null);
   const [wasteSubmitError, setWasteSubmitError] = useState<string | null>(null);
-  const { data: wasteSummary } = useWasteSummary(filterOutletId, 7);
+
+  const activeOutlet =
+    settings.outlets.find((o) => o.outletId === entryOutletId) ??
+    settings.outlets[0] ??
+    FIXTURE_OUTLETS[0];
+  // Sync effective outlet IDs to loaded tenant outlets so non-default chains never submit or filter stale fixture IDs
+  const effectiveOutletId = activeOutlet.outletId;
+  const effectiveFilterOutletId =
+    filterOutletId === 'ALL' ||
+    settings.outlets.some((o) => o.outletId === filterOutletId)
+      ? filterOutletId
+      : 'ALL';
+  const isTenantSettingsPending =
+    Boolean(onboarding.chainId) &&
+    settingsQuery.isFetching &&
+    settings.outlets[0]?.chainId !== onboarding.chainId;
+
+  const { data: wasteSummary } = useWasteSummary(effectiveFilterOutletId, 7);
 
   const selectedRawItem =
     settings.items.find((it) => it.itemId === entryItemId) ??
     settings.items[0] ??
     FIXTURE_MENU_ITEMS[0];
-  const selectedItem = resolveItemForOutlet(selectedRawItem, entryOutletId);
+  const selectedItem = resolveItemForOutlet(selectedRawItem, effectiveOutletId);
 
   const estimatedKg = Number((Math.max(0, qtyUnits) * selectedItem.unitWeightKg).toFixed(2));
   const estimatedMyr = Number((Math.max(0, qtyUnits) * selectedItem.wasteCostCoMyr).toFixed(2));
@@ -107,9 +131,9 @@ export function WastePage() {
   }, [logs, settings.items, settings.outlets]);
 
   const filteredRows = useMemo(() => {
-    if (filterOutletId === 'ALL') return enrichedRows;
-    return enrichedRows.filter((row) => row.outletId === filterOutletId);
-  }, [enrichedRows, filterOutletId]);
+    if (effectiveFilterOutletId === 'ALL') return enrichedRows;
+    return enrichedRows.filter((row) => row.outletId === effectiveFilterOutletId);
+  }, [effectiveFilterOutletId, enrichedRows]);
 
   const weeklySummary = useMemo(() => {
     let totalKg = 0;
@@ -146,7 +170,7 @@ export function WastePage() {
     try {
       const trimmedNotes = notes.trim();
       const result = await createWasteMutation.mutateAsync({
-        outletId: entryOutletId,
+        outletId: effectiveOutletId,
         itemId: selectedItem.itemId,
         qtyUnits,
         ...(estimatedKg > 0 ? { kg: estimatedKg } : {}),
@@ -212,7 +236,7 @@ export function WastePage() {
               </CardDescription>
             </div>
 
-            <Select value={entryOutletId} onValueChange={setEntryOutletId}>
+            <Select value={effectiveOutletId} onValueChange={setEntryOutletId}>
               <SelectTrigger
                 aria-label="Entry Outlet"
                 className="min-h-12 w-full sm:w-[240px]"
@@ -333,7 +357,7 @@ export function WastePage() {
                 variant="destructive"
                 size="touch"
                 className="min-h-12 min-w-12"
-                disabled={qtyUnits <= 0 || createWasteMutation.isPending}
+                disabled={qtyUnits <= 0 || createWasteMutation.isPending || isTenantSettingsPending}
                 data-testid="submit-waste-btn"
               >
                 <Trash2 className="h-4 w-4" aria-hidden="true" />
@@ -373,7 +397,7 @@ export function WastePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Select value={filterOutletId} onValueChange={setFilterOutletId}>
+          <Select value={effectiveFilterOutletId} onValueChange={setFilterOutletId}>
             <SelectTrigger aria-label="Filter Waste by Outlet" className="min-h-12 w-full sm:w-[220px]">
               <SelectValue />
             </SelectTrigger>
