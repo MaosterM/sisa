@@ -11,7 +11,7 @@ from uuid import uuid4
 from pymongo.errors import DuplicateKeyError
 
 from app.core.context import CallerContext
-from app.core.errors import NotFoundError
+from app.core.errors import NotFoundError, UnprocessableError
 from app.core.time import ensure_utc, now_utc, to_myt_iso, today_myt_date
 from app.db.mongo import round_half_up_float, to_decimal, to_decimal128
 from app.db.redis import invalidate_waste_summary_cache, jittered_ttl, waste_sum_key
@@ -194,8 +194,16 @@ async def list_waste_logs(
         return (str(doc.get("business_date", "")), logged_iso, str(doc.get("waste_log_id", "")))
 
     decoded = decode_cursor(cursor)
-    if decoded and "lastKey" in decoded:
-        last_bdate, last_logged, last_id = tuple(decoded["lastKey"])
+    if decoded is not None:
+        # Guard lastKey shape and element types to prevent 500 ValueError/TypeError on unpack
+        last_key = decoded.get("lastKey")
+        if (
+            not isinstance(last_key, (list, tuple))
+            or len(last_key) != 3
+            or not all(isinstance(part, str) for part in last_key)
+        ):
+            raise UnprocessableError(detail="Invalid pagination cursor", code="INVALID_CURSOR")
+        last_bdate, last_logged, last_id = last_key
         docs = [d for d in docs if _cursor_key(d) < (last_bdate, last_logged, last_id)]
 
     page_docs = docs[:limit]

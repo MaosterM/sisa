@@ -8,6 +8,7 @@ from httpx import AsyncClient
 from tests.conftest import chain_headers
 
 from app.db.redis import fc_ver_key, settings_ver_key, waste_sum_key
+from app.services.forecast_helpers import encode_cursor
 
 
 # --- Slice 4A: Waste Logs & Dynamic Savings Summary Tests ---
@@ -90,6 +91,19 @@ async def test_waste_logs_server_myr_idempotency_and_summary(
     assert {w["wasteLogId"] for w in p1["items"]}.isdisjoint(
         {w["wasteLogId"] for w in page2.json()["items"]}
     )
+
+    # Malformed lastKey cursor payloads must return 422 INVALID_CURSOR instead of 500
+    bad_cursors = [
+        encode_cursor({"lastKey": None}),
+        encode_cursor({"lastKey": ["2026-12-01"]}),
+        encode_cursor({"lastKey": "abc"}),
+        encode_cursor({"lastKey": [123, "2026-12-01T00:00:00+00:00", "wst_1"]}),
+        encode_cursor({"unexpected": "shape"}),
+    ]
+    for bad_cursor in bad_cursors:
+        bad_resp = await api_client.get(f"/v1/waste-logs?cursor={bad_cursor}", headers=hdrs)
+        assert bad_resp.status_code == 422
+        assert bad_resp.json()["code"] == "INVALID_CURSOR"
 
 
 # --- Slice 4B: Outlets & Menu Item Newsvendor Re-Projection Tests ---
