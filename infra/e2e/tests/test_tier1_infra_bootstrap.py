@@ -15,8 +15,6 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import redis
-from pymongo.database import Database
-
 from conftest import E2EConfig
 from helpers.csv_factory import build_90_day_sales_csv
 from helpers.http_client import SisaApiClient
@@ -34,6 +32,7 @@ from helpers.schemas import (
     WasteLogPageModel,
     assert_no_snake_case_keys,
 )
+from pymongo.database import Database
 
 MYT = ZoneInfo("Asia/Kuala_Lumpur")
 E2E_ROOT = Path(__file__).resolve().parents[1]
@@ -204,12 +203,16 @@ def test_t1_f02_02_fri_sat_vs_sat_sun_weekend_pattern(
     today_myt: str,
 ) -> None:
     """T1-F02-02: Kelantan FRI_SAT outlet vs WPKL SAT_SUN outlet reflect distinct weekend curves."""
-    outlets = {o["outletId"]: OutletModel.model_validate(o) for o in api_client.get_outlets().json()}
+    outlets = {
+        o["outletId"]: OutletModel.model_validate(o) for o in api_client.get_outlets().json()
+    }
     assert outlets["out_kb_04"].weekendPattern == "FRI_SAT"
     assert outlets["out_bangsar_01"].weekendPattern == "SAT_SUN"
 
     kb_res = api_client.get_forecasts("out_kb_04", "itm_curry_puff", start_date=today_myt, days=7)
-    bg_res = api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=7)
+    bg_res = api_client.get_forecasts(
+        "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=7
+    )
     assert kb_res.status_code == 200 and bg_res.status_code == 200
 
     kb_series = ForecastSeriesResponseModel.model_validate(kb_res.json())
@@ -218,9 +221,7 @@ def test_t1_f02_02_fri_sat_vs_sat_sun_weekend_pattern(
     # Compute total P50 on Friday (weekday=4) vs Sunday (weekday=6) across the 7-day horizon.
     def _day_sum(points: list[Any], target_weekday: int) -> float:
         return sum(
-            pt.p50
-            for pt in points
-            if datetime.fromisoformat(pt.tsMyt).weekday() == target_weekday
+            pt.p50 for pt in points if datetime.fromisoformat(pt.tsMyt).weekday() == target_weekday
         )
 
     kb_fri = _day_sum(kb_series.points, 4)
@@ -258,7 +259,9 @@ def test_t1_f02_03_ramadan_and_malaysian_holiday_feature_drivers(
             },
         },
     ]
-    ramadan_hours = {doc["_id"]: doc["avg_units"] for doc in mongo_db["sales"].aggregate(ramadan_pipeline)}
+    ramadan_hours = {
+        doc["_id"]: doc["avg_units"] for doc in mongo_db["sales"].aggregate(ramadan_pipeline)
+    }
     assert len(ramadan_hours) > 0, "Expected seeded Ramadan sales records in MongoDB"
 
     daytime_avg = sum(ramadan_hours.get(h, 0.0) for h in range(9, 16)) / 7.0
@@ -267,7 +270,9 @@ def test_t1_f02_03_ramadan_and_malaysian_holiday_feature_drivers(
         f"Expected Ramadan pre-buka/buka surge (17-19h={buka_avg:.2f}) > daytime ({daytime_avg:.2f})"
     )
 
-    fc_res = api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1)
+    fc_res = api_client.get_forecasts(
+        "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+    )
     assert fc_res.status_code == 200
     series = ForecastSeriesResponseModel.model_validate(fc_res.json())
     active_drivers = [d for pt in series.points if 6 <= pt.hour < 22 for d in (pt.drivers or [])]
@@ -284,7 +289,9 @@ def test_t1_f02_04_strict_cutoff_ts_leakage_free_guarantee(
 ) -> None:
     """T1-F02-04: Backtest WAPE is realistic (> 0) and forecast generation precedes 04:00 MYT SLA."""
     models_data = ModelListResponseModel.model_validate(api_client.get_models().json())
-    lgbm = next((v for v in models_data.versions if v.algorithm == "lgbm_quantile"), models_data.versions[0])
+    lgbm = next(
+        (v for v in models_data.versions if v.algorithm == "lgbm_quantile"), models_data.versions[0]
+    )
     bt_res = api_client.get_model_backtests(lgbm.modelVersionId)
     assert bt_res.status_code == 200
     bt = ModelBacktestsResponseModel.model_validate(bt_res.json())
@@ -441,7 +448,9 @@ def test_t1_f03_05_out_of_box_readiness_for_slices_2_to_5(
     assert today.isFallback is False
     assert len(today.tasks) > 0
 
-    fc_res = api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1)
+    fc_res = api_client.get_forecasts(
+        "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+    )
     assert fc_res.status_code == 200
     fc = ForecastSeriesResponseModel.model_validate(fc_res.json())
     assert fc.isFallback is False
@@ -506,7 +515,11 @@ def test_t1_f13_02_marker_isolation_strict_markers() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"Marker {marker} failed: {proc.stderr}"
-        assert "tests collected" in proc.stdout or "selected" in proc.stdout or len(proc.stdout.splitlines()) >= 1
+        assert (
+            "tests collected" in proc.stdout
+            or "selected" in proc.stdout
+            or len(proc.stdout.splitlines()) >= 1
+        )
 
 
 @pytest.mark.tier1
@@ -530,7 +543,9 @@ def test_t1_f13_03_independent_camel_case_schema_strictness(
         api_client.get_waste_summary(outlet_id="out_bangsar_01", days=7),
     ]
     for call in endpoints:
-        assert call.status_code == 200, f"Endpoint failed ({call.status_code}): {call.response.text}"
+        assert call.status_code == 200, (
+            f"Endpoint failed ({call.status_code}): {call.response.text}"
+        )
         assert_no_snake_case_keys(call.json())
 
 
@@ -542,15 +557,21 @@ def test_t1_f13_04_idempotent_state_restoration_check(
     """T1-F13-04: Verify restore_item_state snapshots and cleanly mutates/restores items."""
     restore_item_state("itm_kaya_toast")
     before = next(
-        it for it in api_client.get_items(limit=50).json()["items"] if it["itemId"] == "itm_kaya_toast"
+        it
+        for it in api_client.get_items(limit=50).json()["items"]
+        if it["itemId"] == "itm_kaya_toast"
     )
     patch_res = api_client.patch_item("itm_kaya_toast", {"sellingPriceMyr": 5.50})
     assert patch_res.status_code == 200
     assert patch_res.json()["sellingPriceMyr"] == pytest.approx(5.50, abs=1e-2)
     # Explicit restore via another PATCH confirms re-runnable idempotency.
-    revert_res = api_client.patch_item("itm_kaya_toast", {"sellingPriceMyr": before["sellingPriceMyr"]})
+    revert_res = api_client.patch_item(
+        "itm_kaya_toast", {"sellingPriceMyr": before["sellingPriceMyr"]}
+    )
     assert revert_res.status_code == 200
-    assert revert_res.json()["sellingPriceMyr"] == pytest.approx(before["sellingPriceMyr"], abs=1e-2)
+    assert revert_res.json()["sellingPriceMyr"] == pytest.approx(
+        before["sellingPriceMyr"], abs=1e-2
+    )
 
 
 @pytest.mark.tier1
@@ -676,11 +697,17 @@ def test_t1_f14_03_seeded_data_integrity_and_nonzero_revenue(
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
 ) -> None:
-    """T1-F14-03: Seeded sales yield consistent positive totals and zero NaN/negative values."""
+    """T1-F14-03: Seeded sales are non-negative and net hourly sales buckets never go negative."""
+    # --- Seeded / Non-Adjustment Sales Invariant ---
     agg = list(
         mongo_db["sales"].aggregate(
             [
-                {"$match": {"meta.chain_id": e2e_config.chain_id}},
+                {
+                    "$match": {
+                        "meta.chain_id": e2e_config.chain_id,
+                        "event_type": {"$ne": "csv_adjustment"},
+                    },
+                },
                 {
                     "$group": {
                         "_id": "$meta.outlet_id",
@@ -697,6 +724,28 @@ def test_t1_f14_03_seeded_data_integrity_and_nonzero_revenue(
         assert row["docs"] >= 700 * 8
         assert row["total_units"] > 10_000
         assert row["min_units"] >= 0
+
+    # --- Net Hourly Bucket Invariant (sale + csv_adjustment) ---
+    neg_buckets = list(
+        mongo_db["sales"].aggregate(
+            [
+                {"$match": {"meta.chain_id": e2e_config.chain_id}},
+                {
+                    "$group": {
+                        "_id": {
+                            "outlet_id": "$meta.outlet_id",
+                            "item_id": "$meta.item_id",
+                            "ts": "$ts",
+                        },
+                        "net_units": {"$sum": "$units_sold"},
+                    },
+                },
+                {"$match": {"net_units": {"$lt": 0}}},
+                {"$limit": 5},
+            ],
+        ),
+    )
+    assert neg_buckets == [], f"Found negative net hourly sales buckets: {neg_buckets}"
 
 
 @pytest.mark.tier1
