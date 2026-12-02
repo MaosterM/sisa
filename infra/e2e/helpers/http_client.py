@@ -83,7 +83,9 @@ class SisaApiClient:
                     # Format: Bearer sisa-demo:<chainId>:<role>:<userId>
                     token_role = eff_role or "hq_ops"
                     token_user = eff_user or "usr_e2e"
-                    headers["Authorization"] = f"Bearer sisa-demo:{eff_chain}:{token_role}:{token_user}"
+                    headers["Authorization"] = (
+                        f"Bearer sisa-demo:{eff_chain}:{token_role}:{token_user}"
+                    )
                 else:
                     headers["X-Sisa-Chain-Id"] = eff_chain
             if eff_role and not bearer:
@@ -176,9 +178,7 @@ class SisaApiClient:
         extra_headers: dict[str, str] | None = None,
     ) -> ApiCallResult:
         path = (
-            f"/v1/ingest/pos-webhook/{chain_path_id}"
-            if chain_path_id
-            else "/v1/ingest/pos-webhook"
+            f"/v1/ingest/pos-webhook/{chain_path_id}" if chain_path_id else "/v1/ingest/pos-webhook"
         )
         return self.request(
             "POST",
