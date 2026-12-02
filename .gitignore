@@ -8,7 +8,9 @@ coverage/
 
 # Playwright / Vitest
 playwright-report/
+playwright-report-live/
 test-results/
+test-results-live/
 blob-report/
 playwright/.cache/
 .vitest/
