@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 
 from app.schemas.common import (
     HalalStatus,
@@ -30,7 +30,11 @@ class OperatingHours(SisaCamelModel):
 
     open_hour: int = Field(ge=0, le=23)
     close_hour: int = Field(ge=0, le=23)
-    is_24h: bool = False
+    is_24h: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("is24H", "is24h", "is_24h"),
+        serialization_alias="is24H",
+    )
 
 
 class Outlet(SisaCamelModel):

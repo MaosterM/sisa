@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import uuid4
@@ -12,7 +12,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.context import CallerContext
 from app.core.errors import NotFoundError
-from app.core.time import now_utc, to_myt_iso, today_myt_date
+from app.core.time import ensure_utc, now_utc, to_myt_iso, today_myt_date
 from app.db.mongo import round_half_up_float, to_decimal, to_decimal128
 from app.db.redis import invalidate_waste_summary_cache, jittered_ttl, waste_sum_key
 from app.schemas.common import PageInfo, PaginatedResponse, WasteReason
@@ -180,27 +180,33 @@ async def list_waste_logs(
         .sort([("business_date", -1), ("logged_at", -1), ("waste_log_id", -1)])
         .to_list(length=5000)
     )
-    items_docs = await db["items"].find({"chain_id": chain_id}).to_list(length=1000)
-    items_by_id = {str(it["item_id"]): it for it in items_docs}
 
-    entries = [_doc_to_waste_entry(d, items_by_id) for d in docs]
+    def _cursor_key(doc: dict[str, Any]) -> tuple[str, str, str]:
+        logged_raw = doc.get("logged_at")
+        if isinstance(logged_raw, datetime):
+            logged_iso = ensure_utc(logged_raw).isoformat(timespec="microseconds")
+        elif isinstance(logged_raw, str) and logged_raw.strip():
+            logged_iso = ensure_utc(
+                datetime.fromisoformat(logged_raw.strip().replace("Z", "+00:00"))
+            ).isoformat(timespec="microseconds")
+        else:
+            logged_iso = ""
+        return (str(doc.get("business_date", "")), logged_iso, str(doc.get("waste_log_id", "")))
+
     decoded = decode_cursor(cursor)
     if decoded and "lastKey" in decoded:
         last_bdate, last_logged, last_id = tuple(decoded["lastKey"])
-        entries = [
-            e
-            for e in entries
-            if (e.business_date, e.logged_at, e.waste_log_id) < (last_bdate, last_logged, last_id)
-        ]
+        docs = [d for d in docs if _cursor_key(d) < (last_bdate, last_logged, last_id)]
 
-    page_items = entries[:limit]
-    has_more = len(entries) > limit
+    page_docs = docs[:limit]
+    has_more = len(docs) > limit
     next_cursor: str | None = None
-    if has_more and page_items:
-        tail = page_items[-1]
-        next_cursor = encode_cursor(
-            {"lastKey": [tail.business_date, tail.logged_at, tail.waste_log_id]}
-        )
+    if has_more and page_docs:
+        next_cursor = encode_cursor({"lastKey": list(_cursor_key(page_docs[-1]))})
+
+    items_docs = await db["items"].find({"chain_id": chain_id}).to_list(length=1000)
+    items_by_id = {str(it["item_id"]): it for it in items_docs}
+    page_items = [_doc_to_waste_entry(d, items_by_id) for d in page_docs]
 
     return PaginatedResponse(
         items=page_items,

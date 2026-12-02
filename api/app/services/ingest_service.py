@@ -848,7 +848,7 @@ def _normalize_webhook_event(
         qty_raw = raw.get("unitsSold") if raw.get("unitsSold") is not None else raw.get("qty")
     if price_raw is None:
         price_raw = raw.get("unitPriceMyr") or raw.get("grossRevenueMyr") or raw.get("price") or 0
-    ts_raw = ts_raw or raw.get("ts") or raw.get("txTime")
+    ts_raw = ts_raw or raw.get("ts") or raw.get("timestamp") or raw.get("txTime")
     pos_tx_id = pos_tx_id or raw.get("posTxId")
     line_seq = line_seq or raw.get("lineSeq") or "1"
     if str(raw.get("eventType", "")).lower() == "void":
