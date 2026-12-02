@@ -876,9 +876,10 @@ export function useModelVersions() {
   });
 }
 
-export function useModelBacktests(modelVersionId?: string) {
+export function useModelBacktests(modelVersionId?: string, enabled = true) {
   return useQuery<{ folds: BacktestFoldResult[]; drift: DriftPoint[] }>({
     queryKey: [...sisaQueryKeys.backtests, modelVersionId ?? 'default'],
+    enabled,
     queryFn: async () => {
       if (!(await checkApiReachable())) {
         return {
@@ -1108,6 +1109,14 @@ export function useTogglePrepTaskMutation() {
         },
       );
 
+      const optimisticTasks = getOwnOutletTasks(optimisticState.tasksByOutlet, vars.outletId);
+      if (optimisticTasks) {
+        queryClient.setQueryData<PrepTodayResponse>(
+          sisaQueryKeys.todayPrep(vars.outletId),
+          (old) => (old ? { ...old, tasks: optimisticTasks } : old),
+        );
+      }
+
       if (isOffline || !updatedTargetTask) {
         return optimisticState;
       }
@@ -1145,6 +1154,18 @@ export function useTogglePrepTaskMutation() {
           actualPreppedQty: updatedTargetTask.actualPreppedQty,
           idempotencyKey,
         });
+        queryClient.setQueryData<PrepTodayResponse>(
+          sisaQueryKeys.todayPrep(vars.outletId),
+          (old) =>
+            old
+              ? {
+                  ...old,
+                  tasks: old.tasks.map((t) =>
+                    t.taskId === syncedTask.taskId ? syncedTask : t,
+                  ),
+                }
+              : old,
+        );
         return updateStorage<TodayPrepPersistedState>(
           STORAGE_KEYS.TODAY_PREP_STATE,
           getDefaultTodayPrepState(),
@@ -1280,6 +1301,14 @@ export function useOverridePrepQtyMutation() {
         },
       );
 
+      const optimisticTasks = getOwnOutletTasks(optimisticState.tasksByOutlet, vars.outletId);
+      if (optimisticTasks) {
+        queryClient.setQueryData<PrepTodayResponse>(
+          sisaQueryKeys.todayPrep(vars.outletId),
+          (old) => (old ? { ...old, tasks: optimisticTasks } : old),
+        );
+      }
+
       if (isOffline || !updatedTargetTask) {
         return optimisticState;
       }
@@ -1315,6 +1344,18 @@ export function useOverridePrepQtyMutation() {
           actualPreppedQty: updatedTargetTask.actualPreppedQty,
           idempotencyKey,
         });
+        queryClient.setQueryData<PrepTodayResponse>(
+          sisaQueryKeys.todayPrep(vars.outletId),
+          (old) =>
+            old
+              ? {
+                  ...old,
+                  tasks: old.tasks.map((t) =>
+                    t.taskId === syncedTask.taskId ? syncedTask : t,
+                  ),
+                }
+              : old,
+        );
         return updateStorage<TodayPrepPersistedState>(
           STORAGE_KEYS.TODAY_PREP_STATE,
           getDefaultTodayPrepState(),

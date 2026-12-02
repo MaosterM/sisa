@@ -40,14 +40,17 @@ function formatSignedPct(ratio: number, decimals = 1): string {
 }
 
 export function ModelLabPage() {
-  const { data: modelState } = useModelVersions();
+  const { data: modelState, dataUpdatedAt: modelsUpdatedAt } = useModelVersions();
 
   const champion =
     modelState.versions.find(
       (v) => v.modelVersionId === modelState.championModelId,
     ) ?? modelState.versions[0];
 
-  const { data: backtestData } = useModelBacktests(champion.modelVersionId);
+  const { data: backtestData } = useModelBacktests(
+    champion.modelVersionId,
+    modelsUpdatedAt > 0,
+  );
   const promoteMutation = usePromoteModelMutation();
 
   const [backtestMetric, setBacktestMetric] = useState<'wape' | 'pinball'>('wape');
