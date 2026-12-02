@@ -61,7 +61,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     expect(report.dateSpanDays).toBe(90);
     expect(report.unmappedSkus).toEqual([]);
 
-    await expect(page.locator('main')).toContainText(/\/\s*540\b/);
+    await expect(page.locator('main')).toContainText(/540\s*\/\s*540/);
     await expect(page.locator('main')).toContainText(/90\s*\/\s*90\s*days/i);
     await expect(page.locator('main')).toContainText(/Asia\/Kuala_Lumpur/i);
     await expect(page.locator('main')).toContainText(/Ready for \/today/i);
