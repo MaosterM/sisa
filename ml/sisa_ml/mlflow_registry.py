@@ -191,6 +191,10 @@ class SisaMLflowRegistry:
     def load_lgbm_bundle(self, run_id: str) -> LGBMQuantileBundle:
         """Reload P10/P50/P90 LightGBM regressors and category metadata from an MLflow run."""
         mlflow.set_tracking_uri(self.tracking_uri)
+        client = mlflow.tracking.MlflowClient(tracking_uri=self.tracking_uri)
+        artifact_paths = {a.path for a in client.list_artifacts(run_id)}
+        if "bundle_meta.json" not in artifact_paths:
+            raise FileNotFoundError(f"MLflow run '{run_id}' does not contain bundle_meta.json")
         meta_path = Path(
             mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path="bundle_meta.json")
         )
