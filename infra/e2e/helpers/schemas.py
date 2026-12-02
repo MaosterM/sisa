@@ -428,7 +428,7 @@ class OutletLocationModel(CamelCaseModel):
 class OperatingHoursModel(CamelCaseModel):
     openHour: int = Field(ge=0, le=23)
     closeHour: int = Field(ge=0, le=24)
-    is24h: bool
+    is24H: bool
 
 
 class OutletModel(CamelCaseModel):

@@ -258,19 +258,36 @@ def restore_champion_state(
     res = api_client.get_models()
     orig_data = res.json() if res.status_code == 200 else None
     orig_champion_id = orig_data.get("championModelId") if orig_data else None
+    orig_versions_list = orig_data.get("versions", []) if orig_data else []
+    orig_scope = orig_versions_list[0].get("chainId") if orig_versions_list else None
     try:
         yield
     finally:
         if orig_champion_id:
+            if orig_scope == "__global__":
+                # If promote_model cloned __global__ into tenant scope, remove cloned tenant docs
+                # and restore forecast tags so the DB returns cleanly to its pre-test state.
+                mongo_db["model_versions"].delete_many({"chain_id": e2e_config.chain_id})
+                mongo_db["forecasts"].update_many(
+                    {"chain_id": e2e_config.chain_id, "is_active": True},
+                    {"$set": {"model_version_id": orig_champion_id}},
+                )
+                redis_client.set(
+                    f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}",
+                    f"restore_{uuid.uuid4().hex[:8]}",
+                    ex=48 * 3600,
+                )
+                return
+
             cur_res = api_client.get_models()
             if cur_res.status_code == 200 and cur_res.json().get("championModelId") != orig_champion_id:
                 promo_res = api_client.promote_model(orig_champion_id, promoted_by="e2e_restore")
                 if promo_res.status_code not in (200, 201):
                     # If promotion gates reject rolling back to an initial baseline, restore MongoDB state directly.
-                    orig_versions = {v["modelVersionId"]: v for v in orig_data.get("versions", [])}
+                    orig_versions = {v["modelVersionId"]: v for v in orig_versions_list}
                     for mv_id, mv_doc in orig_versions.items():
                         mongo_db["model_versions"].update_one(
-                            {"model_version_id": mv_id},
+                            {"chain_id": mv_doc.get("chainId", e2e_config.chain_id), "model_version_id": mv_id},
                             {
                                 "$set": {
                                     "status": mv_doc["status"],

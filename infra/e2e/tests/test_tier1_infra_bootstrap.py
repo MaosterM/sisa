@@ -597,7 +597,7 @@ def test_t1_f14_01_full_5_slice_compose_end_to_end_smoke(
             "schoolGroup": "B",
             "businessDayCutoffHour": 0,
             "halalStatus": "halal_certified",
-            "operatingHours": {"openHour": 6, "closeHour": 22, "is24h": False},
+            "operatingHours": {"openHour": 6, "closeHour": 22, "is24H": False},
             "stations": ["Pastry Counter"],
             "posProvider": "csv",
         },

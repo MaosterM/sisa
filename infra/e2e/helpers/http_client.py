@@ -264,7 +264,12 @@ class SisaApiClient:
         body: dict[str, Any] | None = None,
     ) -> ApiCallResult:
         payload = body if body is not None else ({"promotedBy": promoted_by} if promoted_by else {})
-        return self.request("POST", f"/v1/models/{model_version_id}/promote", json=payload)
+        return self.request(
+            "POST",
+            f"/v1/models/{model_version_id}/promote",
+            json=payload,
+            timeout=60.0,
+        )
 
     def create_waste_log(self, payload: dict[str, Any]) -> ApiCallResult:
         return self.request("POST", "/v1/waste-logs", json=payload)

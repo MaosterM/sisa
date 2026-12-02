@@ -51,9 +51,12 @@ def _find_or_stage_qualifying_challenger(
         if gates_ok:
             return cand.modelVersionId, None
 
-    # If the best seeded model is already champion, stage a temporary qualifying challenger doc.
+    # If no challenger passes all 5 gates, clone the active scope's LGBM (or champion) doc as a qualifying candidate.
     staged_id = f"lgbm_e2e_cand_{uuid.uuid4().hex[:8]}"
-    orig_doc = mongo_db["model_versions"].find_one({"model_version_id": champ.modelVersionId})
+    lgbm_template = next((v for v in models.versions if v.algorithm == "lgbm_quantile"), champ)
+    orig_doc = mongo_db["model_versions"].find_one(
+        {"chain_id": lgbm_template.chainId, "model_version_id": lgbm_template.modelVersionId}
+    )
     assert orig_doc is not None
     staged_doc = {k: v for k, v in orig_doc.items() if k != "_id"}
     staged_doc.update(
@@ -331,7 +334,12 @@ def test_t1_f09_03_promote_challenger_atomic_swap(
         champions = [v for v in updated.versions if v.status == "champion"]
         assert len(champions) == 1 and champions[0].modelVersionId == cand_id
         assert champions[0].promotedAt is not None
-        assert mongo_db["model_versions"].count_documents({"status": "champion"}) == 1
+        assert (
+            mongo_db["model_versions"].count_documents(
+                {"chain_id": e2e_config.chain_id, "status": "champion"}
+            )
+            == 1
+        )
     finally:
         if staged_id:
             mongo_db["model_versions"].delete_many({"model_version_id": staged_id})
@@ -379,7 +387,11 @@ def test_t1_f09_05_repromote_active_champion_idempotency(
     ds_client = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
     res = ds_client.promote_model(models.championModelId, promoted_by="usr_ds_admin")
     assert res.status_code in (200, 409, 422)
-    assert mongo_db["model_versions"].count_documents({"status": "champion"}) == 1
+    active_scope = models.versions[0].chainId
+    assert (
+        mongo_db["model_versions"].count_documents({"chain_id": active_scope, "status": "champion"})
+        == 1
+    )
 
 
 # =============================================================================
@@ -503,7 +515,7 @@ def test_t1_f10_04_outlets_crud_create_patch_get(
             "schoolGroup": "A",
             "businessDayCutoffHour": 0,
             "halalStatus": "halal_certified",
-            "operatingHours": {"openHour": 6, "closeHour": 22, "is24h": False},
+            "operatingHours": {"openHour": 6, "closeHour": 22, "is24H": False},
             "stations": ["Kopi Bar", "Pastry Counter"],
             "posProvider": "storehub",
         },
