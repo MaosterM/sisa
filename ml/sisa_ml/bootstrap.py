@@ -717,6 +717,58 @@ def _seed_sales_if_needed(db: Any, sales_df: pl.DataFrame, chain_ids: list[str])
     return total_inserted
 
 
+def _load_recent_sales_40d(
+    db: Any,
+    chain_ids: list[str],
+    cutoff_ts: datetime,
+) -> pl.DataFrame | None:
+    """Aggregate net hourly MongoDB sales over the last 40 days when available."""
+    sales_col = db["sales"]
+    if not hasattr(sales_col, "aggregate"):
+        return None
+    lookback_start = cutoff_ts - timedelta(days=40)
+    docs = list(
+        sales_col.aggregate(
+            [
+                {
+                    "$match": {
+                        "meta.chain_id": {"$in": chain_ids},
+                        "ts": {"$gte": lookback_start, "$lt": cutoff_ts},
+                    }
+                },
+                {
+                    "$group": {
+                        "_id": {
+                            "chain_id": "$meta.chain_id",
+                            "outlet_id": "$meta.outlet_id",
+                            "item_id": "$meta.item_id",
+                            "ts": "$ts",
+                        },
+                        "units_sold": {"$sum": "$units_sold"},
+                    }
+                },
+            ]
+        )
+    )
+    if not docs:
+        return None
+    rows = [
+        {
+            "chain_id": str(d["_id"]["chain_id"]),
+            "outlet_id": str(d["_id"]["outlet_id"]),
+            "item_id": str(d["_id"]["item_id"]),
+            "ts": (
+                d["_id"]["ts"].replace(tzinfo=UTC_TZ)
+                if d["_id"]["ts"].tzinfo is None
+                else d["_id"]["ts"].astimezone(UTC_TZ)
+            ),
+            "units_sold": float(d["units_sold"]),
+        }
+        for d in docs
+    ]
+    return pl.DataFrame(rows).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
+
+
 # --- Main Bootstrap Pipeline ---
 def run_bootstrap(
     mongo_uri: str | None = None,
@@ -846,7 +898,13 @@ def run_bootstrap(
         )
 
         # Step 5: Generate 7-day (168h) forecasts & Day-1 prep_tasks for both chains
-        recent_sales_40d = dataset.sales_df.filter(pl.col("ts") >= (cutoff_ts - timedelta(days=40)))
+        recent_sales_40d = (
+            _load_recent_sales_40d(db, chain_ids, cutoff_ts) if sales_inserted == 0 else None
+        )
+        if recent_sales_40d is None:
+            recent_sales_40d = dataset.sales_df.filter(
+                pl.col("ts") >= (cutoff_ts - timedelta(days=40))
+            )
         horizon_features = build_feature_frame(
             sales_df=recent_sales_40d,
             outlets_df=dataset.outlets_df,
