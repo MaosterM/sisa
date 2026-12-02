@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
 from fastapi import UploadFile
 from pymongo.errors import DuplicateKeyError
@@ -343,7 +344,7 @@ async def _best_effort_enqueue_recompute(arq_pool: Any, chain_id: str, min_date_
                 "recompute_chain_features",
                 chain_id,
                 min_date_myt,
-                _job_id=f"recompute:{chain_id}:{min_date_myt}",
+                _job_id=f"recompute:{chain_id}:{min_date_myt}:{uuid4().hex[:8]}",
             )
 
 
