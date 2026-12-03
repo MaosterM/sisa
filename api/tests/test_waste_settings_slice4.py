@@ -184,3 +184,16 @@ async def test_outlets_and_item_patch_newsvendor_reprojection(
     assert neg_patch.status_code == 200
     assert neg_patch.json()["wasteCostCoMyr"] == 0.01
     assert neg_patch.json()["criticalRatio"] == 0.5
+
+    # Malformed lastKey cursor payloads on /v1/items must return 422 INVALID_CURSOR
+    bad_cursors = [
+        encode_cursor({"lastKey": None}),
+        encode_cursor({"lastKey": ["PST-KRP-01"]}),
+        encode_cursor({"lastKey": "abc"}),
+        encode_cursor({"lastKey": [123, "itm_curry_puff"]}),
+        encode_cursor({"unexpected": "shape"}),
+    ]
+    for bad_cursor in bad_cursors:
+        bad_resp = await api_client.get(f"/v1/items?cursor={bad_cursor}", headers=hdrs)
+        assert bad_resp.status_code == 422
+        assert bad_resp.json()["code"] == "INVALID_CURSOR"

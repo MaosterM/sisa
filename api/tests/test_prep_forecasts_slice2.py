@@ -8,6 +8,7 @@ from httpx import AsyncClient
 from tests.conftest import chain_headers
 
 from app.db.redis import fc_ver_key, prep_state_key
+from app.services.forecast_helpers import encode_cursor
 
 
 # --- Slice 2A: Today Prep, Checkoff Overlay & Idempotency Tests ---
@@ -131,6 +132,24 @@ async def test_today_prep_3_tier_fallback_and_forecasts_grid(
     p1_keys = {(r["itemId"], r["hour"]) for r in p1_json["items"]}
     p2_keys = {(r["itemId"], r["hour"]) for r in p2_json["items"]}
     assert p1_keys.isdisjoint(p2_keys)
+
+    # Malformed lastKey cursor payloads on /v1/forecasts/grid must return 422 INVALID_CURSOR
+    bad_cursors = [
+        encode_cursor({"lastKey": None}),
+        encode_cursor({"lastKey": ["out_bangsar_01", "itm_curry_puff"]}),
+        encode_cursor({"lastKey": "abc"}),
+        encode_cursor({"lastKey": ["out_bangsar_01", "itm_curry_puff", today_str, True]}),
+        encode_cursor({"lastKey": ["out_bangsar_01", "itm_curry_puff", today_str, "8"]}),
+        encode_cursor({"lastKey": [123, "itm_curry_puff", today_str, 8]}),
+        encode_cursor({"unexpected": "shape"}),
+    ]
+    for bad_cursor in bad_cursors:
+        bad_resp = await api_client.get(
+            f"/v1/forecasts/grid?outletId=out_bangsar_01&businessDate={today_str}&cursor={bad_cursor}",
+            headers=hdrs,
+        )
+        assert bad_resp.status_code == 422
+        assert bad_resp.json()["code"] == "INVALID_CURSOR"
 
     # Simulate missing today run_date: copy a prior-horizon doc with run_date < today_str
     sample_fc = await db["forecasts"].find_one(

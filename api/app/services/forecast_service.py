@@ -6,7 +6,7 @@ import contextlib
 from datetime import date, datetime
 from typing import Any
 
-from app.core.errors import NotFoundError
+from app.core.errors import NotFoundError, UnprocessableError
 from app.core.time import MYT_TZ, UTC_TZ, today_myt_str
 from app.db.redis import fc_series_key, get_fc_ver, jittered_ttl
 from app.schemas.common import PageInfo, PaginatedResponse
@@ -259,10 +259,25 @@ async def get_forecasts_grid(
     all_rows.sort(key=lambda r: (r.outlet_id, r.item_id, r.target_date, r.hour))
 
     decoded = decode_cursor(cursor)
-    if decoded and "lastKey" in decoded:
-        last_key = tuple(decoded["lastKey"])
+    if decoded is not None:
+        # Guard lastKey shape and element types (str, str, str, int) to prevent 500 on unpack
+        last_key = decoded.get("lastKey")
+        if (
+            not isinstance(last_key, (list, tuple))
+            or len(last_key) != 4
+            or not isinstance(last_key[0], str)
+            or not isinstance(last_key[1], str)
+            or not isinstance(last_key[2], str)
+            or isinstance(last_key[3], bool)
+            or not isinstance(last_key[3], int)
+        ):
+            raise UnprocessableError(detail="Invalid pagination cursor", code="INVALID_CURSOR")
+        last_outlet, last_item, last_date, last_hour = last_key
         all_rows = [
-            r for r in all_rows if (r.outlet_id, r.item_id, r.target_date, r.hour) > last_key
+            r
+            for r in all_rows
+            if (r.outlet_id, r.item_id, r.target_date, r.hour)
+            > (last_outlet, last_item, last_date, last_hour)
         ]
 
     page_items = all_rows[:limit]

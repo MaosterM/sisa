@@ -11,7 +11,7 @@ from uuid import uuid4
 from pymongo.errors import DuplicateKeyError
 
 from app.core.context import validate_safe_identifier
-from app.core.errors import ConflictError, NotFoundError
+from app.core.errors import ConflictError, NotFoundError, UnprocessableError
 from app.core.time import now_utc, to_myt_iso, today_myt_str
 from app.db.mongo import round_half_up_float, to_decimal128
 from app.db.redis import bump_fc_ver, items_cache_key, jittered_ttl, settings_ver_key
@@ -269,8 +269,16 @@ async def list_items(
     items = [_doc_to_menu_item(d) for d in docs]
 
     decoded = decode_cursor(cursor)
-    if decoded and "lastKey" in decoded:
-        last_sku, last_id = tuple(decoded["lastKey"])
+    if decoded is not None:
+        # Guard lastKey shape and element types to prevent 500 ValueError/TypeError on unpack
+        last_key = decoded.get("lastKey")
+        if (
+            not isinstance(last_key, (list, tuple))
+            or len(last_key) != 2
+            or not all(isinstance(part, str) for part in last_key)
+        ):
+            raise UnprocessableError(detail="Invalid pagination cursor", code="INVALID_CURSOR")
+        last_sku, last_id = last_key
         items = [it for it in items if (it.sku_code, it.item_id) > (last_sku, last_id)]
 
     page_items = items[:limit]
