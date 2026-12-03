@@ -255,12 +255,30 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     await expect(page.locator('main')).toContainText(/bad date|invalid|skipped|malformed/i);
 
     // 2. Short 7-day history -> < 90-day coverage notice
+    const short7dIngest = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().includes('/v1/ingest/csv'),
+    );
     await fileInput.setInputFiles(buildWarningShort7dCsv());
+    const short7dRes = await short7dIngest;
+    expect(short7dRes.status()).toBeLessThan(300);
+    const short7dReport = (await short7dRes.json()) as { dateSpanDays: number };
+    expect(short7dReport.dateSpanDays).toBe(7);
     await expect(page.locator('main')).toContainText(/7\s*\/\s*90\s*days/i);
     await expect(page.locator('main')).toContainText(/< 90-day/i);
 
     // 3. Empty 0-byte CSV -> blocking error & completion disabled
+    const emptyIngest = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().includes('/v1/ingest/csv'),
+    );
     await fileInput.setInputFiles(buildMalformedEmptyCsv());
+    const emptyRes = await emptyIngest;
+    expect(emptyRes.status()).toBeLessThan(300);
+    const emptyReport = (await emptyRes.json()) as {
+      errors: string[];
+      isReadyToComplete: boolean;
+    };
+    expect(emptyReport.errors.length).toBeGreaterThan(0);
+    expect(emptyReport.isReadyToComplete).toBe(false);
     await expect(page.getByRole('alert')).toContainText(/empty|no data rows/i);
     await expect(page.getByTestId('complete-onboarding-btn')).toBeDisabled();
   });

@@ -254,19 +254,18 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
       await toggleBtn.click();
       await expect(toggleBtn).toHaveAttribute('aria-pressed', initialPressed ? 'false' : 'true');
 
-      // Either automatic retry succeeded or Pending Sync queued for Sync Now
-      const pendingBadge = page.getByText(/Pending Sync/i);
-      if ((await pendingBadge.count()) > 0) {
-        const retryOk = page.waitForResponse(
-          (res) =>
-            res.request().method() === 'PATCH' &&
-            res.url().includes(`/v1/prep/tasks/${targetTaskId}`) &&
-            res.status() >= 200 &&
-            res.status() < 300,
-        );
-        await page.getByRole('button', { name: /Sync Now/i }).click();
-        await retryOk;
-      }
+      // First PATCH aborted -> wait explicitly for Pending Sync (1) before clicking Sync Now
+      await expect(page.getByText(/Pending Sync \(1\)/i)).toBeVisible();
+      const retryOk = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'PATCH' &&
+          res.url().includes(`/v1/prep/tasks/${targetTaskId}`) &&
+          res.status() >= 200 &&
+          res.status() < 300,
+      );
+      await page.getByRole('button', { name: /Sync Now/i }).click();
+      await retryOk;
+      expect(patchAttempts).toBeGreaterThanOrEqual(2);
 
       // Verify clean server state after storage clear & reload with no duplicate task cards
       await clearLocalStorageOnly(page);
@@ -336,6 +335,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     await page.goto('/waste', { waitUntil: 'networkidle' });
 
     const beforeSummary = await getWasteSummary(page);
+    const beforeUiCount = Number((await page.getByTestId('waste-entry-count').innerText()).trim());
     const beforeUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
     const beforeUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
 
@@ -359,7 +359,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     expect(postRes.data.myrLoss).toBeGreaterThan(0);
     expect(postRes.data.kg).toBeGreaterThan(0);
 
-    // Verify authoritative MongoDB summary deltas (immune to GET /v1/waste-logs limit=50 pagination)
+    // Verify authoritative MongoDB summary deltas (immune to GET /v1/waste-logs limit=200 pagination)
     const afterSummary = await getWasteSummary(page);
     expect(afterSummary.entryCount).toBe(beforeSummary.entryCount + 1);
     expect(afterSummary.totalMyrLoss).toBeCloseTo(
@@ -368,15 +368,35 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     );
     expect(afterSummary.totalKg).toBeCloseTo(beforeSummary.totalKg + postRes.data.kg, 2);
 
-    // Reload /waste and assert fresh API data appears (never cached by SW)
+    // Reload /waste and assert fresh API data appears live (never cached by SW)
+    const liveWasteLogsPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        res.url().includes('/v1/waste-logs') &&
+        !res.url().includes('/summary') &&
+        res.status() === 200,
+    );
     await page.reload({ waitUntil: 'networkidle' });
-    await expect(page.locator('main')).toContainText(uniqueNote);
+    const liveWasteLogsRes = await liveWasteLogsPromise;
+    const liveWastePayload = (await liveWasteLogsRes.json()) as {
+      items?: Array<{ wasteLogId?: string; notes?: string | null }>;
+    };
+    const matchedEntry = (liveWastePayload.items ?? []).find(
+      (entry) =>
+        (postRes.data.wasteLogId && entry.wasteLogId === postRes.data.wasteLogId) ||
+        entry.notes === uniqueNote,
+    );
+    expect(matchedEntry).toBeTruthy();
+
+    const afterUiCount = Number((await page.getByTestId('waste-entry-count').innerText()).trim());
     const afterUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
     const afterUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
-    if (beforeSummary.entryCount < 50 || Math.abs(afterUiMyr - afterSummary.totalMyrLoss) < 0.02) {
+    if (beforeUiCount < 200) {
+      expect(afterUiCount).toBe(beforeUiCount + 1);
       expect(afterUiMyr).toBeCloseTo(beforeUiMyr + postRes.data.myrLoss, 2);
       expect(afterUiKg).toBeCloseTo(beforeUiKg + postRes.data.kg, 2);
     } else {
+      expect(afterUiCount).toBe(200);
       expect(afterUiMyr).toBeGreaterThan(0);
       expect(afterUiKg).toBeGreaterThan(0);
     }
@@ -384,11 +404,13 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     // Confirm /today HTML navigation still works offline via SW
     await page.route('**/v1/**', (route) => route.abort('internetdisconnected'));
     await context.setOffline(true);
-    await page.goto('/today', { waitUntil: 'domcontentloaded' });
-    await expect(page.getByRole('heading', { level: 1, name: /Today's Kitchen Prep List/i })).toBeVisible();
-
-    await context.setOffline(false);
-    await page.unroute('**/v1/**');
+    try {
+      await page.goto('/today', { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1, name: /Today's Kitchen Prep List/i })).toBeVisible();
+    } finally {
+      await context.setOffline(false);
+      await page.unroute('**/v1/**').catch(() => undefined);
+    }
   });
 
   // L-T2-05: Public routes / and /how-it-works render cleanly offline after first online visit
@@ -406,16 +428,17 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
 
     await page.route('**/v1/**', (route) => route.abort('internetdisconnected'));
     await context.setOffline(true);
+    try {
+      await page.goto('/', { waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('quantile-fan-chart-svg')).toBeVisible();
 
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
-    await expect(page.getByTestId('quantile-fan-chart-svg')).toBeVisible();
-
-    await page.goto('/how-it-works', { waitUntil: 'domcontentloaded' });
-    await expect(page.locator('main')).toContainText(/WAPE/i);
-    await expect(page.locator('main')).toContainText(/SeasonalNaive/i);
-
-    await context.setOffline(false);
-    await page.unroute('**/v1/**');
+      await page.goto('/how-it-works', { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('main')).toContainText(/WAPE/i);
+      await expect(page.locator('main')).toContainText(/SeasonalNaive/i);
+    } finally {
+      await context.setOffline(false);
+      await page.unroute('**/v1/**').catch(() => undefined);
+    }
   });
 
   // L-T2-11: Role switch propagates fresh caller headers and __proto__ outletId guards never crash /today or /forecasts
