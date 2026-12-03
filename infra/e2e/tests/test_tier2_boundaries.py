@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -261,16 +262,27 @@ def test_t2_f02_02_zero_sales_window_non_negative_forecasts(
     assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id}) == 14 * 3
     assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id, "units_sold": {"$ne": 0}}) == 0
 
-    fc = scoped.get_forecasts("out_e2e_01", "itm_curry_puff", start_date=today_myt, days=1)
-    assert fc.status_code in (200, 404), fc.response.text
-    if fc.status_code == 200:
-        series = ForecastSeriesResponseModel.model_validate(fc.json())
-        assert len(series.points) == 24
-        for pt in series.points:
-            assert math.isfinite(pt.p10) and math.isfinite(pt.p50) and math.isfinite(pt.p90)
-            assert 0.0 <= pt.p10 <= pt.p50 <= pt.p90
-    else:
-        ErrorEnvelopeModel.model_validate(fc.json())
+    # Poll until async ARQ feature recompute populates the 24-hour forecast series.
+    deadline = time.monotonic() + 20.0
+    series: ForecastSeriesResponseModel | None = None
+    while True:
+        fc = scoped.get_forecasts("out_e2e_01", "itm_curry_puff", start_date=today_myt, days=1)
+        assert fc.status_code == 200, fc.response.text
+        candidate = ForecastSeriesResponseModel.model_validate(fc.json())
+        if len(candidate.points) == 24:
+            series = candidate
+            break
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"Timed out waiting 20s for 24 forecast points on {chain_id}; "
+                f"got {len(candidate.points)}",
+            )
+        time.sleep(0.25)
+
+    assert series is not None
+    for pt in series.points:
+        assert math.isfinite(pt.p10) and math.isfinite(pt.p50) and math.isfinite(pt.p90)
+        assert 0.0 <= pt.p10 <= pt.p50 <= pt.p90
 
 
 @pytest.mark.tier2
@@ -354,11 +366,38 @@ def test_t2_f03_01_no_negative_units_sold_in_seeded_sales(
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
 ) -> None:
-    """T2-F03-01: Seeded chn_kopi_kawan sales contain zero negative units_sold."""
+    """T2-F03-01: Seeded/non-adjustment sales and net hourly buckets contain zero negative units_sold."""
+    # Check raw non-adjustment sales rows so CSV delta adjustments do not masquerade as negative sales.
     neg_count = mongo_db["sales"].count_documents(
-        {"meta.chain_id": e2e_config.chain_id, "units_sold": {"$lt": 0}},
+        {
+            "meta.chain_id": e2e_config.chain_id,
+            "event_type": {"$ne": "csv_adjustment"},
+            "units_sold": {"$lt": 0},
+        },
     )
     assert neg_count == 0
+
+    # Verify net hourly sales buckets (sale + csv_adjustment) never go negative.
+    neg_buckets = list(
+        mongo_db["sales"].aggregate(
+            [
+                {"$match": {"meta.chain_id": e2e_config.chain_id}},
+                {
+                    "$group": {
+                        "_id": {
+                            "outlet_id": "$meta.outlet_id",
+                            "item_id": "$meta.item_id",
+                            "ts": "$ts",
+                        },
+                        "net_units": {"$sum": "$units_sold"},
+                    },
+                },
+                {"$match": {"net_units": {"$lt": 0}}},
+                {"$limit": 5},
+            ],
+        ),
+    )
+    assert neg_buckets == [], f"Found negative net hourly sales buckets: {neg_buckets}"
 
 
 @pytest.mark.tier2
@@ -376,6 +415,7 @@ def test_t2_f03_02_closed_hours_low_impact_on_daytime_means(
                         "meta.chain_id": e2e_config.chain_id,
                         "meta.outlet_id": "out_bangsar_01",
                         "meta.item_id": "itm_curry_puff",
+                        "event_type": {"$ne": "csv_adjustment"},
                     },
                 },
                 {"$group": {"_id": "$hour_myt", "avg_u": {"$avg": "$units_sold"}}},
@@ -450,16 +490,25 @@ def test_t2_f04_01_promotion_gate_fail_wape_regression(
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     champ = next(v for v in models.versions if v.modelVersionId == models.championModelId)
     bad_id = f"bad_wape_{uuid.uuid4().hex[:8]}"
-    orig = mongo_db["model_versions"].find_one({"model_version_id": champ.modelVersionId})
+    orig = mongo_db["model_versions"].find_one(
+        {"chain_id": champ.chainId, "model_version_id": champ.modelVersionId},
+    )
     assert orig is not None
     bad_doc = {k: v for k, v in orig.items() if k != "_id"}
     bad_doc.update(
         {
             "model_version_id": bad_id,
+            "algorithm": "lgbm_quantile",
             "status": "challenger",
             "wape": round(champ.wape + 0.08, 4),
             "pinball_loss": round(champ.pinballLoss * 0.90, 4),
             "bias": 0.005,
+            "metrics_detail": {
+                "pinball_p10": round(champ.metricsDetail.pinballP10 * 0.90, 4),
+                "pinball_p50": round(champ.metricsDetail.pinballP50 * 0.90, 4),
+                "pinball_p90": round(champ.metricsDetail.pinballP90 * 0.90, 4),
+                "coverage_80": 0.80,
+            },
         },
     )
     mongo_db["model_versions"].insert_one(bad_doc)
@@ -483,7 +532,9 @@ def test_t2_f04_02_promotion_gate_fail_insufficient_pinball_gain(
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     champ = next(v for v in models.versions if v.modelVersionId == models.championModelId)
     bad_id = f"bad_pb_{uuid.uuid4().hex[:8]}"
-    orig = mongo_db["model_versions"].find_one({"model_version_id": champ.modelVersionId})
+    orig = mongo_db["model_versions"].find_one(
+        {"chain_id": champ.chainId, "model_version_id": champ.modelVersionId},
+    )
     assert orig is not None
     bad_doc = {k: v for k, v in orig.items() if k != "_id"}
     bad_doc.update(
@@ -515,7 +566,9 @@ def test_t2_f04_03_promotion_gate_fail_bias_and_coverage_bounds(
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     champ = next(v for v in models.versions if v.modelVersionId == models.championModelId)
     bad_id = f"bad_cov_{uuid.uuid4().hex[:8]}"
-    orig = mongo_db["model_versions"].find_one({"model_version_id": champ.modelVersionId})
+    orig = mongo_db["model_versions"].find_one(
+        {"chain_id": champ.chainId, "model_version_id": champ.modelVersionId},
+    )
     assert orig is not None
     bad_doc = {k: v for k, v in orig.items() if k != "_id"}
     bad_doc.update(
@@ -647,7 +700,15 @@ def test_t2_f05_04_batch_rounding_threshold_05_vs_positive(
     active_qtys = [pt.recommendedPrepQty for pt in series.points if pt.p50 >= 2.0]
     if closed_qtys:
         assert all(q == 0 for q in closed_qtys)
-    assert all(q >= 12 and q % 12 == 0 for q in active_qtys)
+    # Respect itm_egg_tart's 3h FIFO carry-over zeros at 20:00-21:00 while enforcing batch=12 multiples.
+    assert all(
+        pt.recommendedPrepQty == 0
+        or (pt.recommendedPrepQty >= 12 and pt.recommendedPrepQty % 12 == 0)
+        for pt in series.points
+    )
+    positive_qtys = [pt.recommendedPrepQty for pt in series.points if pt.recommendedPrepQty > 0]
+    assert len(positive_qtys) > 0 and all(q >= 12 and q % 12 == 0 for q in positive_qtys)
+    assert any(q >= 12 for q in active_qtys)
 
 
 @pytest.mark.tier2
@@ -1152,13 +1213,17 @@ def test_t2_f09_01_concurrent_promotion_race_single_champion(
     """T2-F09-01: Two simultaneous promote calls produce zero 500s and preserve 1 champion."""
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     champ = next(v for v in models.versions if v.modelVersionId == models.championModelId)
+    tmpl = next((v for v in models.versions if v.algorithm == "lgbm_quantile"), champ)
     cand_id = f"race_cand_{uuid.uuid4().hex[:8]}"
-    orig = mongo_db["model_versions"].find_one({"model_version_id": champ.modelVersionId})
+    orig = mongo_db["model_versions"].find_one(
+        {"chain_id": tmpl.chainId, "model_version_id": tmpl.modelVersionId},
+    )
     assert orig is not None
     doc = {k: v for k, v in orig.items() if k != "_id"}
     doc.update(
         {
             "model_version_id": cand_id,
+            "algorithm": "lgbm_quantile",
             "status": "challenger",
             "wape": round(max(0.01, champ.wape * 0.90), 4),
             "pinball_loss": round(max(0.01, champ.pinballLoss * 0.90), 4),
@@ -1181,7 +1246,12 @@ def test_t2_f09_01_concurrent_promotion_race_single_champion(
         with ThreadPoolExecutor(max_workers=2) as pool:
             codes = list(pool.map(lambda _: _promote(), range(2)))
         assert all(c < 500 for c in codes), f"Concurrent promote returned 5xx: {codes}"
-        assert mongo_db["model_versions"].count_documents({"status": "champion"}) == 1
+        assert (
+            mongo_db["model_versions"].count_documents(
+                {"chain_id": e2e_config.chain_id, "status": "champion"},
+            )
+            == 1
+        )
     finally:
         mongo_db["model_versions"].delete_many({"model_version_id": cand_id})
 
@@ -1198,14 +1268,18 @@ def test_t2_f09_02_prior_champion_transitions_to_archived(
     before = ModelListResponseModel.model_validate(api_client.get_models().json())
     old_champ_id = before.championModelId
     champ = next(v for v in before.versions if v.modelVersionId == old_champ_id)
+    tmpl = next((v for v in before.versions if v.algorithm == "lgbm_quantile"), champ)
 
     cand_id = f"arch_cand_{uuid.uuid4().hex[:8]}"
-    orig = mongo_db["model_versions"].find_one({"model_version_id": old_champ_id})
+    orig = mongo_db["model_versions"].find_one(
+        {"chain_id": tmpl.chainId, "model_version_id": tmpl.modelVersionId},
+    )
     assert orig is not None
     doc = {k: v for k, v in orig.items() if k != "_id"}
     doc.update(
         {
             "model_version_id": cand_id,
+            "algorithm": "lgbm_quantile",
             "status": "challenger",
             "wape": round(max(0.01, champ.wape * 0.91), 4),
             "pinball_loss": round(max(0.01, champ.pinballLoss * 0.91), 4),
@@ -1235,6 +1309,7 @@ def test_t2_f09_02_prior_champion_transitions_to_archived(
 def test_t2_f09_03_promote_empty_body_handled_cleanly(
     api_client: SisaApiClient,
     e2e_config: E2EConfig,
+    restore_champion_state: None,
 ) -> None:
     """T2-F09-03: Empty JSON body {} on promote defaults or returns 4xx cleanly without 500."""
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
@@ -1274,13 +1349,17 @@ def test_t2_f09_05_promotion_bumps_redis_fc_ver(
 
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     champ = next(v for v in models.versions if v.modelVersionId == models.championModelId)
+    tmpl = next((v for v in models.versions if v.algorithm == "lgbm_quantile"), champ)
     cand_id = f"ver_cand_{uuid.uuid4().hex[:8]}"
-    orig = mongo_db["model_versions"].find_one({"model_version_id": champ.modelVersionId})
+    orig = mongo_db["model_versions"].find_one(
+        {"chain_id": tmpl.chainId, "model_version_id": tmpl.modelVersionId},
+    )
     assert orig is not None
     doc = {k: v for k, v in orig.items() if k != "_id"}
     doc.update(
         {
             "model_version_id": cand_id,
+            "algorithm": "lgbm_quantile",
             "status": "challenger",
             "wape": round(max(0.01, champ.wape * 0.90), 4),
             "pinball_loss": round(max(0.01, champ.pinballLoss * 0.90), 4),
@@ -1383,10 +1462,38 @@ def test_t2_f10_03_waste_log_ignores_tampered_client_myr_loss(
 
 @pytest.mark.tier2
 @pytest.mark.waste
-def test_t2_f10_04_waste_logs_limit_over_200_and_empty_outlet(api_client: SisaApiClient) -> None:
-    """T2-F10-04: limit=500 returns 422; nonexistent outletId returns 200 with empty items[]."""
+def test_t2_f10_04_waste_logs_limit_over_200_and_empty_outlet(
+    api_client: SisaApiClient,
+    cleanup_created_outlets: Any,
+) -> None:
+    """T2-F10-04: limit=500 returns 422; nonexistent outlet returns 404; empty outlet returns []."""
     assert api_client.get_waste_logs(limit=500).status_code == 422
-    empty_res = api_client.get_waste_logs(outlet_id="out_does_not_exist_999", limit=20)
+
+    # Nonexistent outletId must fail closed with 404 OUTLET_NOT_FOUND
+    missing_res = api_client.get_waste_logs(outlet_id="out_does_not_exist_999", limit=20)
+    assert missing_res.status_code == 404
+    ErrorEnvelopeModel.model_validate(missing_res.json())
+
+    # Valid newly-created empty outlet returns 200 with items == []
+    empty_oid = f"out_e2e_empty_{uuid.uuid4().hex[:6]}"
+    cleanup_created_outlets(empty_oid)
+    create_res = api_client.create_outlet(
+        {
+            "outletId": empty_oid,
+            "code": f"EM-{empty_oid[-3:].upper()}",
+            "name": "Empty Waste Outlet",
+            "state": "WPKL",
+            "weekendPattern": "SAT_SUN",
+            "schoolGroup": "B",
+            "businessDayCutoffHour": 0,
+            "halalStatus": "halal_certified",
+            "operatingHours": {"openHour": 6, "closeHour": 22, "is24h": False},
+            "stations": ["Kopi Bar"],
+            "posProvider": "storehub",
+        },
+    )
+    assert create_res.status_code in (200, 201), create_res.response.text
+    empty_res = api_client.get_waste_logs(outlet_id=empty_oid, limit=20)
     assert empty_res.status_code == 200
     assert WasteLogPageModel.model_validate(empty_res.json()).items == []
 
@@ -1533,13 +1640,44 @@ def test_t2_f13_03_blank_and_duplicate_csv_header_edge_cases(
     _clone_chain_catalog(mongo_db, e2e_config.chain_id, chain_id)
     scoped = api_client.with_context(chain_id=chain_id, role="hq_ops")
 
-    for mode in ("blank", "duplicate"):
-        csv_text = build_blank_or_duplicate_header_csv(mode=mode)
-        res = scoped.ingest_csv(csv_text, filename=f"{mode}_hdr.csv")
-        assert res.status_code in (200, 201, 400, 422), f"Unexpected {res.status_code}: {res.response.text}"
-        if res.status_code in (200, 201):
-            rep = DataQualityReportModel.model_validate(res.json())
-            assert rep.isReadyToComplete is False or rep.invalidRows > 0
+    blank_csv = build_blank_or_duplicate_header_csv(mode="blank")
+    blank_res = scoped.ingest_csv(blank_csv, filename="blank_hdr.csv")
+    assert blank_res.status_code in (200, 201, 400, 422), (
+        f"Unexpected {blank_res.status_code}: {blank_res.response.text}"
+    )
+    if blank_res.status_code in (200, 201):
+        blank_rep = DataQualityReportModel.model_validate(blank_res.json())
+        assert blank_rep.isReadyToComplete is False or blank_rep.invalidRows > 0
+
+    # Auto-mapping disambiguates duplicate raw header ('price' -> 'price (2)') cleanly.
+    dup_csv = build_blank_or_duplicate_header_csv(mode="duplicate")
+    dup_res = scoped.ingest_csv(dup_csv, filename="duplicate_hdr.csv")
+    assert dup_res.status_code in (200, 201), (
+        f"Unexpected {dup_res.status_code}: {dup_res.response.text}"
+    )
+    dup_rep = DataQualityReportModel.model_validate(dup_res.json())
+    assert dup_rep.totalRows == 1
+    assert dup_rep.validRows == 1
+    assert dup_rep.isReadyToComplete is True
+
+    # Explicit duplicate column_mapping (two Sisa fields mapped to 'price') must block completion.
+    dup_map_res = scoped.ingest_csv(
+        dup_csv,
+        filename="duplicate_map.csv",
+        column_mapping={
+            "timestamp": "timestamp",
+            "outlet": "outlet",
+            "sku": "sku",
+            "units_sold": "price",
+            "price": "price",
+        },
+    )
+    assert dup_map_res.status_code in (200, 201, 400, 422), (
+        f"Unexpected {dup_map_res.status_code}: {dup_map_res.response.text}"
+    )
+    if dup_map_res.status_code in (200, 201):
+        dup_map_rep = DataQualityReportModel.model_validate(dup_map_res.json())
+        assert dup_map_rep.isReadyToComplete is False
 
 
 @pytest.mark.tier2

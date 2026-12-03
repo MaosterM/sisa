@@ -65,10 +65,11 @@ class HealthzResponseModel(CamelCaseModel):
 
 
 class ErrorEnvelopeModel(CamelCaseModel):
-    """Standard FastAPI error envelope { detail, code }."""
+    """Standard FastAPI error envelope { detail, code, optional failedGates }."""
 
     detail: str
     code: str
+    failedGates: list[dict[str, Any]] | None = None
 
 
 # --- Ingestion Contracts (Slice 1) ---
