@@ -55,14 +55,17 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       unmappedSkus: string[];
     };
     expect(report.totalRows).toBe(540);
-    expect(report.validRows + report.duplicateRows).toBe(540);
+    // validRows and duplicateRows are counted independently by ingest_service
+    expect(report.validRows).toBe(540);
+    expect(report.duplicateRows).toBeGreaterThanOrEqual(0);
+    expect(report.duplicateRows).toBeLessThanOrEqual(540);
     expect(report.invalidRows).toBe(0);
     expect(report.dateSpanDays).toBe(90);
     expect(report.unmappedSkus).toEqual([]);
 
     await expect(page.getByRole('combobox', { name: 'Map timestamp column' })).toContainText('date_myt');
     await expect(page.getByRole('combobox', { name: 'Map outlet column' })).toContainText('branch_name');
-    await expect(page.locator('main')).toContainText(/\/\s*540\b/);
+    await expect(page.locator('main')).toContainText(/540\s*\/\s*540/);
 
     const completeBtn = page.getByTestId('complete-onboarding-btn');
     await expect(completeBtn).toBeEnabled();
@@ -81,7 +84,17 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       expect((await patchPromise).status()).toBeLessThan(300);
 
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      // Await the live SS2 series fetch so synchronous initialData does not race grid/chart assertions
+      const ss2FcPromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/forecasts') &&
+          !res.url().includes('/grid') &&
+          res.url().includes('outletId=out_ss2_05') &&
+          res.status() === 200,
+      );
       await selectRadixOption(page, 'Select Forecast Outlet', /SS2 Kopitiam/i);
+      await ss2FcPromise;
       await page.getByRole('tab', { name: '7d (168)' }).click();
       await assertVisxFanChart(page, { requireLastWeekLabel: true });
       await assertTanStackGridCapabilities(page, { expectVirtualSubsetMinTotal: 168 });
@@ -119,7 +132,17 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       expect(todayQ % 5, `Expected Q* (${todayQ}) rounded to batchSize=5`).toBe(0);
 
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      // Await the 24h series response before reading forecast-peak-q
+      const fc1dPromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/forecasts') &&
+          !res.url().includes('/grid') &&
+          res.url().includes('days=1') &&
+          res.status() === 200,
+      );
       await page.getByRole('tab', { name: '24h (24)' }).click();
+      await fc1dPromise;
       const peakQ = Number.parseInt(await page.getByTestId('forecast-peak-q').innerText(), 10);
       expect(peakQ % 5).toBe(0);
     } finally {
@@ -199,10 +222,25 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
           res.url().includes('/v1/waste-logs') &&
           !res.url().includes('/summary'),
       );
+      // Wait for post-mutation query invalidation refetches so navigating away never aborts them
+      const firstSummaryRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/waste-logs/summary') &&
+          res.status() === 200,
+      );
+      const firstListRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/waste-logs') &&
+          !res.url().includes('/summary') &&
+          res.status() === 200,
+      );
       await page.getByRole('button', { name: 'Curry Puff (Karipap)' }).click();
       await page.getByLabel('Waste quantity units').fill('5');
       await page.getByTestId('submit-waste-btn').click();
       const firstEntry = (await (await firstPost).json()) as { myrLoss: number };
+      await Promise.all([firstSummaryRefresh, firstListRefresh]);
 
       // Double unitCostMyr in /settings and verify subsequent waste log reflects updated Co
       const newCost = Number(((baselineItem?.unitCostMyr ?? 1.1) + 1.0).toFixed(2));
@@ -214,8 +252,15 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       const patchPromise = page.waitForResponse(
         (res) => res.request().method() === 'PATCH' && res.url().includes('/v1/items/itm_curry_puff'),
       );
+      const itemsRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/items') &&
+          res.status() === 200,
+      );
       await page.getByTestId('save-economics-btn').click();
       expect((await patchPromise).status()).toBe(200);
+      await itemsRefresh;
 
       await clearLocalStorageOnly(page);
       await page.goto('/waste', { waitUntil: 'networkidle' });
@@ -229,10 +274,24 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
           !res.url().includes('/summary') &&
           res.status() === 201,
       );
+      const secondSummaryRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/waste-logs/summary') &&
+          res.status() === 200,
+      );
+      const secondListRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/waste-logs') &&
+          !res.url().includes('/summary') &&
+          res.status() === 200,
+      );
       await page.getByRole('button', { name: 'Curry Puff (Karipap)' }).click();
       await page.getByLabel('Waste quantity units').fill('5');
       await page.getByTestId('submit-waste-btn').click();
       const secondEntry = (await (await secondPost).json()) as { myrLoss: number; kg: number };
+      await Promise.all([secondSummaryRefresh, secondListRefresh]);
       expect(secondEntry.myrLoss).toBeGreaterThan(firstEntry.myrLoss);
       expect(secondEntry.kg).toBeGreaterThan(0);
 
