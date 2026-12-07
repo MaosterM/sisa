@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import polars as pl
 from pymongo import UpdateOne
 
 from sisa_features.calendar import UTC_TZ
 from sisa_ml.bootstrap import (
     _persist_models_with_promotion_order,
+    _seed_sales_if_needed,
     run_bootstrap,
 )
 
@@ -325,3 +327,83 @@ def test_negative_promotion_keeps_seasonal_naive_champion() -> None:
     assert sn is not None and sn["status"] == "champion"
     assert lgbm is not None and lgbm["status"] == "challenger"
     assert lgbm["promoted_at"] is None
+
+
+def test_seed_sales_tops_up_stale_days_without_duplicating_live_uploads() -> None:
+    """Verify _seed_sales_if_needed fills date gaps after max seed ts and skips existing keys."""
+
+    class _GapSalesCollection(_InMemoryCollection):
+        def find(
+            self, query: dict[str, Any] | None = None, projection: dict[str, int] | None = None
+        ) -> list[dict[str, Any]]:
+            _ = projection
+            q = query or {}
+            res = []
+            for d in self.docs:
+                ok = True
+                for k, expected in q.items():
+                    actual = self._get_nested(d, k)
+                    if isinstance(expected, dict) and "$gt" in expected:
+                        if not (isinstance(actual, datetime) and actual > expected["$gt"]):
+                            ok = False
+                            break
+                    elif actual != expected:
+                        ok = False
+                        break
+                if ok:
+                    res.append(d)
+            return res
+
+        def aggregate(self, pipeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            _ = pipeline
+            seed_ts = [
+                d["ts"]
+                for d in self.docs
+                if str(d.get("pos_tx_id", "")).startswith("seed_")
+                and self._get_nested(d, "meta.chain_id") == "chn_test"
+            ]
+            return [{"_id": None, "max_ts": max(seed_ts)}] if seed_ts else []
+
+    db = _InMemoryMongoDB()
+    db._collections["sales"] = _GapSalesCollection("sales")
+
+    t0 = datetime(2026, 11, 30, 10, 0, tzinfo=UTC_TZ)
+    t1 = t0 + timedelta(days=1)
+    t2 = t0 + timedelta(days=2)
+    db["sales"].docs.extend(
+        [
+            {
+                "ts": t0,
+                "meta": {"chain_id": "chn_test", "outlet_id": "out_1", "item_id": "itm_1"},
+                "pos_tx_id": "seed_out_1_itm_1_20261130T10",
+                "units_sold": 5,
+            },
+            {
+                "ts": t1,
+                "meta": {"chain_id": "chn_test", "outlet_id": "out_1", "item_id": "itm_1"},
+                "pos_tx_id": "csv_live_upload_1",
+                "units_sold": 12,
+            },
+        ]
+    )
+
+    sales_df = pl.DataFrame(
+        {
+            "chain_id": ["chn_test", "chn_test", "chn_test"],
+            "outlet_id": ["out_1", "out_1", "out_1"],
+            "item_id": ["itm_1", "itm_1", "itm_1"],
+            "ts": [t0, t1, t2],
+            "business_date": ["2026-11-30", "2026-12-01", "2026-12-02"],
+            "hour_myt": [18, 18, 18],
+            "units_sold": [5, 7, 9],
+            "gross_revenue_myr": [25.0, 35.0, 45.0],
+        }
+    ).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
+
+    inserted, had_existing = _seed_sales_if_needed(db, sales_df, ["chn_test"])
+    assert had_existing is True
+    assert inserted == 1  # Only t2 inserted; t0 already seeded and t1 already uploaded via CSV
+    t1_docs = [d for d in db["sales"].docs if d["ts"] == t1]
+    assert len(t1_docs) == 1 and t1_docs[0]["pos_tx_id"] == "csv_live_upload_1"
+    t2_docs = [d for d in db["sales"].docs if d["ts"] == t2]
+    assert len(t2_docs) == 1 and t2_docs[0]["units_sold"] == 9

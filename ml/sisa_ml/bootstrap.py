@@ -625,34 +625,79 @@ def _item_to_camel(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _seed_sales_if_needed(db: Any, sales_df: pl.DataFrame, chain_ids: list[str]) -> int:
-    """Insert 730-day synthetic sales per chain idempotently in 10,000-doc batches."""
+def _to_utc_dt(val: datetime) -> datetime:
+    """Normalize naive or tz-aware datetime to UTC."""
+    return val.replace(tzinfo=UTC_TZ) if val.tzinfo is None else val.astimezone(UTC_TZ)
+
+
+def _seed_sales_if_needed(
+    db: Any, sales_df: pl.DataFrame, chain_ids: list[str]
+) -> tuple[int, bool]:
+    """Insert 730-day synthetic sales and top up stale date gaps idempotently."""
     total_inserted = 0
+    had_existing_sales = False
     ingested_at = datetime.now(UTC_TZ)
+    sales_col = db["sales"]
 
     for chain_id in chain_ids:
-        existing_sales = db["sales"].count_documents({"meta.chain_id": chain_id}, limit=1)
+        existing_sales = sales_col.count_documents({"meta.chain_id": chain_id}, limit=1)
         marker = db["job_runs"].find_one({"chain_id": chain_id, "business_date": "bootstrap_seed"})
-        if existing_sales > 0 and marker is not None:
-            continue
-        if existing_sales > 0:
-            db["job_runs"].update_one(
-                {"chain_id": chain_id, "business_date": "bootstrap_seed"},
-                {
-                    "$set": {
-                        "chain_id": chain_id,
-                        "business_date": "bootstrap_seed",
-                        "status": "completed",
-                        "finished_at": ingested_at,
-                    }
-                },
-                upsert=True,
-            )
-            continue
-
         sub = sales_df.filter(pl.col("chain_id") == chain_id).with_columns(
             pl.col("ts").dt.strftime("%Y%m%dT%H").alias("_ts_tag")
         )
+        existing_keys: set[tuple[str, str, datetime]] = set()
+
+        if existing_sales > 0:
+            had_existing_sales = True
+            if marker is None:
+                db["job_runs"].update_one(
+                    {"chain_id": chain_id, "business_date": "bootstrap_seed"},
+                    {
+                        "$set": {
+                            "chain_id": chain_id,
+                            "business_date": "bootstrap_seed",
+                            "status": "completed",
+                            "finished_at": ingested_at,
+                        }
+                    },
+                    upsert=True,
+                )
+            if not hasattr(sales_col, "aggregate"):
+                continue
+
+            # Detect stale seeded history when container volume spans a later wall-clock date
+            max_seed_rows = list(
+                sales_col.aggregate(
+                    [
+                        {"$match": {"meta.chain_id": chain_id, "pos_tx_id": {"$regex": "^seed_"}}},
+                        {"$group": {"_id": None, "max_ts": {"$max": "$ts"}}},
+                    ]
+                )
+            )
+            max_seed_raw = max_seed_rows[0].get("max_ts") if max_seed_rows else None
+            if max_seed_raw is None:
+                continue
+            max_seed_ts = _to_utc_dt(max_seed_raw)
+            sub = sub.filter(pl.col("ts") > max_seed_ts)
+            if sub.is_empty():
+                continue
+
+            # Skip (outlet, item, ts) buckets already populated by live CSV/webhook uploads
+            for doc in sales_col.find(
+                {"meta.chain_id": chain_id, "ts": {"$gt": max_seed_ts}},
+                {"meta": 1, "ts": 1},
+            ):
+                meta = doc.get("meta") or {}
+                ts_raw = doc.get("ts")
+                if isinstance(ts_raw, datetime):
+                    existing_keys.add(
+                        (
+                            str(meta.get("outlet_id", "")),
+                            str(meta.get("item_id", "")),
+                            _to_utc_dt(ts_raw),
+                        )
+                    )
+
         outlets_col = sub["outlet_id"].to_list()
         items_col = sub["item_id"].to_list()
         ts_col = sub["ts"].to_list()
@@ -674,6 +719,8 @@ def _seed_sales_if_needed(db: Any, sales_df: pl.DataFrame, chain_ids: list[str])
             rev_col,
             strict=True,
         ):
+            if existing_keys and (out_id, itm_id, _to_utc_dt(ts_val)) in existing_keys:
+                continue
             batch.append(
                 {
                     "ts": ts_val,
@@ -693,12 +740,12 @@ def _seed_sales_if_needed(db: Any, sales_df: pl.DataFrame, chain_ids: list[str])
                 }
             )
             if len(batch) >= 10_000:
-                db["sales"].insert_many(batch, ordered=False)
+                sales_col.insert_many(batch, ordered=False)
                 total_inserted += len(batch)
                 batch.clear()
 
         if batch:
-            db["sales"].insert_many(batch, ordered=False)
+            sales_col.insert_many(batch, ordered=False)
             total_inserted += len(batch)
 
         db["job_runs"].update_one(
@@ -714,7 +761,7 @@ def _seed_sales_if_needed(db: Any, sales_df: pl.DataFrame, chain_ids: list[str])
             upsert=True,
         )
 
-    return total_inserted
+    return (total_inserted, had_existing_sales)
 
 
 def _load_recent_sales_40d(
@@ -873,7 +920,7 @@ def run_bootstrap(
             db["waste_logs"].bulk_write(waste_ops, ordered=False)
 
         chain_ids = sorted({str(o["chain_id"]) for o in dataset.outlets})
-        sales_inserted = _seed_sales_if_needed(db, dataset.sales_df, chain_ids)
+        sales_inserted, had_existing_sales = _seed_sales_if_needed(db, dataset.sales_df, chain_ids)
 
         # Step 4: Backtest, MLflow logging & conditional champion promotion
         train_res = run_training_and_backtest(
@@ -899,7 +946,7 @@ def run_bootstrap(
 
         # Step 5: Generate 7-day (168h) forecasts & Day-1 prep_tasks for both chains
         recent_sales_40d = (
-            _load_recent_sales_40d(db, chain_ids, cutoff_ts) if sales_inserted == 0 else None
+            _load_recent_sales_40d(db, chain_ids, cutoff_ts) if had_existing_sales else None
         )
         if recent_sales_40d is None:
             recent_sales_40d = dataset.sales_df.filter(
