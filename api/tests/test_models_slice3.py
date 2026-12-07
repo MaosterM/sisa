@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from typing import Any
 
@@ -243,3 +244,90 @@ def test_derive_drivers_uses_real_sisa_features_columns() -> None:
 
     assert _derive_drivers({"hour_of_day": 10, "is_payday_window": 1}) == ["Payday Window"]
     assert _derive_drivers({"hour_of_day": 10}) == ["Baseline Service"]
+
+
+async def test_concurrent_global_scope_promote_no_500_and_single_champion(
+    api_client: AsyncClient, test_env: dict[str, Any]
+) -> None:
+    """Verify concurrent POST /v1/models/{id}/promote on __global__ scope returns no 500s."""
+    db = test_env["db"]
+    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+
+    # Confirm tenant starts in __global__ scope with no chain-specific model_versions rows
+    assert await db["model_versions"].count_documents({"chain_id": "chn_kopi_kawan"}) == 0
+
+    # Configure LightGBM challenger in __global__ to pass all 5 promotion gates
+    await db["model_versions"].update_one(
+        {"chain_id": "__global__", "model_version_id": "seasonal_naive_v1.0.0"},
+        {"$set": {"wape": 0.28, "pinball_loss": 0.55}},
+    )
+    await db["model_versions"].update_one(
+        {"chain_id": "__global__", "model_version_id": "lgbm_q_v2.5.0"},
+        {
+            "$set": {
+                "wape": 0.16,
+                "bias": 0.008,
+                "pinball_loss": 0.30,
+                "metrics_detail": {
+                    "pinball_p10": 0.18,
+                    "pinball_p50": 0.35,
+                    "pinball_p90": 0.22,
+                    "coverage_80": 0.80,
+                },
+            }
+        },
+    )
+
+    # Fire two concurrent promote requests against the fresh __global__-scoped chain
+    responses = await asyncio.gather(
+        api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=hdrs),
+        api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=hdrs),
+    )
+    statuses = {r.status_code for r in responses}
+    assert statuses <= {200, 409}, f"Unexpected status codes: {[r.status_code for r in responses]}"
+    assert any(r.status_code == 200 for r in responses)
+    for r in responses:
+        if r.status_code == 200:
+            assert r.json()["championModelId"] == "lgbm_q_v2.5.0"
+
+    # Single-champion invariant in tenant scope and zero leakage into __global__
+    tenant_champs = (
+        await db["model_versions"]
+        .find({"chain_id": "chn_kopi_kawan", "status": "champion"})
+        .to_list(length=10)
+    )
+    assert len(tenant_champs) == 1
+    assert tenant_champs[0]["model_version_id"] == "lgbm_q_v2.5.0"
+
+    global_champ = await db["model_versions"].find_one(
+        {"chain_id": "__global__", "status": "champion"}
+    )
+    assert global_champ is not None
+    assert global_champ["model_version_id"] == "seasonal_naive_v1.0.0"
+
+    # Also verify two distinct passing challengers racing from __global__ on a second chain
+    lgbm_doc = await db["model_versions"].find_one(
+        {"chain_id": "__global__", "model_version_id": "lgbm_q_v2.5.0"}
+    )
+    assert lgbm_doc is not None
+    cand_doc = {k: v for k, v in lgbm_doc.items() if k != "_id"}
+    cand_doc["model_version_id"] = "lgbm_q_v2.6.0"
+    await db["model_versions"].insert_one(cand_doc)
+
+    mamak_hdrs = chain_headers("chn_mamak_maju", role="ds_admin")
+    assert await db["model_versions"].count_documents({"chain_id": "chn_mamak_maju"}) == 0
+    race_responses = await asyncio.gather(
+        api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=mamak_hdrs),
+        api_client.post("/v1/models/lgbm_q_v2.6.0/promote", headers=mamak_hdrs),
+    )
+    race_statuses = {r.status_code for r in race_responses}
+    assert race_statuses <= {200, 409}, (
+        f"Unexpected cross-candidate race statuses: {[r.status_code for r in race_responses]}"
+    )
+    assert any(r.status_code == 200 for r in race_responses)
+    mamak_champs = (
+        await db["model_versions"]
+        .find({"chain_id": "chn_mamak_maju", "status": "champion"})
+        .to_list(length=10)
+    )
+    assert len(mamak_champs) == 1

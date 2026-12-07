@@ -265,23 +265,32 @@ async def promote_model(
                 extra={"failedGates": [g.model_dump(by_alias=True) for g in gates]},
             )
 
-    # Clone __global__ versions into caller.chain_id so promotion never leaks across tenants
+    # Idempotently clone __global__ versions into caller.chain_id (safe under concurrent promotes)
     if scope == "__global__":
-        cloned_docs: list[dict[str, Any]] = []
         for gdoc in docs:
-            copy_doc = {k: v for k, v in gdoc.items() if k != "_id"}
-            copy_doc["chain_id"] = caller.chain_id
-            cloned_docs.append(copy_doc)
-        if cloned_docs:
+            model_id = str(gdoc["model_version_id"])
+            copy_doc = {
+                k: v for k, v in gdoc.items() if k not in ("_id", "chain_id", "model_version_id")
+            }
+            # Ignore DuplicateKeyError if a concurrent request already cloned this doc or champion
             with contextlib.suppress(DuplicateKeyError):
-                await db["model_versions"].insert_many(cloned_docs)
+                await db["model_versions"].update_one(
+                    {"chain_id": caller.chain_id, "model_version_id": model_id},
+                    {"$setOnInsert": copy_doc},
+                    upsert=True,
+                )
 
     now_dt = now_utc()
     actor = promoted_by.strip() if promoted_by and promoted_by.strip() else caller.user_id
 
     try:
+        # Archive any other active champion in caller.chain_id before activating target
         await db["model_versions"].update_many(
-            {"chain_id": caller.chain_id, "status": "champion"},
+            {
+                "chain_id": caller.chain_id,
+                "status": "champion",
+                "model_version_id": {"$ne": model_version_id},
+            },
             {"$set": {"status": "archived"}},
         )
         res = await db["model_versions"].update_one(
