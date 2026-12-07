@@ -540,10 +540,17 @@ def test_t2_f04_02_promotion_gate_fail_insufficient_pinball_gain(
     bad_doc.update(
         {
             "model_version_id": bad_id,
+            "algorithm": "lgbm_quantile",  # Isolate pinball gate from slice_guard
             "status": "challenger",
             "wape": round(champ.wape * 0.99, 4),
             "pinball_loss": round(champ.pinballLoss * 0.995, 4),  # < 2% pinball gain
             "bias": 0.005,
+            "metrics_detail": {
+                "pinball_p10": round(champ.metricsDetail.pinballP10 * 0.995, 4),
+                "pinball_p50": round(champ.metricsDetail.pinballP50 * 0.995, 4),
+                "pinball_p90": round(champ.metricsDetail.pinballP90 * 0.995, 4),
+                "coverage_80": 0.80,
+            },
         },
     )
     mongo_db["model_versions"].insert_one(bad_doc)
@@ -551,6 +558,8 @@ def test_t2_f04_02_promotion_gate_fail_insufficient_pinball_gain(
     try:
         res = ds.promote_model(bad_id, promoted_by="usr_ds_admin")
         assert res.status_code == 422, res.response.text
+        failed_ids = {g["gateId"] for g in res.json().get("failedGates", []) if not g["passed"]}
+        assert failed_ids == {"pinball"}
     finally:
         mongo_db["model_versions"].delete_many({"model_version_id": bad_id})
 
@@ -574,6 +583,7 @@ def test_t2_f04_03_promotion_gate_fail_bias_and_coverage_bounds(
     bad_doc.update(
         {
             "model_version_id": bad_id,
+            "algorithm": "lgbm_quantile",  # Isolate bias and coverage_80 gates from slice_guard
             "status": "challenger",
             "wape": round(champ.wape * 0.90, 4),
             "pinball_loss": round(champ.pinballLoss * 0.90, 4),
@@ -591,6 +601,8 @@ def test_t2_f04_03_promotion_gate_fail_bias_and_coverage_bounds(
     try:
         res = ds.promote_model(bad_id, promoted_by="usr_ds_admin")
         assert res.status_code == 422, res.response.text
+        failed_ids = {g["gateId"] for g in res.json().get("failedGates", []) if not g["passed"]}
+        assert failed_ids == {"bias", "coverage_80"}
     finally:
         mongo_db["model_versions"].delete_many({"model_version_id": bad_id})
 
