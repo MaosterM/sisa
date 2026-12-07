@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -152,16 +153,35 @@ def test_t3_e2e_01_csv_ingest_to_sales_ts_and_forecasts_prep(
     assert report.dateSpanDays == 90
     assert report.validRows == 270
 
-    assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id, "meta.item_id": "itm_e2e_kuih"}) == 270
+    assert (
+        mongo_db["sales"].count_documents(
+            {"meta.chain_id": chain_id, "meta.item_id": "itm_e2e_kuih"}
+        )
+        == 270
+    )
 
-    fc_res = scoped.get_forecasts("out_kuih_01", "itm_e2e_kuih", start_date=today_myt, days=1)
-    assert fc_res.status_code in (200, 404)
-    if fc_res.status_code == 200:
-        series = ForecastSeriesResponseModel.model_validate(fc_res.json())
-        assert len(series.points) == 24
-        prep_res = scoped.get_prep_today("out_kuih_01", today_myt)
-        assert prep_res.status_code == 200
-        PrepTodayResponseModel.model_validate(prep_res.json())
+    # Poll until async ARQ recompute_chain_features finishes populating the 24-hour forecast series
+    deadline = time.monotonic() + 20.0
+    series: ForecastSeriesResponseModel | None = None
+    while True:
+        fc_res = scoped.get_forecasts("out_kuih_01", "itm_e2e_kuih", start_date=today_myt, days=1)
+        assert fc_res.status_code == 200, fc_res.response.text
+        candidate = ForecastSeriesResponseModel.model_validate(fc_res.json())
+        if len(candidate.points) == 24:
+            series = candidate
+            break
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"Timed out waiting 20s for 24 forecast points on {chain_id}; "
+                f"got {len(candidate.points)}",
+            )
+        time.sleep(0.25)
+
+    assert series is not None
+    assert len(series.points) == 24
+    prep_res = scoped.get_prep_today("out_kuih_01", today_myt)
+    assert prep_res.status_code == 200
+    PrepTodayResponseModel.model_validate(prep_res.json())
 
 
 @pytest.mark.tier3
@@ -181,7 +201,9 @@ def test_t3_e2e_02_item_economics_newsvendor_reprojection_preserves_checkoffs(
     prep_before = PrepTodayResponseModel.model_validate(
         api_client.get_prep_today("out_bangsar_01", today_myt).json(),
     )
-    karipap_task = next(t for t in prep_before.tasks if t.itemId == "itm_curry_puff" and t.hour == 8)
+    karipap_task = next(
+        t for t in prep_before.tasks if t.itemId == "itm_curry_puff" and t.hour == 8
+    )
 
     try:
         sup.patch_prep_task(
@@ -213,13 +235,18 @@ def test_t3_e2e_02_item_economics_newsvendor_reprojection_preserves_checkoffs(
             api_client.get_prep_today("out_bangsar_01", today_myt).json(),
         )
         fc_after = ForecastSeriesResponseModel.model_validate(
-            api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+            api_client.get_forecasts(
+                "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+            ).json(),
         )
         updated_task = next(t for t in prep_after.tasks if t.taskId == karipap_task.taskId)
         assert updated_task.status == "completed"
         assert updated_task.actualPreppedQty == 50
         assert updated_task.recommendedPrepQty % 6 == 0
-        assert fc_after.criticalRatio > prep_before.tasks[0].criticalRatio or updated_task.criticalRatio > karipap_task.criticalRatio
+        assert (
+            fc_after.criticalRatio > prep_before.tasks[0].criticalRatio
+            or updated_task.criticalRatio > karipap_task.criticalRatio
+        )
         assert all(pt.recommendedPrepQty % 6 == 0 for pt in fc_after.points)
     finally:
         sup.patch_prep_task(
@@ -260,7 +287,9 @@ def test_t3_e2e_03_model_promotion_propagates_to_today_forecasts_and_public_card
             api_client.get_prep_today("out_bangsar_01", today_myt).json(),
         )
         fc = ForecastSeriesResponseModel.model_validate(
-            api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+            api_client.get_forecasts(
+                "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+            ).json(),
         )
         pub_sf = ForecastSeriesResponseModel.model_validate(
             public_client.get_public_sample_forecast().json(),
@@ -273,6 +302,21 @@ def test_t3_e2e_03_model_promotion_propagates_to_today_forecasts_and_public_card
         assert pub_sf.modelVersionId == cand_id
         assert pub_mc.champion.modelVersionId == cand_id
     finally:
+        # Wait for background ARQ infer_chain_forecasts to finish before staged cleanup & restore_champion_state
+        arq_job_id = f"infer:{e2e_config.chain_id}:{today_myt}:{cand_id}"
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            in_flight = bool(
+                redis_client.exists(f"arq:job:{arq_job_id}")
+                or redis_client.exists(f"arq:in-progress:{arq_job_id}")
+            )
+            job_run = mongo_db["job_runs"].find_one(
+                {"chain_id": e2e_config.chain_id, "business_date": today_myt}
+            )
+            running = bool(job_run and job_run.get("status") == "running")
+            if not in_flight and not running:
+                break
+            time.sleep(0.2)
         if staged_id:
             mongo_db["model_versions"].delete_many({"model_version_id": staged_id})
 
@@ -283,6 +327,7 @@ def test_t3_e2e_03_model_promotion_propagates_to_today_forecasts_and_public_card
 def test_t3_e2e_04_prep_checkoff_and_waste_log_summary_invalidation(
     api_client: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
+    redis_client: redis.Redis,
     e2e_config: E2EConfig,
     today_myt: str,
 ) -> None:
@@ -331,6 +376,10 @@ def test_t3_e2e_04_prep_checkoff_and_waste_log_summary_invalidation(
             mongo_db["waste_logs"].delete_many(
                 {"chain_id": e2e_config.chain_id, "waste_log_id": created_id},
             )
+        # Clear cached waste_sum keys so immediate re-runs recompute fresh counts from MongoDB
+        waste_keys = list(redis_client.scan_iter(f"sisa:v1:waste_sum:{e2e_config.chain_id}:*"))
+        if waste_keys:
+            redis_client.delete(*waste_keys)
         sup.patch_prep_task(
             target.taskId,
             {
@@ -369,7 +418,7 @@ def test_t3_e2e_05_multi_tenancy_isolation_across_all_slices(
 
     created_waste_id: str | None = None
     try:
-        api_client_b.create_outlet(
+        b_create = api_client_b.create_outlet(
             {
                 "outletId": b_outlet_id,
                 "code": f"MM-{b_outlet_id[-3:].upper()}",
@@ -379,11 +428,12 @@ def test_t3_e2e_05_multi_tenancy_isolation_across_all_slices(
                 "schoolGroup": "B",
                 "businessDayCutoffHour": 4,
                 "halalStatus": "muslim_friendly",
-                "operatingHours": {"openHour": 0, "closeHour": 24, "is24h": True},
+                "operatingHours": {"openHour": 0, "closeHour": 23, "is24h": True},
                 "stations": ["Hot Kitchen"],
                 "posProvider": "storehub",
             },
         )
+        assert b_create.status_code in (200, 201), b_create.response.text
         csv_text = build_90_day_sales_csv(
             end_date=today_myt_date,
             days=2,
@@ -493,7 +543,7 @@ def test_t3_e2e_07_pos_webhook_voids_on_cutoff_4_outlet_and_sales_ts(
             "schoolGroup": "B",
             "businessDayCutoffHour": 4,
             "halalStatus": "halal_certified",
-            "operatingHours": {"openHour": 0, "closeHour": 24, "is24h": True},
+            "operatingHours": {"openHour": 0, "closeHour": 23, "is24h": True},
             "stations": ["Hot Kitchen"],
             "posProvider": "storehub",
         },
@@ -501,8 +551,12 @@ def test_t3_e2e_07_pos_webhook_voids_on_cutoff_4_outlet_and_sales_ts(
     assert c_res.status_code in (200, 201), c_res.response.text
 
     tx_id = f"c4_tx_{uuid.uuid4().hex[:8]}"
-    ts_sale = datetime(today_myt_date.year, today_myt_date.month, today_myt_date.day, 1, 20, tzinfo=MYT).isoformat()
-    ts_void = datetime(today_myt_date.year, today_myt_date.month, today_myt_date.day, 1, 45, tzinfo=MYT).isoformat()
+    ts_sale = datetime(
+        today_myt_date.year, today_myt_date.month, today_myt_date.day, 1, 20, tzinfo=MYT
+    ).isoformat()
+    ts_void = datetime(
+        today_myt_date.year, today_myt_date.month, today_myt_date.day, 1, 45, tzinfo=MYT
+    ).isoformat()
 
     wh = api_client.ingest_pos_webhook(
         {
@@ -558,7 +612,9 @@ def test_t3_e2e_07_pos_webhook_voids_on_cutoff_4_outlet_and_sales_ts(
     assert PosWebhookResponseModel.model_validate(wh_dup.json()).deduplicatedCount == 1
 
     prev_bdate = (today_myt_date - timedelta(days=1)).isoformat()
-    docs = list(mongo_db["sales"].find({"meta.chain_id": e2e_config.chain_id, "meta.outlet_id": oid}))
+    docs = list(
+        mongo_db["sales"].find({"meta.chain_id": e2e_config.chain_id, "meta.outlet_id": oid})
+    )
     assert sum(d["units_sold"] for d in docs) == 7
     assert all(d["business_date"] == prev_bdate for d in docs)
 
@@ -569,6 +625,7 @@ def test_t3_e2e_07_pos_webhook_voids_on_cutoff_4_outlet_and_sales_ts(
 def test_t3_e2e_08_fallback_tier1_with_prep_checkoffs_and_waste_logs(
     api_client: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
+    redis_client: redis.Redis,
     e2e_config: E2EConfig,
     today_myt_date: Any,
 ) -> None:
@@ -613,10 +670,17 @@ def test_t3_e2e_08_fallback_tier1_with_prep_checkoffs_and_waste_logs(
         mongo_db["prep_tasks"].delete_many(
             {"chain_id": e2e_config.chain_id, "business_date": target_date, "task_id": task.taskId},
         )
+        # Remove Redis prep_state and waste_sum caches for the T+2d test artifacts
+        redis_client.delete(
+            f"sisa:v1:prep_state:{e2e_config.chain_id}:out_bangsar_01:{target_date}",
+        )
         if waste_id:
             mongo_db["waste_logs"].delete_many(
                 {"chain_id": e2e_config.chain_id, "waste_log_id": waste_id},
             )
+            waste_keys = list(redis_client.scan_iter(f"sisa:v1:waste_sum:{e2e_config.chain_id}:*"))
+            if waste_keys:
+                redis_client.delete(*waste_keys)
 
 
 @pytest.mark.tier3
