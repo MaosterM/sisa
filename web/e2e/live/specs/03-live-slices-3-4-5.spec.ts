@@ -204,8 +204,21 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
           res.url().includes('/v1/items/itm_curry_puff') &&
           res.status() === 200,
       );
+      const itemsRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/items') &&
+          res.status() === 200,
+      );
+      const outletsRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/outlets') &&
+          res.status() === 200,
+      );
       await page.getByTestId('save-economics-btn').click();
       await patchPromise;
+      await Promise.all([itemsRefresh, outletsRefresh]);
 
       // Clear localStorage only so /forecasts and /today hydrate strictly from server
       await clearLocalStorageOnly(page);
