@@ -365,7 +365,9 @@ def test_t1_f09_04_promotion_updates_downstream_fc_ver_and_today(
             api_client.get_prep_today("out_bangsar_01", today_myt).json(),
         )
         fc = ForecastSeriesResponseModel.model_validate(
-            api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+            api_client.get_forecasts(
+                "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+            ).json(),
         )
         assert today.modelVersionId == cand_id
         assert fc.modelVersionId == cand_id
@@ -530,7 +532,9 @@ def test_t1_f10_04_outlets_crud_create_patch_get(
     assert OutletModel.model_validate(patch_res.json()).name == "Kuala Terengganu Updated"
 
     all_outlets = [OutletModel.model_validate(o) for o in api_client.get_outlets().json()]
-    assert any(o.outletId == outlet_id and o.name == "Kuala Terengganu Updated" for o in all_outlets)
+    assert any(
+        o.outletId == outlet_id and o.name == "Kuala Terengganu Updated" for o in all_outlets
+    )
 
 
 @pytest.mark.tier1
@@ -543,7 +547,9 @@ def test_t1_f10_05_item_economics_patch_reprojects_newsvendor(
     """T1-F10-05: PATCH /v1/items updates Cu/Co/CR and immediately increases recommendedPrepQty."""
     restore_item_state("itm_curry_puff")
     before_fc = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+        ).json(),
     )
     before_total_prep = sum(pt.recommendedPrepQty for pt in before_fc.points)
 
@@ -558,7 +564,9 @@ def test_t1_f10_05_item_economics_patch_reprojects_newsvendor(
     assert item.criticalRatio == pytest.approx(0.80, abs=1e-3)
 
     after_fc = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+        ).json(),
     )
     after_total_prep = sum(pt.recommendedPrepQty for pt in after_fc.points)
     assert after_fc.criticalRatio == pytest.approx(0.80, abs=1e-3)
@@ -591,9 +599,13 @@ def test_t1_f11_02_public_sample_matches_live_kopi_kawan_forecast(
     today_myt: str,
 ) -> None:
     """T1-F11-02: /v1/public/sample-forecast matches live Bangsar Karipap 1d forecast."""
-    pub = ForecastSeriesResponseModel.model_validate(public_client.get_public_sample_forecast().json())
+    pub = ForecastSeriesResponseModel.model_validate(
+        public_client.get_public_sample_forecast().json()
+    )
     live = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+        ).json(),
     )
     assert pub.modelVersionId == live.modelVersionId
     assert pub.criticalRatio == pytest.approx(live.criticalRatio, abs=1e-4)
@@ -609,7 +621,9 @@ def test_t1_f11_03_public_model_card_matches_live_champion(
     api_client: SisaApiClient,
 ) -> None:
     """T1-F11-03: /v1/public/model-card champion & backtests match /v1/models."""
-    pub_card = PublicModelCardResponseModel.model_validate(public_client.get_public_model_card().json())
+    pub_card = PublicModelCardResponseModel.model_validate(
+        public_client.get_public_model_card().json()
+    )
     live_models = ModelListResponseModel.model_validate(api_client.get_models().json())
     assert pub_card.champion.modelVersionId == live_models.championModelId
     assert len(pub_card.folds) >= 4

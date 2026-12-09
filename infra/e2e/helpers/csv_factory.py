@@ -40,7 +40,11 @@ def build_90_day_sales_csv(
         for hour in hours:
             dt = datetime(cur_day.year, cur_day.month, cur_day.day, hour, 0, tzinfo=MYT)
             # Use exact_units when provided (e.g., 0 for zero-sales boundary); else deterministic rush curve.
-            qty = exact_units if exact_units is not None else base_units + (hour % 5) * 3 + (day_offset % 7)
+            qty = (
+                exact_units
+                if exact_units is not None
+                else base_units + (hour % 5) * 3 + (day_offset % 7)
+            )
             rows.append([dt.isoformat(), outlet_code, sku_code, qty, f"{unit_price:.2f}"])
 
     return _to_csv_string(headers, rows)
@@ -108,7 +112,9 @@ def build_reordered_alias_csv(
         cur_day = start_date + timedelta(days=day_offset)
         for hour in (8, 12, 16):
             dt = datetime(cur_day.year, cur_day.month, cur_day.day, hour, 0, tzinfo=MYT)
-            rows.append([f"{unit_price:.2f}", 18 + (hour % 4), alias_sku, outlet_code, dt.isoformat()])
+            rows.append(
+                [f"{unit_price:.2f}", 18 + (hour % 4), alias_sku, outlet_code, dt.isoformat()]
+            )
     return _to_csv_string(headers, rows), column_mapping
 
 
@@ -141,20 +147,28 @@ def build_overlapping_delta_csv(
     return _to_csv_string(headers, rows)
 
 
-def build_malformed_csv(*, valid_date: date, outlet_code: str = "BGS-01", sku_code: str = "PST-KRP-01") -> str:
+def build_malformed_csv(
+    *, valid_date: date, outlet_code: str = "BGS-01", sku_code: str = "PST-KRP-01"
+) -> str:
     """Build CSV with 1 valid row plus 1 bad date, 1 negative qty, 1 bad price, and 1 blank cell."""
-    valid_dt = datetime(valid_date.year, valid_date.month, valid_date.day, 8, 0, tzinfo=MYT).isoformat()
+    valid_dt = datetime(
+        valid_date.year, valid_date.month, valid_date.day, 8, 0, tzinfo=MYT
+    ).isoformat()
     dt_9 = datetime(valid_date.year, valid_date.month, valid_date.day, 9, 0, tzinfo=MYT).isoformat()
-    dt_10 = datetime(valid_date.year, valid_date.month, valid_date.day, 10, 0, tzinfo=MYT).isoformat()
-    dt_11 = datetime(valid_date.year, valid_date.month, valid_date.day, 11, 0, tzinfo=MYT).isoformat()
+    dt_10 = datetime(
+        valid_date.year, valid_date.month, valid_date.day, 10, 0, tzinfo=MYT
+    ).isoformat()
+    dt_11 = datetime(
+        valid_date.year, valid_date.month, valid_date.day, 11, 0, tzinfo=MYT
+    ).isoformat()
 
     headers = ["timestamp", "outlet", "sku", "units_sold", "price"]
     rows: list[list[str | int | float]] = [
         [valid_dt, outlet_code, sku_code, 15, "3.50"],
         ["not-a-valid-date", outlet_code, sku_code, 12, "3.50"],  # badDates
-        [dt_9, outlet_code, sku_code, -5, "3.50"],                # badQuantities
-        [dt_10, outlet_code, sku_code, 10, "free"],               # badPrices
-        [dt_11, outlet_code, "", 10, "3.50"],                     # missingRequiredValues
+        [dt_9, outlet_code, sku_code, -5, "3.50"],  # badQuantities
+        [dt_10, outlet_code, sku_code, 10, "free"],  # badPrices
+        [dt_11, outlet_code, "", 10, "3.50"],  # missingRequiredValues
     ]
     return _to_csv_string(headers, rows)
 

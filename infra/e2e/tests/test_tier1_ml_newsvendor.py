@@ -128,7 +128,9 @@ def test_t1_f04_05_non_hardcoded_live_computed_outputs(
     today_myt_date: Any,
 ) -> None:
     """T1-F04-05: Different outlets/items produce distinct quantiles and match real prior-week sales."""
-    res_bg = api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1)
+    res_bg = api_client.get_forecasts(
+        "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+    )
     res_kb = api_client.get_forecasts("out_kb_04", "itm_kopi_o", start_date=today_myt, days=1)
     assert res_bg.status_code == 200 and res_kb.status_code == 200
 
@@ -273,10 +275,14 @@ def test_t1_f05_05_outlet_specific_override_cr_and_batch_size(
     MenuItemModel.model_validate(patch_res.json())
 
     gt_fc = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_gtown_02", "itm_curry_puff", start_date=today_myt, days=1).json(),
+        api_client.get_forecasts(
+            "out_gtown_02", "itm_curry_puff", start_date=today_myt, days=1
+        ).json(),
     )
     bg_fc = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+        ).json(),
     )
 
     # Cu = 4.20 - 1.10 = 3.10, Co = 1.10 -> CR = 3.10 / 4.20 = 0.7381

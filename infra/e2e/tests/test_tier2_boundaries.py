@@ -120,7 +120,8 @@ def test_t2_f01_02_ttl_indexes_exist_on_ephemeral_collections(
     for cname in ("forecasts", "prep_tasks", "ingestion_dedup", "ingestion_csv_ranges"):
         indexes = mongo_db[cname].index_information()
         has_ttl = any(
-            idx.get("expireAfterSeconds") == 0 and "expires_at" in [k[0] for k in idx.get("key", [])]
+            idx.get("expireAfterSeconds") == 0
+            and "expires_at" in [k[0] for k in idx.get("key", [])]
             for idx in indexes.values()
         )
         assert has_ttl, f"Collection {cname} missing expires_at TTL index (expireAfterSeconds=0)"
@@ -143,7 +144,9 @@ def test_t2_f01_03_large_csv_payload_boundary(
 
     big_bytes = build_large_csv(end_date=today_myt_date, target_bytes=5_500_000)
     res = scoped.ingest_csv(big_bytes, filename="large_5mb.csv")
-    assert res.status_code in (200, 201, 413), f"Unexpected status {res.status_code}: {res.response.text}"
+    assert res.status_code in (200, 201, 413), (
+        f"Unexpected status {res.status_code}: {res.response.text}"
+    )
     if res.status_code in (200, 201):
         DataQualityReportModel.model_validate(res.json())
 
@@ -160,7 +163,9 @@ def test_t2_f01_04_concurrent_prep_today_stampede_20_threads(
     """T2-F01-04: 20 concurrent cold-cache GET /v1/prep/today requests all succeed identically."""
     ver = redis_client.get(f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}")
     if ver:
-        redis_client.delete(f"sisa:v1:today:{e2e_config.chain_id}:out_bangsar_01:{today_myt}:v{ver}")
+        redis_client.delete(
+            f"sisa:v1:today:{e2e_config.chain_id}:out_bangsar_01:{today_myt}:v{ver}"
+        )
 
     def _fetch() -> tuple[int, str, int]:
         with SisaApiClient(
@@ -260,7 +265,10 @@ def test_t2_f02_02_zero_sales_window_non_negative_forecasts(
 
     # Verify all persisted MongoDB sales rows for the ephemeral chain carry units_sold == 0.
     assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id}) == 14 * 3
-    assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id, "units_sold": {"$ne": 0}}) == 0
+    assert (
+        mongo_db["sales"].count_documents({"meta.chain_id": chain_id, "units_sold": {"$ne": 0}})
+        == 0
+    )
 
     # Poll until async ARQ feature recompute populates the 24-hour forecast series.
     deadline = time.monotonic() + 20.0
@@ -292,15 +300,21 @@ def test_t2_f02_03_johor_sat_sun_vs_kelantan_fri_sat_boundary(
     today_myt: str,
 ) -> None:
     """T2-F02-03: Johor out_jb_03 (SAT_SUN) differs from Kelantan out_kb_04 (FRI_SAT) on Fri/Sun."""
-    outlets = {o["outletId"]: OutletModel.model_validate(o) for o in api_client.get_outlets().json()}
+    outlets = {
+        o["outletId"]: OutletModel.model_validate(o) for o in api_client.get_outlets().json()
+    }
     assert outlets["out_jb_03"].weekendPattern == "SAT_SUN"
     assert outlets["out_kb_04"].weekendPattern == "FRI_SAT"
 
     jb_s = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_jb_03", "itm_curry_puff", start_date=today_myt, days=7).json(),
+        api_client.get_forecasts(
+            "out_jb_03", "itm_curry_puff", start_date=today_myt, days=7
+        ).json(),
     )
     kb_s = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_kb_04", "itm_curry_puff", start_date=today_myt, days=7).json(),
+        api_client.get_forecasts(
+            "out_kb_04", "itm_curry_puff", start_date=today_myt, days=7
+        ).json(),
     )
     jb_fri = sum(pt.p50 for pt in jb_s.points if datetime.fromisoformat(pt.tsMyt).weekday() == 4)
     jb_sun = sum(pt.p50 for pt in jb_s.points if datetime.fromisoformat(pt.tsMyt).weekday() == 6)
@@ -317,7 +331,9 @@ def test_t2_f02_04_horizon_gt_24h_mask_consistency(
 ) -> None:
     """T2-F02-04: Days 2-7 (h > 24) retain realistic hourly shape without flatline collapse."""
     series = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=7).json(),
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=7
+        ).json(),
     )
     day_3_active = [pt.p50 for pt in series.points[48:72] if 6 <= pt.hour < 22]
     assert len({round(x, 2) for x in day_3_active}) > 3, "Day 3 forecast collapsed to flatline"
@@ -466,7 +482,9 @@ def test_t2_f03_05_seeded_catalog_counts_and_sku_uniqueness(
     assert mongo_db["outlets"].count_documents({"chain_id": e2e_config.chain_id}) == 5
     assert mongo_db["items"].count_documents({"chain_id": e2e_config.chain_id}) == 8
 
-    item = mongo_db["items"].find_one({"chain_id": e2e_config.chain_id, "item_id": "itm_curry_puff"})
+    item = mongo_db["items"].find_one(
+        {"chain_id": e2e_config.chain_id, "item_id": "itm_curry_puff"}
+    )
     assert item is not None
     dup_item = {k: v for k, v in item.items() if k != "_id"}
     dup_item["item_id"] = f"itm_dup_{uuid.uuid4().hex[:6]}"
@@ -706,7 +724,9 @@ def test_t2_f05_04_batch_rounding_threshold_05_vs_positive(
 ) -> None:
     """T2-F05-04: itm_egg_tart (batch=12) returns 0 when closed and >= 12 on positive hours."""
     series = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_bangsar_01", "itm_egg_tart", start_date=today_myt, days=1).json(),
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_egg_tart", start_date=today_myt, days=1
+        ).json(),
     )
     closed_qtys = [pt.recommendedPrepQty for pt in series.points if pt.p90 == 0]
     active_qtys = [pt.recommendedPrepQty for pt in series.points if pt.p50 >= 2.0]
@@ -733,17 +753,28 @@ def test_t2_f05_05_piecewise_knots_exact_equality_cr_050(
     restore_item_state("itm_curry_puff")
     patch = api_client.patch_item(
         "itm_curry_puff",
-        {"sellingPriceMyr": 4.00, "unitCostMyr": 2.00, "disposalCostMyr": 0.0, "salvageValueMyr": 0.0},
+        {
+            "sellingPriceMyr": 4.00,
+            "unitCostMyr": 2.00,
+            "disposalCostMyr": 0.0,
+            "salvageValueMyr": 0.0,
+        },
     )
     assert patch.status_code == 200
     assert patch.json()["criticalRatio"] == pytest.approx(0.50, abs=1e-4)
 
     series = ForecastSeriesResponseModel.model_validate(
-        api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1).json(),
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+        ).json(),
     )
     for pt in series.points:
         assert pt.recommendedPrepQty == interpolate_newsvendor_qty(
-            pt.p10, pt.p50, pt.p90, 0.50, batch_size=1,
+            pt.p10,
+            pt.p50,
+            pt.p90,
+            0.50,
+            batch_size=1,
         )
 
 
@@ -809,7 +840,9 @@ def test_t2_f06_04_cross_chain_patch_write_protection(
 ) -> None:
     """T2-F06-04: Chain B PATCH on Chain A's item or prep task returns 404 without mutating Chain A."""
     before = next(
-        it for it in api_client.get_items(limit=50).json()["items"] if it["itemId"] == "itm_curry_puff"
+        it
+        for it in api_client.get_items(limit=50).json()["items"]
+        if it["itemId"] == "itm_curry_puff"
     )
     b_item_res = api_client_b.patch_item("itm_curry_puff", {"sellingPriceMyr": 99.99})
     assert b_item_res.status_code == 404
@@ -823,7 +856,9 @@ def test_t2_f06_04_cross_chain_patch_write_protection(
     assert b_task_res.status_code == 404
 
     after = next(
-        it for it in api_client.get_items(limit=50).json()["items"] if it["itemId"] == "itm_curry_puff"
+        it
+        for it in api_client.get_items(limit=50).json()["items"]
+        if it["itemId"] == "itm_curry_puff"
     )
     assert after["sellingPriceMyr"] == before["sellingPriceMyr"]
 
@@ -862,11 +897,15 @@ def test_t2_f07_01_identical_csv_sha256_reupload_skips_duplicates(
     scoped = api_client.with_context(chain_id=chain_id, role="hq_ops")
 
     csv_text = build_90_day_sales_csv(end_date=today_myt_date, days=10, outlet_code="BGS-01")
-    first = DataQualityReportModel.model_validate(scoped.ingest_csv(csv_text, filename="a.csv").json())
+    first = DataQualityReportModel.model_validate(
+        scoped.ingest_csv(csv_text, filename="a.csv").json()
+    )
     assert first.validRows == 30
     sales_after_first = mongo_db["sales"].count_documents({"meta.chain_id": chain_id})
 
-    second = DataQualityReportModel.model_validate(scoped.ingest_csv(csv_text, filename="a.csv").json())
+    second = DataQualityReportModel.model_validate(
+        scoped.ingest_csv(csv_text, filename="a.csv").json()
+    )
     assert second.duplicateRows == first.validRows
     assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id}) == sales_after_first
 
@@ -954,7 +993,9 @@ def test_t2_f07_04_pos_webhook_over_500_lines_rejected(
     _clone_chain_catalog(mongo_db, e2e_config.chain_id, chain_id)
     scoped = api_client.with_context(chain_id=chain_id, role="hq_ops")
 
-    ts_iso = datetime(today_myt_date.year, today_myt_date.month, today_myt_date.day, 10, 0, tzinfo=MYT).isoformat()
+    ts_iso = datetime(
+        today_myt_date.year, today_myt_date.month, today_myt_date.day, 10, 0, tzinfo=MYT
+    ).isoformat()
     events = [
         {
             "posTxId": f"bulk_{i}",
@@ -968,7 +1009,9 @@ def test_t2_f07_04_pos_webhook_over_500_lines_rejected(
         }
         for i in range(501)
     ]
-    res = scoped.ingest_pos_webhook({"provider": "storehub", "outletId": "out_e2e_01", "events": events})
+    res = scoped.ingest_pos_webhook(
+        {"provider": "storehub", "outletId": "out_e2e_01", "events": events}
+    )
     assert res.status_code in (400, 422), res.response.text
     assert mongo_db["sales"].count_documents({"meta.chain_id": chain_id}) == 0
 
@@ -1015,13 +1058,17 @@ def test_t2_f07_05_pos_webhook_retry_dedup_void_and_cutoff_4(
         "eventType": "sale",
     }
     r1 = PosWebhookResponseModel.model_validate(
-        scoped.ingest_pos_webhook({"provider": "storehub", "outletId": "out_e2e_24h", "events": [sale_event]}).json(),
+        scoped.ingest_pos_webhook(
+            {"provider": "storehub", "outletId": "out_e2e_24h", "events": [sale_event]}
+        ).json(),
     )
     assert r1.acceptedCount == 1
 
     # Replay identical posTxId -> deduplicatedCount == 1.
     r2 = PosWebhookResponseModel.model_validate(
-        scoped.ingest_pos_webhook({"provider": "storehub", "outletId": "out_e2e_24h", "events": [sale_event]}).json(),
+        scoped.ingest_pos_webhook(
+            {"provider": "storehub", "outletId": "out_e2e_24h", "events": [sale_event]}
+        ).json(),
     )
     assert r2.deduplicatedCount == 1 and r2.acceptedCount == 0
 
@@ -1038,7 +1085,9 @@ def test_t2_f07_05_pos_webhook_retry_dedup_void_and_cutoff_4(
         "refPosTxId": tx_id,
     }
     r3 = PosWebhookResponseModel.model_validate(
-        scoped.ingest_pos_webhook({"provider": "storehub", "outletId": "out_e2e_24h", "events": [void_event]}).json(),
+        scoped.ingest_pos_webhook(
+            {"provider": "storehub", "outletId": "out_e2e_24h", "events": [void_event]}
+        ).json(),
     )
     assert r3.acceptedCount == 1
 
@@ -1079,8 +1128,18 @@ def test_t2_f08_02_forecasts_days_out_of_1_to_7_bounds(
     today_myt: str,
 ) -> None:
     """T2-F08-02: GET /v1/forecasts with days=0 or days=8 returns 422."""
-    assert api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=0).status_code == 422
-    assert api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=8).status_code == 422
+    assert (
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=0
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.get_forecasts(
+            "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=8
+        ).status_code
+        == 422
+    )
 
 
 @pytest.mark.tier2
@@ -1251,7 +1310,9 @@ def test_t2_f09_01_concurrent_promotion_race_single_champion(
     mongo_db["model_versions"].insert_one(doc)
 
     def _promote() -> int:
-        with SisaApiClient(e2e_config.api_url, chain_id=e2e_config.chain_id, role="ds_admin") as cli:
+        with SisaApiClient(
+            e2e_config.api_url, chain_id=e2e_config.chain_id, role="ds_admin"
+        ) as cli:
             return cli.promote_model(cand_id, promoted_by="usr_ds_race").status_code
 
     try:
@@ -1405,9 +1466,24 @@ def test_t2_f09_05_promotion_bumps_redis_fc_ver(
 def test_t2_f10_01_waste_log_invalid_qty_or_reason_422(api_client: SisaApiClient) -> None:
     """T2-F10-01: qtyUnits <= 0 or invalid reason returns 422."""
     for bad_payload in (
-        {"outletId": "out_bangsar_01", "itemId": "itm_curry_puff", "qtyUnits": 0, "reason": "other"},
-        {"outletId": "out_bangsar_01", "itemId": "itm_curry_puff", "qtyUnits": -3, "reason": "other"},
-        {"outletId": "out_bangsar_01", "itemId": "itm_curry_puff", "qtyUnits": 5, "reason": "bad_reason"},
+        {
+            "outletId": "out_bangsar_01",
+            "itemId": "itm_curry_puff",
+            "qtyUnits": 0,
+            "reason": "other",
+        },
+        {
+            "outletId": "out_bangsar_01",
+            "itemId": "itm_curry_puff",
+            "qtyUnits": -3,
+            "reason": "other",
+        },
+        {
+            "outletId": "out_bangsar_01",
+            "itemId": "itm_curry_puff",
+            "qtyUnits": 5,
+            "reason": "bad_reason",
+        },
     ):
         assert api_client.create_waste_log(bad_payload).status_code == 422
 
@@ -1595,7 +1671,9 @@ def test_t2_f11_03_public_model_card_complete_metrics(public_client: SisaApiClie
 @pytest.mark.public
 def test_t2_f11_04_public_sample_24h_ordered_hours(public_client: SisaApiClient) -> None:
     """T2-F11-04: Public sample forecast covers hours 0..23 in exact ascending order."""
-    sf = ForecastSeriesResponseModel.model_validate(public_client.get_public_sample_forecast().json())
+    sf = ForecastSeriesResponseModel.model_validate(
+        public_client.get_public_sample_forecast().json()
+    )
     assert [pt.hour for pt in sf.points] == list(range(24))
 
 
@@ -1738,7 +1816,9 @@ def test_t2_f14_01_cold_redis_flush_recovery(
     redis_client.flushdb()
 
     r_today = api_client.get_prep_today("out_bangsar_01", today_myt)
-    r_fc = api_client.get_forecasts("out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1)
+    r_fc = api_client.get_forecasts(
+        "out_bangsar_01", "itm_curry_puff", start_date=today_myt, days=1
+    )
     r_sum = api_client.get_waste_summary(outlet_id="out_bangsar_01", days=7)
     r_pub = public_client.get_public_sample_forecast()
 
@@ -1882,7 +1962,9 @@ def test_t2_f14_05_high_concurrency_mixed_workload_zero_5xx(
     created_waste_ids: list[str] = []
 
     def _worker(idx: int) -> int:
-        with SisaApiClient(e2e_config.api_url, chain_id=e2e_config.chain_id, role="supervisor") as cli:
+        with SisaApiClient(
+            e2e_config.api_url, chain_id=e2e_config.chain_id, role="supervisor"
+        ) as cli:
             mod = idx % 3
             if mod == 0:
                 return cli.get_prep_today("out_bangsar_01", today_myt).status_code
