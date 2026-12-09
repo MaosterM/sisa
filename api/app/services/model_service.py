@@ -7,7 +7,7 @@ import contextlib
 import weakref
 from collections.abc import AsyncIterator
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
@@ -187,11 +187,12 @@ async def _ensure_tenant_models_cloned(
     async with _scoped_distributed_lock(
         rds, f"model_clone:{chain_id}", ttl_seconds=15, wait_seconds=_CLONE_WAIT_TIMEOUT_S
     ):
-        existing = (
+        existing = cast(
+            list[dict[str, Any]],
             await db["model_versions"]
             .find({"chain_id": chain_id})
             .sort([("trained_at", 1), ("model_version_id", 1)])
-            .to_list(length=50)
+            .to_list(length=50),
         )
         if existing:
             return existing
@@ -222,11 +223,12 @@ async def _ensure_tenant_models_cloned(
         except DuplicateKeyError:
             pass
 
-        return (
+        return cast(
+            list[dict[str, Any]],
             await db["model_versions"]
             .find({"chain_id": chain_id})
             .sort([("trained_at", 1), ("model_version_id", 1)])
-            .to_list(length=50)
+            .to_list(length=50),
         )
 
 
