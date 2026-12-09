@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import weakref
+from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
 
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 from app.config import Settings
 from app.core.context import CallerContext
 from app.core.errors import ConflictError, NotFoundError, UnprocessableError
 from app.core.time import now_utc, to_myt_iso, today_myt_date, today_myt_str
-from app.db.redis import bump_fc_ver
+from app.db.redis import (
+    acquire_singleflight_lock,
+    bump_fc_ver,
+    lock_key,
+    release_singleflight_lock,
+)
 from app.schemas.models import (
     BacktestFoldResult,
     BacktestTriggerRequest,
@@ -66,8 +74,92 @@ def model_doc_to_schema(doc: dict[str, Any]) -> ModelVersion:
     )
 
 
-async def _load_scoped_model_docs(db: Any, chain_id: str) -> tuple[list[dict[str, Any]], str]:
+# --- Per-Loop Synchronization & Distributed Cloning Locks ---
+_INPROC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+_CLONE_WAIT_TIMEOUT_S = 5.0
+_SWAP_WAIT_TIMEOUT_S = 5.0
+
+
+def _get_inproc_lock(scope_key: str) -> asyncio.Lock:
+    """Return an asyncio.Lock bound to the active event loop for scope_key."""
+    loop = asyncio.get_running_loop()
+    per_loop = _INPROC_LOCKS.setdefault(loop, {})
+    lock = per_loop.get(scope_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[scope_key] = lock
+    return lock
+
+
+@contextlib.asynccontextmanager
+async def _scoped_distributed_lock(
+    rds: Any,
+    scope_name: str,
+    *,
+    ttl_seconds: int = 15,
+    wait_seconds: float = 5.0,
+) -> AsyncIterator[None]:
+    """Serialize a chain-scoped critical section with in-process and Redis locks."""
+    inproc = _get_inproc_lock(scope_name)
+    await inproc.acquire()
+    rkey = lock_key(scope_name)
+    token: str | None = None
+    try:
+        if rds is not None:
+            token = await acquire_singleflight_lock(rds, rkey, ttl_seconds=ttl_seconds)
+            if token is None:
+                deadline = asyncio.get_running_loop().time() + wait_seconds
+                while asyncio.get_running_loop().time() < deadline:
+                    token = await acquire_singleflight_lock(rds, rkey, ttl_seconds=ttl_seconds)
+                    if token is not None:
+                        break
+                    try:
+                        if not await rds.exists(rkey):
+                            # Lock cleared between SET NX and EXISTS; retry once before fallback
+                            token = await acquire_singleflight_lock(
+                                rds, rkey, ttl_seconds=ttl_seconds
+                            )
+                            if token is not None or not await rds.exists(rkey):
+                                break
+                    except Exception:
+                        # Redis unavailable; continue under in-process lock
+                        break
+                    await asyncio.sleep(0.01)
+        yield
+    finally:
+        if token is not None:
+            await release_singleflight_lock(rds, rkey, token)
+        inproc.release()
+
+
+async def _wait_for_clone_idle(rds: Any, chain_id: str) -> None:
+    """Wait briefly if another coroutine or worker is actively cloning chain_id models."""
+    clone_scope = f"model_clone:{chain_id}"
+    inproc = _get_inproc_lock(clone_scope)
+    if inproc.locked():
+        async with inproc:
+            pass
+    if rds is None:
+        return
+    rkey = lock_key(clone_scope)
+    deadline = asyncio.get_running_loop().time() + _CLONE_WAIT_TIMEOUT_S
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            if not await rds.exists(rkey):
+                return
+        except Exception:
+            return
+        await asyncio.sleep(0.01)
+
+
+async def _load_scoped_model_docs(
+    db: Any, chain_id: str, rds: Any = None
+) -> tuple[list[dict[str, Any]], str]:
     """Query tenant model_versions first, falling back to '__global__' if none exist."""
+    # Never observe a half-populated tenant clone while insert_many is in progress
+    await _wait_for_clone_idle(rds, chain_id)
     tenant_docs = (
         await db["model_versions"]
         .find({"chain_id": chain_id})
@@ -84,6 +176,58 @@ async def _load_scoped_model_docs(db: Any, chain_id: str) -> tuple[list[dict[str
         .to_list(length=50)
     )
     return (global_docs, "__global__")
+
+
+async def _ensure_tenant_models_cloned(
+    db: Any,
+    rds: Any,
+    chain_id: str,
+) -> list[dict[str, Any]]:
+    """Atomically bulk-clone __global__ model_versions into chain_id once under lock."""
+    async with _scoped_distributed_lock(
+        rds, f"model_clone:{chain_id}", ttl_seconds=15, wait_seconds=_CLONE_WAIT_TIMEOUT_S
+    ):
+        existing = (
+            await db["model_versions"]
+            .find({"chain_id": chain_id})
+            .sort([("trained_at", 1), ("model_version_id", 1)])
+            .to_list(length=50)
+        )
+        if existing:
+            return existing
+
+        global_docs = (
+            await db["model_versions"]
+            .find({"chain_id": "__global__"})
+            .sort([("trained_at", 1), ("model_version_id", 1)])
+            .to_list(length=50)
+        )
+        if not global_docs:
+            return []
+
+        clone_docs = [
+            {
+                **{k: v for k, v in gdoc.items() if k != "_id"},
+                "chain_id": chain_id,
+            }
+            for gdoc in global_docs
+        ]
+        try:
+            # Bulk insert all __global__ docs in one MongoDB command so scope never splits
+            await db["model_versions"].insert_many(clone_docs, ordered=False)
+        except BulkWriteError as exc:
+            write_errors = (exc.details or {}).get("writeErrors", [])
+            if not write_errors or any(err.get("code") != 11000 for err in write_errors):
+                raise
+        except DuplicateKeyError:
+            pass
+
+        return (
+            await db["model_versions"]
+            .find({"chain_id": chain_id})
+            .sort([("trained_at", 1), ("model_version_id", 1)])
+            .to_list(length=50)
+        )
 
 
 def _evaluate_5_gates(
@@ -149,9 +293,9 @@ def _evaluate_5_gates(
 
 
 # --- Public Slice 3 Services ---
-async def list_models(db: Any, chain_id: str) -> ModelsListResponse:
+async def list_models(db: Any, chain_id: str, rds: Any = None) -> ModelsListResponse:
     """Return active championModelId and all registered models for caller scope."""
-    docs, _ = await _load_scoped_model_docs(db, chain_id)
+    docs, _ = await _load_scoped_model_docs(db, chain_id, rds=rds)
     versions = [model_doc_to_schema(d) for d in docs]
     champ = next((v for v in versions if v.status == "champion"), versions[0] if versions else None)
     return ModelsListResponse(
@@ -161,10 +305,10 @@ async def list_models(db: Any, chain_id: str) -> ModelsListResponse:
 
 
 async def get_model_backtests(
-    db: Any, chain_id: str, model_version_id: str
+    db: Any, chain_id: str, model_version_id: str, rds: Any = None
 ) -> ModelBacktestsResponse:
     """Return rolling-origin folds, drift series, and cross-model comparison."""
-    docs, _ = await _load_scoped_model_docs(db, chain_id)
+    docs, _ = await _load_scoped_model_docs(db, chain_id, rds=rds)
     target = next((d for d in docs if str(d["model_version_id"]) == model_version_id), None)
     if target is None:
         raise NotFoundError(
@@ -242,7 +386,7 @@ async def promote_model(
     arq_pool: Any = None,
 ) -> ModelsListResponse:
     """Validate 5 promotion gates, swap champion within caller.chain_id, and re-score."""
-    docs, scope = await _load_scoped_model_docs(db, caller.chain_id)
+    docs, scope = await _load_scoped_model_docs(db, caller.chain_id, rds=rds)
     target = next((d for d in docs if str(d["model_version_id"]) == model_version_id), None)
     if target is None:
         raise NotFoundError(
@@ -251,7 +395,7 @@ async def promote_model(
         )
 
     if scope == caller.chain_id and target.get("status") == "champion":
-        return await list_models(db, caller.chain_id)
+        return await list_models(db, caller.chain_id, rds=rds)
 
     champion_doc = next((d for d in docs if d.get("status") == "champion"), None)
     if champion_doc is not None and str(champion_doc["model_version_id"]) != model_version_id:
@@ -265,54 +409,72 @@ async def promote_model(
                 extra={"failedGates": [g.model_dump(by_alias=True) for g in gates]},
             )
 
-    # Idempotently clone __global__ versions into caller.chain_id (safe under concurrent promotes)
+    # Atomically clone __global__ versions into caller.chain_id before champion swap
     if scope == "__global__":
-        for gdoc in docs:
-            model_id = str(gdoc["model_version_id"])
-            copy_doc = {
-                k: v for k, v in gdoc.items() if k not in ("_id", "chain_id", "model_version_id")
-            }
-            # Ignore DuplicateKeyError if a concurrent request already cloned this doc or champion
-            with contextlib.suppress(DuplicateKeyError):
-                await db["model_versions"].update_one(
-                    {"chain_id": caller.chain_id, "model_version_id": model_id},
-                    {"$setOnInsert": copy_doc},
-                    upsert=True,
-                )
+        await _ensure_tenant_models_cloned(db, rds, caller.chain_id)
 
     now_dt = now_utc()
     actor = promoted_by.strip() if promoted_by and promoted_by.strip() else caller.user_id
+    expected_champ_id = str(champion_doc["model_version_id"]) if champion_doc is not None else None
 
-    try:
-        # Archive any other active champion in caller.chain_id before activating target
-        await db["model_versions"].update_many(
-            {
-                "chain_id": caller.chain_id,
-                "status": "champion",
-                "model_version_id": {"$ne": model_version_id},
-            },
-            {"$set": {"status": "archived"}},
+    # Serialize tenant champion swap so concurrent promotions never hit partial state
+    async with _scoped_distributed_lock(
+        rds, f"model_swap:{caller.chain_id}", ttl_seconds=15, wait_seconds=_SWAP_WAIT_TIMEOUT_S
+    ):
+        current_target = await db["model_versions"].find_one(
+            {"chain_id": caller.chain_id, "model_version_id": model_version_id}
         )
-        res = await db["model_versions"].update_one(
-            {"chain_id": caller.chain_id, "model_version_id": model_version_id},
-            {
-                "$set": {
-                    "status": "champion",
-                    "promoted_at": now_dt,
-                    "promoted_by": actor,
-                }
-            },
-        )
-        if res.matched_count == 0:
+        if current_target is None:
             raise NotFoundError(
                 detail=f"Model version '{model_version_id}' not found",
                 code="MODEL_NOT_FOUND",
             )
-    except DuplicateKeyError as exc:
-        raise ConflictError(
-            detail="Concurrent champion promotion conflict",
-            code="CHAMPION_CONFLICT",
-        ) from exc
+        if current_target.get("status") == "champion":
+            return await list_models(db, caller.chain_id, rds=rds)
+
+        current_champ = await db["model_versions"].find_one(
+            {"chain_id": caller.chain_id, "status": "champion"}
+        )
+        current_champ_id = (
+            str(current_champ["model_version_id"]) if current_champ is not None else None
+        )
+        if current_champ_id is not None and current_champ_id != expected_champ_id:
+            # Another concurrent request promoted a different model while gates were evaluated
+            raise ConflictError(
+                detail="Concurrent champion promotion conflict",
+                code="CHAMPION_CONFLICT",
+            )
+
+        try:
+            # Archive any other active champion in caller.chain_id before activating target
+            await db["model_versions"].update_many(
+                {
+                    "chain_id": caller.chain_id,
+                    "status": "champion",
+                    "model_version_id": {"$ne": model_version_id},
+                },
+                {"$set": {"status": "archived"}},
+            )
+            res = await db["model_versions"].update_one(
+                {"chain_id": caller.chain_id, "model_version_id": model_version_id},
+                {
+                    "$set": {
+                        "status": "champion",
+                        "promoted_at": now_dt,
+                        "promoted_by": actor,
+                    }
+                },
+            )
+            if res.matched_count == 0:
+                raise NotFoundError(
+                    detail=f"Model version '{model_version_id}' not found",
+                    code="MODEL_NOT_FOUND",
+                )
+        except DuplicateKeyError as exc:
+            raise ConflictError(
+                detail="Concurrent champion promotion conflict",
+                code="CHAMPION_CONFLICT",
+            ) from exc
 
     promoted_doc = await db["model_versions"].find_one(
         {"chain_id": caller.chain_id, "model_version_id": model_version_id}
@@ -364,7 +526,7 @@ async def promote_model(
                 _job_id=f"infer:{caller.chain_id}:{today_str}:{model_version_id}",
             )
 
-    return await list_models(db, caller.chain_id)
+    return await list_models(db, caller.chain_id, rds=rds)
 
 
 async def trigger_chain_backtest(
