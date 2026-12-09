@@ -89,7 +89,7 @@ async def test_csv_ingest_valid_and_naive_myt_and_dedup(
         files={"file": ("sales_adj.csv", csv_modified.encode("utf-8"), "text/csv")},
     )
     assert mod_resp.status_code == 200
-    assert mod_resp.json()["duplicateRows"] == 1  # unchanged 15/11 09:00 skipped
+    assert mod_resp.json()["duplicateRows"] == 1  # unchanged d_slash 09:00 skipped
 
     d0_after = (
         await db["sales"]

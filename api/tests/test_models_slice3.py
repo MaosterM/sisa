@@ -331,3 +331,19 @@ async def test_concurrent_global_scope_promote_no_500_and_single_champion(
         .to_list(length=10)
     )
     assert len(mamak_champs) == 1
+
+    # Verify concurrent GET /v1/models + GET /backtests never observe half-cloned tenant docs
+    fresh_hdrs = chain_headers("chn_concurrent_read_test", role="ds_admin")
+    assert await db["model_versions"].count_documents({"chain_id": "chn_concurrent_read_test"}) == 0
+    mixed_responses = await asyncio.gather(
+        api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=fresh_hdrs),
+        api_client.get("/v1/models", headers=fresh_hdrs),
+        api_client.get("/v1/models/lgbm_q_v2.5.0/backtests", headers=fresh_hdrs),
+        api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=fresh_hdrs),
+    )
+    for mr in mixed_responses:
+        assert mr.status_code in {200, 409}, f"Unexpected status {mr.status_code}: {mr.text}"
+    list_body = mixed_responses[1].json()
+    assert len(list_body["versions"]) >= 3
+    assert any(v["modelVersionId"] == "lgbm_q_v2.5.0" for v in list_body["versions"])
+    assert mixed_responses[2].json()["modelVersionId"] == "lgbm_q_v2.5.0"
