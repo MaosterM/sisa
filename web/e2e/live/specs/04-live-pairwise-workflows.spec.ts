@@ -119,8 +119,21 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       const patchPromise = page.waitForResponse(
         (res) => res.request().method() === 'PATCH' && res.url().includes('/v1/items/itm_curry_puff'),
       );
+      const itemsRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/items') &&
+          res.status() === 200,
+      );
+      const outletsRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/outlets') &&
+          res.status() === 200,
+      );
       await page.getByTestId('save-economics-btn').click();
       expect((await patchPromise).status()).toBe(200);
+      await Promise.all([itemsRefresh, outletsRefresh]);
 
       await clearLocalStorageOnly(page);
       await page.goto('/today', { waitUntil: 'networkidle' });
@@ -132,19 +145,36 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       expect(todayQ % 5, `Expected Q* (${todayQ}) rounded to batchSize=5`).toBe(0);
 
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
-      // Await the 24h series response before reading forecast-peak-q
+      // Ensure Curry Puff is selected even when /v1/items sorts HOT-LKS-02 first
+      const itemTrigger = page.getByRole('combobox', { name: 'Select Forecast Menu Item' });
+      if (!/Curry Puff/i.test(await itemTrigger.innerText())) {
+        const curryFcPromise = page.waitForResponse(
+          (res) =>
+            res.request().method() === 'GET' &&
+            res.url().includes('/v1/forecasts') &&
+            !res.url().includes('/grid') &&
+            res.url().includes('itemId=itm_curry_puff') &&
+            res.status() === 200,
+        );
+        await selectRadixOption(page, 'Select Forecast Menu Item', /Curry Puff/i);
+        await curryFcPromise;
+      }
+      // Await the 24h series response and React render before reading forecast-peak-q
       const fc1dPromise = page.waitForResponse(
         (res) =>
           res.request().method() === 'GET' &&
           res.url().includes('/v1/forecasts') &&
           !res.url().includes('/grid') &&
+          res.url().includes('itemId=itm_curry_puff') &&
           res.url().includes('days=1') &&
           res.status() === 200,
       );
       await page.getByRole('tab', { name: '24h (24)' }).click();
       await fc1dPromise;
-      const peakQ = Number.parseInt(await page.getByTestId('forecast-peak-q').innerText(), 10);
-      expect(peakQ % 5).toBe(0);
+      await expect(async () => {
+        const peakQ = Number.parseInt(await page.getByTestId('forecast-peak-q').innerText(), 10);
+        expect(peakQ % 5).toBe(0);
+      }).toPass();
     } finally {
       await restoreItemBaseline(page, 'itm_curry_puff', baselineItem);
     }
@@ -180,6 +210,22 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
           res.request().method() === 'POST' &&
           res.url().includes(`/v1/models/${candidate!.modelVersionId}/promote`),
       );
+      const modelsRefresh = qualifyingChallenger
+        ? page.waitForResponse(
+            (res) =>
+              res.request().method() === 'GET' &&
+              /\/v1\/models$/.test(res.url()) &&
+              res.status() === 200,
+          )
+        : null;
+      const backtestsRefresh = qualifyingChallenger
+        ? page.waitForResponse(
+            (res) =>
+              res.request().method() === 'GET' &&
+              /\/v1\/models\/[^/]+\/backtests$/.test(res.url()) &&
+              res.status() === 200,
+          )
+        : null;
       await page.getByTestId(`promote-btn-${candidate!.modelVersionId}`).click();
       await page.getByRole('button', { name: 'Confirm Promotion' }).click();
       const promoteRes = await promotePromise;
@@ -189,6 +235,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
         : initialChampionId;
       if (qualifyingChallenger) {
         expect(promoteRes.status()).toBe(200);
+        await Promise.all([modelsRefresh!, backtestsRefresh!]);
       } else {
         expect(promoteRes.status()).toBe(422);
         const errBody = (await promoteRes.json()) as { code?: string };
@@ -360,6 +407,22 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
           res.request().method() === 'POST' &&
           res.url().includes(`/v1/models/${candidate!.modelVersionId}/promote`),
       );
+      const modelsRefresh = qualifyingChallenger
+        ? page.waitForResponse(
+            (res) =>
+              res.request().method() === 'GET' &&
+              /\/v1\/models$/.test(res.url()) &&
+              res.status() === 200,
+          )
+        : null;
+      const backtestsRefresh = qualifyingChallenger
+        ? page.waitForResponse(
+            (res) =>
+              res.request().method() === 'GET' &&
+              /\/v1\/models\/[^/]+\/backtests$/.test(res.url()) &&
+              res.status() === 200,
+          )
+        : null;
       await page.getByTestId(`promote-btn-${candidate!.modelVersionId}`).click();
       await page.getByRole('button', { name: 'Confirm Promotion' }).click();
       const promoteRes = await promotePromise;
@@ -369,6 +432,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
         : initialChampionId;
       if (qualifyingChallenger) {
         expect(promoteRes.status()).toBe(200);
+        await Promise.all([modelsRefresh!, backtestsRefresh!]);
       } else {
         expect(promoteRes.status()).toBe(422);
         const errBody = (await promoteRes.json()) as { code?: string };
@@ -402,6 +466,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
     await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+    await expect(page.getByText(/Profile saved/i)).toBeVisible();
 
     await warmUpServiceWorker(page, '/today');
     await assertMinTapTargets(page, 44, 'main');
@@ -448,6 +513,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
     await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+    await expect(page.getByText(/Profile saved/i)).toBeVisible();
 
     await warmUpServiceWorker(page, '/today');
     await expect(page.getByTestId('online-status-badge')).toContainText(/Online/i);
@@ -489,7 +555,27 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       // 4. Reconnect & sync all queued mutations
       await page.unroute('**/v1/**');
       await context.setOffline(false);
+      // Await both replayed PATCH mutations and the /today invalidation refetch before clearing storage
+      const syncToastPatch = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'PATCH' &&
+          res.url().includes(`/v1/prep/tasks/${toastId}`) &&
+          res.status() < 300,
+      );
+      const syncNasiPatch = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'PATCH' &&
+          res.url().includes(`/v1/prep/tasks/${nasiId}`) &&
+          res.status() < 300,
+      );
+      const syncTodayRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/prep/today') &&
+          res.status() === 200,
+      );
       await page.getByRole('button', { name: /Sync Now \(2\)/i }).click();
+      await Promise.all([syncToastPatch, syncNasiPatch, syncTodayRefresh]);
       await expect(page.getByText(/Pending Sync/i)).toHaveCount(0);
 
       // 5. Clear browser storage & reload -> all 3 mutations persist from MongoDB/Redis
@@ -521,20 +607,39 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await selectRadixOption(page, 'Workspace Role', 'HQ Ops Manager');
     await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+    await expect(page.getByText(/Profile saved/i)).toBeVisible();
 
     await page.goto('/forecasts', { waitUntil: 'networkidle' });
     await page.getByRole('tab', { name: '7d (168)' }).click();
     const wpklSig = await assertVisxFanChart(page, { requireLastWeekLabel: true });
     await assertTanStackGridCapabilities(page, { expectVirtualSubsetMinTotal: 168 });
 
-    // Switch to Kota Bharu Central (FRI_SAT, Group A)
+    // Switch to Kota Bharu Central (FRI_SAT, Group A) and await live forecast fetch before asserting chart
+    const kbFcPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        res.url().includes('/v1/forecasts') &&
+        !res.url().includes('/grid') &&
+        res.url().includes('outletId=out_kb_04') &&
+        res.status() === 200,
+    );
     await selectRadixOption(page, 'Select Forecast Outlet', /Kota Bharu Central/i);
+    await kbFcPromise;
     await expect(page.locator('main')).toContainText(/FRI_SAT/i);
     const kbSig = await assertVisxFanChart(page, { requireLastWeekLabel: true });
     expect(kbSig.pathSignature).not.toEqual(wpklSig.pathSignature);
 
     await page.goto('/today', { waitUntil: 'networkidle' });
+    // Await live /v1/prep/today fetch for out_kb_04 so initialData does not race assertZeroDecorativeAnimations
+    const kbPrepPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        res.url().includes('/v1/prep/today') &&
+        res.url().includes('outletId=out_kb_04') &&
+        res.status() === 200,
+    );
     await selectRadixOption(page, 'Select Outlet for Prep List', /Kota Bharu Central/i);
+    await kbPrepPromise;
     await expect(page.locator('[data-testid^="prep-card-tsk_out_kb_04_"]').first()).toBeVisible();
     await assertZeroDecorativeAnimations(page);
   });
@@ -559,6 +664,20 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
           !res.url().includes('/summary') &&
           res.status() === 201,
       );
+      // Await post-mutation invalidation refetches so navigating to /settings never aborts them
+      const wasteSummaryRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/waste-logs/summary') &&
+          res.status() === 200,
+      );
+      const wasteListRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/waste-logs') &&
+          !res.url().includes('/summary') &&
+          res.status() === 200,
+      );
       await page.getByRole('button', { name: 'Teh Tarik' }).click();
       await page.getByLabel('Waste quantity units').fill('8');
       await page.getByRole('button', { name: 'End-of-day unsold' }).click();
@@ -566,6 +685,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       await page.getByTestId('submit-waste-btn').click();
 
       const logged = (await (await wastePost).json()) as { myrLoss: number; kg: number };
+      await Promise.all([wasteSummaryRefresh, wasteListRefresh]);
       expect(logged.myrLoss).toBeGreaterThan(0);
       expect(logged.kg).toBeGreaterThan(0);
 
@@ -601,12 +721,35 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       const patchPromise = page.waitForResponse(
         (res) => res.request().method() === 'PATCH' && res.url().includes('/v1/items/itm_teh_tarik'),
       );
+      // Await settings query invalidation refetches before clearing storage
+      const itemsRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/items') &&
+          res.status() === 200,
+      );
+      const outletsRefresh = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/outlets') &&
+          res.status() === 200,
+      );
       await page.getByTestId('save-economics-btn').click();
       expect((await patchPromise).status()).toBe(200);
+      await Promise.all([itemsRefresh, outletsRefresh]);
 
       await clearLocalStorageOnly(page);
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
+      const tehFcPromise = page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes('/v1/forecasts') &&
+          !res.url().includes('/grid') &&
+          res.url().includes('itemId=itm_teh_tarik') &&
+          res.status() === 200,
+      );
       await selectRadixOption(page, 'Select Forecast Menu Item', /Teh Tarik/i);
+      await tehFcPromise;
       await expect(page.getByTestId('forecast-cr-value')).toHaveText(expectedCr);
     } finally {
       await restoreItemBaseline(page, 'itm_teh_tarik', baselineTeh);
@@ -621,6 +764,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await selectRadixOption(page, 'Workspace Role', 'Data Scientist / Admin');
     await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+    await expect(page.getByText(/Profile saved/i)).toBeVisible();
 
     const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
       role: 'ds_admin',
@@ -660,6 +804,22 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
           res.request().method() === 'POST' &&
           res.url().includes(`/v1/models/${candidate!.modelVersionId}/promote`),
       );
+      const modelsRefresh = qualifyingChallenger
+        ? page.waitForResponse(
+            (res) =>
+              res.request().method() === 'GET' &&
+              /\/v1\/models$/.test(res.url()) &&
+              res.status() === 200,
+          )
+        : null;
+      const backtestsRefresh = qualifyingChallenger
+        ? page.waitForResponse(
+            (res) =>
+              res.request().method() === 'GET' &&
+              /\/v1\/models\/[^/]+\/backtests$/.test(res.url()) &&
+              res.status() === 200,
+          )
+        : null;
       await page.getByTestId(`promote-btn-${candidate!.modelVersionId}`).click();
       await page.getByRole('button', { name: 'Confirm Promotion' }).click();
       const promoteRes = await promotePromise;
@@ -669,6 +829,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
         : initialChampionId;
       if (qualifyingChallenger) {
         expect(promoteRes.status()).toBe(200);
+        await Promise.all([modelsRefresh!, backtestsRefresh!]);
       } else {
         expect(promoteRes.status()).toBe(422);
         const errBody = (await promoteRes.json()) as { code?: string };

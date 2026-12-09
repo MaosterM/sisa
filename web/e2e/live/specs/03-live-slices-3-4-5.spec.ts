@@ -106,6 +106,8 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     const beforeSummary = await getWasteSummary(page);
     const baselineMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
     const baselineKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
+    // Capture UI ledger count (unfiltered limit=200) separately from 7-day /summary entryCount
+    const baselineCount = Number.parseInt(await page.getByTestId('waste-entry-count').innerText(), 10);
 
     const postWastePromise = page.waitForResponse(
       (res) =>
@@ -113,6 +115,19 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
         res.url().includes('/v1/waste-logs') &&
         !res.url().includes('/summary') &&
         res.status() === 201,
+    );
+    const wasteSummaryRefresh = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        res.url().includes('/v1/waste-logs/summary') &&
+        res.status() === 200,
+    );
+    const wasteListRefresh = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        res.url().includes('/v1/waste-logs') &&
+        !res.url().includes('/summary') &&
+        res.status() === 200,
     );
 
     await page.getByRole('button', { name: 'Curry Puff (Karipap)' }).click();
@@ -122,11 +137,12 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
 
     const createdRes = await postWastePromise;
     const createdEntry = (await createdRes.json()) as { myrLoss: number; kg: number; qtyUnits: number };
+    await Promise.all([wasteSummaryRefresh, wasteListRefresh]);
     expect(createdEntry.qtyUnits).toBe(10);
     expect(createdEntry.myrLoss).toBeGreaterThan(0);
     expect(createdEntry.kg).toBeGreaterThan(0);
 
-    // Assert authoritative MongoDB summary deltas (immune to GET /v1/waste-logs limit=50 pagination)
+    // Assert authoritative MongoDB summary deltas (immune to GET /v1/waste-logs limit=200 pagination)
     const afterSummary = await getWasteSummary(page);
     expect(afterSummary.entryCount).toBe(beforeSummary.entryCount + 1);
     expect(afterSummary.totalMyrLoss).toBeCloseTo(
@@ -139,7 +155,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     const expectedUiKg = Number((baselineKg + createdEntry.kg).toFixed(2));
     const liveUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
     const liveUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
-    if (beforeSummary.entryCount < 50 || Math.abs(liveUiMyr - afterSummary.totalMyrLoss) < 0.02) {
+    if (baselineCount < 200) {
       expect(liveUiMyr).toBeCloseTo(expectedUiMyr, 2);
       expect(liveUiKg).toBeCloseTo(expectedUiKg, 2);
     }
@@ -158,8 +174,8 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
 
     const reloadedUiMyr = parseMyrText(await page.getByTestId('waste-total-myr').innerText());
     const reloadedUiKg = parseKgText(await page.getByTestId('waste-total-kg').innerText());
-    if (beforeSummary.entryCount < 50 || Math.abs(reloadedUiMyr - reloadedSummary.totalMyrLoss) < 0.02) {
-      await expect(page.getByTestId('waste-entry-count')).toHaveText(`${beforeSummary.entryCount + 1}`);
+    if (baselineCount < 200) {
+      await expect(page.getByTestId('waste-entry-count')).toHaveText(`${baselineCount + 1}`);
       expect(reloadedUiMyr).toBeCloseTo(expectedUiMyr, 2);
       expect(reloadedUiKg).toBeCloseTo(expectedUiKg, 2);
     } else {
