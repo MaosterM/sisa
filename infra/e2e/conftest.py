@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
@@ -165,6 +166,16 @@ def purge_chain_state(
     chain_id: str,
 ) -> None:
     """Delete all MongoDB docs and Redis cache keys scoped to an ephemeral test chain."""
+    # Wait for any in-flight ARQ jobs (recompute/infer/backtest) for this chain before deleting docs.
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        in_flight = any(redis_client.scan_iter(f"arq:job:*:{chain_id}:*")) or any(
+            redis_client.scan_iter(f"arq:in-progress:*:{chain_id}:*")
+        )
+        if not in_flight:
+            break
+        time.sleep(0.2)
+
     # Time-series collection stores chain_id under meta.chain_id.
     mongo_db["sales"].delete_many({"meta.chain_id": chain_id})
     for coll_name in (
@@ -182,7 +193,11 @@ def purge_chain_state(
         mongo_db[coll_name].delete_many({"chain_id": chain_id})
 
     # Clean Redis keys scoped to this ephemeral chain using SCAN (never KEYS).
-    for pattern in (f"sisa:v1:*:{chain_id}*", f"sisa:v1:*:*:{chain_id}*"):
+    for pattern in (
+        f"sisa:v1:*:{chain_id}*",
+        f"sisa:v1:*:*:{chain_id}*",
+        f"arq:result:*:{chain_id}*",
+    ):
         cursor = 0
         while True:
             cursor, keys = redis_client.scan(cursor=cursor, match=pattern, count=200)
@@ -264,6 +279,24 @@ def restore_champion_state(
         yield
     finally:
         if orig_champion_id:
+            # Wait for any in-flight ARQ infer_chain_forecasts job before restoring DB/Redis state.
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                in_flight = any(
+                    redis_client.scan_iter(f"arq:job:infer:{e2e_config.chain_id}:{today_myt}:*")
+                ) or any(
+                    redis_client.scan_iter(
+                        f"arq:in-progress:infer:{e2e_config.chain_id}:{today_myt}:*"
+                    )
+                )
+                job_run = mongo_db["job_runs"].find_one(
+                    {"chain_id": e2e_config.chain_id, "business_date": today_myt}
+                )
+                running = bool(job_run and job_run.get("status") == "running")
+                if not in_flight and not running:
+                    break
+                time.sleep(0.2)
+
             if orig_scope == "__global__":
                 # If promote_model cloned __global__ into tenant scope, remove cloned tenant docs
                 # and restore forecast tags so the DB returns cleanly to its pre-test state.
@@ -277,30 +310,37 @@ def restore_champion_state(
                     f"restore_{uuid.uuid4().hex[:8]}",
                     ex=48 * 3600,
                 )
-                return
-
-            cur_res = api_client.get_models()
-            if cur_res.status_code == 200 and cur_res.json().get("championModelId") != orig_champion_id:
-                promo_res = api_client.promote_model(orig_champion_id, promoted_by="e2e_restore")
-                if promo_res.status_code not in (200, 201):
-                    # If promotion gates reject rolling back to an initial baseline, restore MongoDB state directly.
-                    orig_versions = {v["modelVersionId"]: v for v in orig_versions_list}
-                    for mv_id, mv_doc in orig_versions.items():
-                        mongo_db["model_versions"].update_one(
-                            {"chain_id": mv_doc.get("chainId", e2e_config.chain_id), "model_version_id": mv_id},
-                            {
-                                "$set": {
-                                    "status": mv_doc["status"],
-                                    "promoted_at": mv_doc.get("promotedAt"),
-                                    "promoted_by": mv_doc.get("promotedBy"),
-                                },
-                            },
-                        )
-                    redis_client.set(
-                        f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}",
-                        f"restore_{uuid.uuid4().hex[:8]}",
-                        ex=48 * 3600,
+            else:
+                cur_res = api_client.get_models()
+                if (
+                    cur_res.status_code == 200
+                    and cur_res.json().get("championModelId") != orig_champion_id
+                ):
+                    promo_res = api_client.promote_model(
+                        orig_champion_id, promoted_by="e2e_restore"
                     )
+                    if promo_res.status_code not in (200, 201):
+                        # If promotion gates reject rolling back to an initial baseline, restore MongoDB state directly.
+                        orig_versions = {v["modelVersionId"]: v for v in orig_versions_list}
+                        for mv_id, mv_doc in orig_versions.items():
+                            mongo_db["model_versions"].update_one(
+                                {
+                                    "chain_id": mv_doc.get("chainId", e2e_config.chain_id),
+                                    "model_version_id": mv_id,
+                                },
+                                {
+                                    "$set": {
+                                        "status": mv_doc["status"],
+                                        "promoted_at": mv_doc.get("promotedAt"),
+                                        "promoted_by": mv_doc.get("promotedBy"),
+                                    },
+                                },
+                            )
+                        redis_client.set(
+                            f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}",
+                            f"restore_{uuid.uuid4().hex[:8]}",
+                            ex=48 * 3600,
+                        )
 
 
 @pytest.fixture
@@ -325,4 +365,11 @@ def cleanup_created_outlets(
             mongo_db["forecasts"].delete_many({"chain_id": cid, "outlet_id": oid})
             mongo_db["prep_tasks"].delete_many({"chain_id": cid, "outlet_id": oid})
             mongo_db["waste_logs"].delete_many({"chain_id": cid, "outlet_id": oid})
+            mongo_db["ingestion_csv_ranges"].delete_many({"chain_id": cid, "outlet_id": oid})
+            mongo_db["ingestion_dedup"].delete_many({"chain_id": cid, "outlet_id": oid})
             redis_client.delete(f"sisa:v1:prep_state:{cid}:{oid}:{today_myt}")
+            # Remove outlet-scoped today/forecast Redis cache keys via SCAN.
+            for pattern in (f"sisa:v1:today:{cid}:{oid}:*", f"sisa:v1:fc:{cid}:{oid}:*"):
+                keys = list(redis_client.scan_iter(pattern))
+                if keys:
+                    redis_client.delete(*keys)

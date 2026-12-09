@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import redis
+from pymongo.database import Database
+
 from conftest import E2EConfig
 from helpers.csv_factory import build_90_day_sales_csv
 from helpers.http_client import SisaApiClient
@@ -32,7 +34,6 @@ from helpers.schemas import (
     WasteLogPageModel,
     assert_no_snake_case_keys,
 )
-from pymongo.database import Database
 
 MYT = ZoneInfo("Asia/Kuala_Lumpur")
 E2E_ROOT = Path(__file__).resolve().parents[1]
