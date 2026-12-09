@@ -19,15 +19,17 @@ async def test_csv_ingest_valid_and_naive_myt_and_dedup(
     """Ingest valid CSV with naive timestamps & aliases, then verify exact & delta dedup."""
     db = test_env["db"]
     hdrs = chain_headers("chn_kopi_kawan")
-    d0 = (today_myt_date() - timedelta(days=5)).isoformat()
-    d1 = (today_myt_date() - timedelta(days=4)).isoformat()
+    # Use dates older than conftest seed_bundle's 40-day sales window so baseline sales start empty.
+    d0 = (today_myt_date() - timedelta(days=50)).isoformat()
+    d_slash = (today_myt_date() - timedelta(days=48)).strftime("%d/%m/%Y")
+    d1 = (today_myt_date() - timedelta(days=47)).isoformat()
 
     csv_body = "\n".join(
         [
             "timestamp,outlet,sku,units_sold,price",
             f"{d0} 08:15,BGS-01,Karipap Ayam,6,RM 3.50",
             f"{d0} 08:15,BGS-01,Karipap Ayam,6,RM 3.50",  # exact intra-file duplicate
-            "15/11/2026 09:00,BGS-01,PST-KRP-01,4,3.50",
+            f"{d_slash} 09:00,BGS-01,PST-KRP-01,4,3.50",
             f"{d1} 10:00,BGS-01,UNKNOWN-SKU-99,2,5.00",
         ]
     )
@@ -78,7 +80,7 @@ async def test_csv_ingest_valid_and_naive_myt_and_dedup(
         [
             "timestamp,outlet,sku,units_sold,price",
             f"{d0} 08:15,BGS-01,Karipap Ayam,10,RM 3.50",
-            "15/11/2026 09:00,BGS-01,PST-KRP-01,4,3.50",
+            f"{d_slash} 09:00,BGS-01,PST-KRP-01,4,3.50",
         ]
     )
     mod_resp = await api_client.post(
