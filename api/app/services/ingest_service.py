@@ -6,7 +6,6 @@ import calendar
 import contextlib
 import csv
 import hashlib
-import hmac
 import io
 import json
 import math
@@ -20,8 +19,11 @@ from uuid import uuid4
 from fastapi import UploadFile
 from pymongo.errors import DuplicateKeyError
 
+from app.config import Settings
 from app.core.context import validate_safe_identifier
-from app.core.errors import SisaApiError, UnprocessableError
+from app.core.errors import InvalidCallerContextError, SisaApiError, UnprocessableError
+from app.core.logging import get_logger
+from app.core.security import decrypt_webhook_secret, verify_hmac_signature
 from app.core.time import MYT_TZ, UTC_TZ, compute_business_date, now_utc, today_myt_date
 from app.db.mongo import round_half_up_float, to_decimal, to_decimal128
 from app.schemas.common import PosProvider
@@ -32,6 +34,9 @@ from app.schemas.ingest import (
     PosWebhookError,
     PosWebhookResponse,
 )
+
+# --- Module Logger ---
+logger = get_logger("ingest")
 
 # --- CSV Validation Constants (Aligned with web/src/lib/csv.ts) ---
 MAX_CSV_BYTES = 25 * 1024 * 1024
@@ -890,28 +895,123 @@ def _normalize_webhook_event(
     )
 
 
-def verify_webhook_signature(
-    secret: str | None,
+# --- Per-Chain POS Webhook Authentication ---
+async def authenticate_pos_webhook(
+    db: Any,
+    settings: Settings,
     raw_body: bytes,
+    key_id: str | None,
+    webhook_key_id_alias: str | None,
     signature_header: str | None,
-) -> None:
-    """Verify optional HMAC-SHA256 webhook signature when POS_WEBHOOK_SECRET is configured."""
-    if not secret:
-        return
-    if not signature_header:
+    expected_chain_id: str | None = None,
+) -> str:
+    """Authenticate per-chain POS webhook via X-Sisa-Key-Id + HMAC-SHA256; return chain_id."""
+    primary_key = key_id.strip() if key_id is not None else ""
+    alias_key = webhook_key_id_alias.strip() if webhook_key_id_alias is not None else ""
+
+    # Reject conflicting primary and transitional alias key headers
+    if primary_key and alias_key and primary_key != alias_key:
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"reason": "conflicting_key_id_headers"},
+        )
+        raise SisaApiError(
+            status_code=401,
+            code="INVALID_WEBHOOK_SIGNATURE",
+            detail="Conflicting webhook key ID headers",
+        )
+
+    effective_key = primary_key or alias_key
+    if not effective_key:
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"reason": "missing_key_id"},
+        )
+        raise SisaApiError(
+            status_code=401,
+            code="INVALID_WEBHOOK_SIGNATURE",
+            detail="Missing X-Sisa-Key-Id header",
+        )
+
+    try:
+        safe_key_id = validate_safe_identifier(effective_key, "keyId")
+    except InvalidCallerContextError as exc:
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"reason": "invalid_key_id_format"},
+        )
+        raise SisaApiError(
+            status_code=401,
+            code="INVALID_WEBHOOK_SIGNATURE",
+            detail="Invalid webhook key ID",
+        ) from exc
+
+    if not signature_header or not signature_header.strip():
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"reason": "missing_signature"},
+        )
         raise SisaApiError(
             status_code=401,
             code="INVALID_WEBHOOK_SIGNATURE",
             detail="Missing X-Sisa-Signature header",
         )
-    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    provided = signature_header.strip().removeprefix("sha256=")
-    if not hmac.compare_digest(expected, provided):
+
+    # Query without projection argument for _InMemoryCollection parity
+    cred_doc = await db["webhook_credentials"].find_one({"key_id": safe_key_id, "is_active": True})
+    if cred_doc is None:
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"reason": "unknown_or_inactive_key"},
+        )
         raise SisaApiError(
             status_code=401,
             code="INVALID_WEBHOOK_SIGNATURE",
-            detail="Invalid webhook HMAC signature",
+            detail="Invalid webhook credentials",
         )
+
+    verified_chain_id = str(cred_doc["chain_id"])
+    try:
+        secret = decrypt_webhook_secret(
+            str(cred_doc.get("secret_ciphertext") or ""),
+            settings.webhook_master_key,
+        )
+    except ValueError as exc:
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"chain_id": verified_chain_id, "reason": "secret_decrypt_failed"},
+        )
+        raise SisaApiError(
+            status_code=401,
+            code="INVALID_WEBHOOK_SIGNATURE",
+            detail="Invalid webhook credentials",
+        ) from exc
+
+    if not verify_hmac_signature(secret, raw_body, signature_header):
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"chain_id": verified_chain_id, "reason": "hmac_mismatch"},
+        )
+        # Unify 401 detail across credential/HMAC/chain failures to prevent key_id oracle
+        raise SisaApiError(
+            status_code=401,
+            code="INVALID_WEBHOOK_SIGNATURE",
+            detail="Invalid webhook credentials",
+        )
+
+    # On /{chainId}, path chainId must match server-verified credential chain_id
+    if expected_chain_id is not None and expected_chain_id.strip() != verified_chain_id:
+        logger.warning(
+            "POS webhook auth rejected",
+            extra={"chain_id": verified_chain_id, "reason": "path_chain_mismatch"},
+        )
+        raise SisaApiError(
+            status_code=401,
+            code="INVALID_WEBHOOK_SIGNATURE",
+            detail="Invalid webhook credentials",
+        )
+
+    return verified_chain_id
 
 
 async def ingest_pos_webhook(
