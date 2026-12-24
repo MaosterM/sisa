@@ -153,18 +153,58 @@ jobs:
 
       - name: Boot stack and verify health endpoints
         run: |
+          set -euo pipefail
+          # --- Boot Compose Stack & Cleanup Trap ---
           docker compose --env-file .env.example up -d
           trap 'docker compose --env-file .env.example logs --tail=50; docker compose --env-file .env.example down -v' EXIT
+
+          # --- 1. Wait for Public Health, SPA & Showcase Endpoints ---
+          ready=0
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:8000/healthz \
-              && curl -fsS http://127.0.0.1:4173/healthz \
+            if curl -fsS -o /dev/null http://127.0.0.1:8000/healthz \
+              && curl -fsS -o /dev/null http://127.0.0.1:4173/healthz \
+              && curl -fsS -o /dev/null http://127.0.0.1:4173/ \
               && curl -fsS -o /dev/null http://127.0.0.1:8000/v1/public/sample-forecast \
               && curl -fsS -o /dev/null http://127.0.0.1:8000/v1/public/model-card \
-              && curl -fsS -o /dev/null -H "X-Sisa-Chain-Id: chn_kopi_kawan" http://127.0.0.1:8000/v1/prep/today; then
-              echo "Compose smoke check passed"
-              exit 0
+              && curl -fsS -o /dev/null http://127.0.0.1:8000/v1/auth/config; then
+              ready=1
+              break
             fi
             sleep 3
           done
-          echo "Compose smoke check timed out"
-          exit 1
+          if [ "$ready" -ne 1 ]; then
+            echo "Compose smoke check timed out waiting for public endpoints"
+            exit 1
+          fi
+
+          # --- 2. Fail-Closed 401 Checks (Unauthenticated & Legacy Header) ---
+          unauth_me_code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/v1/auth/me)
+          [ "$unauth_me_code" = "401" ] || { echo "Expected 401 for unauthenticated /v1/auth/me, got $unauth_me_code"; exit 1; }
+
+          unauth_prep_code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/v1/prep/today)
+          [ "$unauth_prep_code" = "401" ] || { echo "Expected 401 for unauthenticated /v1/prep/today, got $unauth_prep_code"; exit 1; }
+
+          # Legacy X-Sisa-Chain-Id header alone must be rejected
+          legacy_prep_code=$(curl -sS -o /dev/null -w '%{http_code}' -H "X-Sisa-Chain-Id: chn_kopi_kawan" http://127.0.0.1:8000/v1/prep/today)
+          [ "$legacy_prep_code" = "401" ] || { echo "Expected 401 for legacy header /v1/prep/today, got $legacy_prep_code"; exit 1; }
+
+          # --- 3. Authenticate Seeded HQ Ops User (Zero Hardcoded Secrets) ---
+          DEMO_PW=$(python3 -c 'print(next(line.split("=", 1)[1].strip() for line in open(".env.example", encoding="utf-8") if line.startswith("DEMO_USER_PASSWORD=")))')
+          LOGIN_PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"email": "meiling@kopikawan.my", "password": sys.argv[1]}))' "$DEMO_PW")
+          LOGIN_RESP=$(curl -fsS -X POST http://127.0.0.1:8000/v1/auth/login -H "Content-Type: application/json" -d "$LOGIN_PAYLOAD")
+          ACCESS_TOKEN=$(printf '%s' "$LOGIN_RESP" | python3 -c 'import json, sys; tok = json.load(sys.stdin)["accessToken"]; assert isinstance(tok, str) and tok; print(tok)')
+
+          # --- 4. Verify Protected Endpoints, Nginx Proxy & RBAC ---
+          ME_RESP=$(curl -fsS -H "Authorization: Bearer ${ACCESS_TOKEN}" http://127.0.0.1:8000/v1/auth/me)
+          printf '%s' "$ME_RESP" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["chainId"] == "chn_kopi_kawan" and d["role"] == "hq_ops"'
+
+          curl -fsS -o /dev/null -H "Authorization: Bearer ${ACCESS_TOKEN}" http://127.0.0.1:8000/v1/prep/today
+          # Verify Nginx :4173 /v1/ reverse proxy preserves Authorization header
+          curl -fsS -o /dev/null -H "Authorization: Bearer ${ACCESS_TOKEN}" http://127.0.0.1:4173/v1/prep/today
+          curl -fsS -o /dev/null -H "Authorization: Bearer ${ACCESS_TOKEN}" "http://127.0.0.1:8000/v1/forecasts?outletId=out_bangsar_01&itemId=itm_curry_puff"
+
+          # Verify RBAC denies hq_ops on ds_admin-only /v1/users endpoint
+          users_code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${ACCESS_TOKEN}" http://127.0.0.1:8000/v1/users)
+          [ "$users_code" = "403" ] || { echo "Expected 403 for hq_ops on /v1/users, got $users_code"; exit 1; }
+
+          echo "Compose smoke check passed"
