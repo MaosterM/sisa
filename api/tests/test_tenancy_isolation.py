@@ -6,7 +6,10 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from tests.conftest import chain_headers
+
+from app.config import Settings
+from app.core.security import create_access_token
+from tests.conftest import jwt_headers, post_signed_webhook
 
 
 # --- Caller Context Authentication & Validation Tests ---
@@ -17,7 +20,6 @@ from tests.conftest import chain_headers
         ("PATCH", "/v1/prep/tasks/tsk_out_bangsar_01_itm_curry_puff_06"),
         ("GET", "/v1/forecasts?outletId=out_bangsar_01&itemId=itm_curry_puff"),
         ("GET", "/v1/forecasts/grid"),
-        ("POST", "/v1/ingest/pos-webhook"),
         ("GET", "/v1/models"),
         ("POST", "/v1/waste-logs"),
         ("GET", "/v1/waste-logs"),
@@ -29,37 +31,88 @@ from tests.conftest import chain_headers
 async def test_protected_routes_require_caller_chain_context(
     api_client: AsyncClient, method: str, path: str
 ) -> None:
-    """Protected /v1 routes must return 401 MISSING_CALLER_CONTEXT when headers are omitted."""
+    """Protected /v1 user routes must return 401 MISSING_CALLER_CONTEXT without Bearer JWT."""
     resp = await api_client.request(method, path)
     assert resp.status_code == 401
     body = resp.json()
     assert body["code"] == "MISSING_CALLER_CONTEXT"
-    assert "chain context" in body["detail"].lower()
+    assert "bearer" in body["detail"].lower()
 
 
-async def test_bearer_token_and_prototype_pollution_guard(api_client: AsyncClient) -> None:
-    """Support sisa-demo bearer tokens and reject prototype-pollution or conflicting IDs."""
+async def test_pos_webhook_requires_hmac_signature(api_client: AsyncClient) -> None:
+    """Machine-authenticated POS webhook routes must reject missing HMAC with 401."""
+    for path in ("/v1/ingest/pos-webhook", "/v1/ingest/pos-webhook/chn_kopi_kawan"):
+        resp = await api_client.post(path, json={"provider": "storehub", "events": []})
+        assert resp.status_code == 401
+        assert resp.json()["code"] == "INVALID_WEBHOOK_SIGNATURE"
+
+
+async def test_bearer_token_and_prototype_pollution_guard(
+    api_client: AsyncClient, test_env: dict[str, Any]
+) -> None:
+    """Enforce strict JWT auth, reject legacy headers/tokens, and block prototype pollution."""
+    settings: Settings = test_env["settings"]
+    mamak_hdrs = jwt_headers(settings, chain_id="chn_mamak_maju", role="hq_ops")
+
+    # Valid Chain B JWT scopes /v1/outlets to chn_mamak_maju and ignores spoofed X-Sisa-Chain-Id
     ok_resp = await api_client.get(
+        "/v1/outlets",
+        headers={**mamak_hdrs, "X-Sisa-Chain-Id": "chn_kopi_kawan"},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()
+    assert all(o["chainId"] == "chn_mamak_maju" for o in ok_resp.json())
+
+    # Legacy sisa-demo:* bearer tokens and untrusted X-Sisa-* headers must be rejected with 401
+    legacy_bearer = await api_client.get(
         "/v1/outlets",
         headers={"Authorization": "Bearer sisa-demo:chn_mamak_maju:supervisor:usr_sup_01"},
     )
-    assert ok_resp.status_code == 200
-    assert all(o["chainId"] == "chn_mamak_maju" for o in ok_resp.json())
+    assert legacy_bearer.status_code == 401
+    assert legacy_bearer.json()["code"] == "INVALID_CALLER_CONTEXT"
 
-    for bad_id in ("__proto__", "constructor", "prototype"):
-        bad_resp = await api_client.get("/v1/outlets", headers={"X-Sisa-Chain-Id": bad_id})
-        assert bad_resp.status_code == 400
-        assert bad_resp.json()["code"] == "INVALID_IDENTIFIER"
+    legacy_header_only = await api_client.get(
+        "/v1/outlets",
+        headers={"X-Sisa-Chain-Id": "chn_kopi_kawan", "X-Sisa-Role": "hq_ops"},
+    )
+    assert legacy_header_only.status_code == 401
+    assert legacy_header_only.json()["code"] == "MISSING_CALLER_CONTEXT"
 
-    conflict_resp = await api_client.get(
+    legacy_conflict = await api_client.get(
         "/v1/outlets",
         headers={
             "X-Sisa-Chain-Id": "chn_kopi_kawan",
             "Authorization": "Bearer sisa-demo:chn_mamak_maju:hq_ops",
         },
     )
-    assert conflict_resp.status_code == 401
-    assert conflict_resp.json()["code"] == "INVALID_CALLER_CONTEXT"
+    assert legacy_conflict.status_code == 401
+    assert legacy_conflict.json()["code"] == "INVALID_CALLER_CONTEXT"
+
+    # Authenticated prototype-pollution identifiers must return 400 INVALID_IDENTIFIER
+    for bad_id in ("__proto__", "constructor", "prototype"):
+        bad_prep = await api_client.get(f"/v1/prep/today?outletId={bad_id}", headers=mamak_hdrs)
+        assert bad_prep.status_code == 400
+        assert bad_prep.json()["code"] == "INVALID_IDENTIFIER"
+
+        bad_patch = await api_client.patch(
+            f"/v1/outlets/{bad_id}", headers=mamak_hdrs, json={"name": "Hack"}
+        )
+        assert bad_patch.status_code == 400
+        assert bad_patch.json()["code"] == "INVALID_IDENTIFIER"
+
+        bad_jwt, _, _ = create_access_token(
+            user_id="usr_mmj_hq",
+            chain_id=bad_id,
+            role="hq_ops",
+            outlet_ids=[],
+            settings=settings,
+        )
+        bad_token_resp = await api_client.get(
+            "/v1/outlets",
+            headers={"Authorization": f"Bearer {bad_jwt}"},
+        )
+        assert bad_token_resp.status_code == 401
+        assert bad_token_resp.json()["code"] == "INVALID_CALLER_CONTEXT"
 
 
 # --- Cross-Chain Read/Write Isolation Tests ---
@@ -67,8 +120,10 @@ async def test_cross_chain_read_and_write_isolation(
     api_client: AsyncClient, test_env: dict[str, Any]
 ) -> None:
     """Chain A (chn_kopi_kawan) cannot read or mutate Chain B (chn_mamak_maju) data."""
-    kopi_hdrs = chain_headers("chn_kopi_kawan")
-    mamak_hdrs = chain_headers("chn_mamak_maju")
+    settings: Settings = test_env["settings"]
+    kopi_hdrs = jwt_headers(settings, chain_id="chn_kopi_kawan", role="hq_ops")
+    kopi_sup_hdrs = jwt_headers(settings, chain_id="chn_kopi_kawan", role="supervisor")
+    mamak_hdrs = jwt_headers(settings, chain_id="chn_mamak_maju", role="hq_ops")
 
     # 1. Outlets & Items isolation
     kopi_outlets = (await api_client.get("/v1/outlets", headers=kopi_hdrs)).json()
@@ -98,7 +153,7 @@ async def test_cross_chain_read_and_write_isolation(
     assert (
         await api_client.patch(
             f"/v1/prep/tasks/tsk_{mamak_oid}_{mamak_iid}_06",
-            headers=kopi_hdrs,
+            headers=kopi_sup_hdrs,
             json={"status": "completed", "actualPreppedQty": 5},
         )
     ).status_code == 404
@@ -204,10 +259,8 @@ async def test_cross_chain_read_and_write_isolation(
             }
         ],
     }
-    res_kopi = await api_client.post("/v1/ingest/pos-webhook", headers=kopi_hdrs, json=webhook_body)
-    res_mamak = await api_client.post(
-        "/v1/ingest/pos-webhook", headers=mamak_hdrs, json=webhook_body
-    )
+    res_kopi = await post_signed_webhook(api_client, webhook_body, chain_id="chn_kopi_kawan")
+    res_mamak = await post_signed_webhook(api_client, webhook_body, chain_id="chn_mamak_maju")
     assert res_kopi.status_code == 200 and res_kopi.json()["acceptedCount"] == 1
     assert res_mamak.status_code == 200 and res_mamak.json()["acceptedCount"] == 1
 
@@ -241,7 +294,7 @@ async def test_cross_chain_read_and_write_isolation(
 
     promo_kopi = await api_client.post(
         "/v1/models/lgbm_q_v2.5.0/promote",
-        headers=chain_headers("chn_kopi_kawan", role="ds_admin"),
+        headers=jwt_headers(settings, chain_id="chn_kopi_kawan", role="ds_admin"),
     )
     assert promo_kopi.status_code == 200
     assert promo_kopi.json()["championModelId"] == "lgbm_q_v2.5.0"
