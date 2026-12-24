@@ -13,7 +13,6 @@ import type {
   PrepTask,
   SchoolGroup,
   SettingsPersistedState,
-  TeamMember,
   TodayPrepPersistedState,
   WasteLogEntry,
   WeekendPattern,
@@ -836,36 +835,11 @@ export const FIXTURE_INITIAL_WASTE_LOGS: WasteLogEntry[] = [
   },
 ];
 
-export const FIXTURE_TEAM_MEMBERS: TeamMember[] = [
-  {
-    userId: 'usr_sup_ali',
-    name: 'Ali Rahman',
-    email: 'ali@kopikawan.my',
-    role: 'supervisor',
-    assignedOutlets: ['out_bangsar_01', 'out_ss2_05'],
-  },
-  {
-    userId: 'usr_hq_mei',
-    name: 'Mei Ling Tan',
-    email: 'meiling@kopikawan.my',
-    role: 'hq_ops',
-    assignedOutlets: FIXTURE_OUTLETS.map((o) => o.outletId),
-  },
-  {
-    userId: 'usr_ds_admin',
-    name: 'Farid Hakim',
-    email: 'farid@kopikawan.my',
-    role: 'ds_admin',
-    assignedOutlets: FIXTURE_OUTLETS.map((o) => o.outletId),
-  },
-];
+// --- Section: PDPA-Safe Default Persisted State Builders (Zero Raw Staff PII) ---
 
 export function getDefaultOnboardingState(): OnboardingState {
   return {
     chainId: 'chn_kopi_kawan',
-    signedInRole: 'hq_ops',
-    signedInEmail: 'meiling@kopikawan.my',
-    signedInAtMyt: `${SAMPLE_BUSINESS_DATE}T08:00:00+08:00`,
     chainName: 'Kopi Kawan Malaysia Sdn Bhd',
     connectionMode: 'csv',
     posProvider: 'storehub',
@@ -911,7 +885,6 @@ export function getDefaultSettingsState(): SettingsPersistedState {
   return {
     outlets: FIXTURE_OUTLETS,
     items: FIXTURE_MENU_ITEMS,
-    teamMembers: FIXTURE_TEAM_MEMBERS,
     updatedAtMyt: '2026-11-26T01:00:00+08:00',
   };
 }

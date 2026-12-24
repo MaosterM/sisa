@@ -25,7 +25,9 @@ import {
   checkApiReachable,
   createItem,
   createOutlet,
+  createUser,
   createWasteLog,
+  fetchAuthConfig,
   fetchForecastSeries,
   fetchForecastsGrid,
   fetchItems,
@@ -35,18 +37,27 @@ import {
   fetchPrepToday,
   fetchPublicModelCard,
   fetchPublicSampleForecast,
+  fetchUsers,
   fetchWasteLogs,
   fetchWasteSummary,
   ingestCsv,
   patchItem,
   patchOutlet,
   patchPrepTask,
+  patchUser,
   probeApiReachability,
   promoteModel,
   SisaApiHttpError,
   SisaApiUnavailableError,
   triggerModelBacktest,
 } from '@/lib/api';
+import {
+  clearReplayPausedForReauth,
+  getCurrentSession,
+  markReplayPausedForReauth,
+  registerSameUserReauthHandler,
+  setRegisteredQueryClient,
+} from '@/lib/auth';
 import {
   isSafeIdentifierKey,
   readStorage,
@@ -56,6 +67,8 @@ import {
 } from '@/lib/storage';
 import { computeNewsvendorMetrics, interpolateNewsvendorQty } from '@/lib/utils';
 import type {
+  AdminUser,
+  AuthConfigResponse,
   BacktestFoldResult,
   DataQualityReport,
   DriftPoint,
@@ -75,6 +88,8 @@ import type {
   PrepTodayResponse,
   SettingsPersistedState,
   TodayPrepPersistedState,
+  UserCreateBody,
+  UserPatchBody,
   WasteDaySummary,
   WasteLogEntry,
   WasteReason,
@@ -163,7 +178,7 @@ export function useOnlineStatus(): boolean {
 // --- Section 2: TanStack Query Client & Cache Keys ---
 
 export function createSisaQueryClient(): QueryClient {
-  return new QueryClient({
+  const qc = new QueryClient({
     defaultOptions: {
       queries: {
         networkMode: 'offlineFirst',
@@ -177,9 +192,15 @@ export function createSisaQueryClient(): QueryClient {
       },
     },
   });
+  // Register global QueryClient so logout/401 tablet wipe clears in-memory query cache
+  setRegisteredQueryClient(qc);
+  registerSameUserReauthHandler(() => replayPendingMutationsNow(qc));
+  return qc;
 }
 
 export const sisaQueryKeys = {
+  authConfig: ['auth', 'config'] as const,
+  users: ['app', 'users'] as const,
   landingSample: ['public', 'landing-sample'] as const,
   publicModelCard: ['public', 'model-card'] as const,
   onboarding: ['app', 'onboarding'] as const,
@@ -311,36 +332,116 @@ export function useOnboardingState() {
   });
 }
 
+/** Build role-safe supervisor outlets from /v1/auth/me assignedOutlets without calling /v1/outlets. */
+function buildSupervisorSettingsFallback(
+  prev: SettingsPersistedState,
+): SettingsPersistedState {
+  const session = getCurrentSession();
+  if (!session || session.role !== 'supervisor') {
+    return prev;
+  }
+  const nowMyt = getNowMytIsoString();
+  const prevOutletById = new Map(prev.outlets.map((o) => [o.outletId, o]));
+  const outlets: Outlet[] =
+    session.assignedOutlets.length > 0
+      ? session.assignedOutlets.map((ao) => {
+          const existing = prevOutletById.get(ao.outletId);
+          if (existing && existing.chainId === session.chainId) {
+            return { ...existing, name: ao.name, state: ao.state };
+          }
+          return {
+            outletId: ao.outletId,
+            chainId: session.chainId,
+            code: ao.outletId,
+            name: ao.name,
+            state: ao.state,
+            weekendPattern:
+              ao.state === 'Kelantan' || ao.state === 'Terengganu' ? 'FRI_SAT' : 'SAT_SUN',
+            schoolGroup:
+              ao.state === 'Kelantan' || ao.state === 'Terengganu' || ao.state === 'Kedah'
+                ? 'A'
+                : 'B',
+            timezone: 'Asia/Kuala_Lumpur',
+            businessDayCutoffHour: 0,
+            halalStatus: 'halal_certified',
+            operatingHours: { openHour: 6, closeHour: 22, is24h: false },
+            stations: ['Kopi Bar', 'Toast & Egg', 'Hot Kitchen', 'Pastry Counter'],
+            posProvider: 'storehub',
+            isActive: true,
+            updatedAt: nowMyt,
+          };
+        })
+      : prev.outlets.filter(
+          (o) =>
+            o.chainId === session.chainId &&
+            (session.outletIds.length === 0 || session.outletIds.includes(o.outletId)),
+        );
+
+  const items =
+    prev.items.length > 0 && prev.items[0]?.chainId === session.chainId
+      ? prev.items
+      : session.chainId === 'chn_kopi_kawan'
+        ? getDefaultSettingsState().items
+        : prev.items;
+
+  if (outlets.length === 0 || items.length === 0) {
+    return prev;
+  }
+
+  return writeStorage<SettingsPersistedState>(STORAGE_KEYS.SETTINGS, {
+    outlets,
+    items,
+    updatedAtMyt: nowMyt,
+  });
+}
+
 export function useSettingsState() {
   return useQuery<SettingsPersistedState>({
     queryKey: sisaQueryKeys.settings,
     queryFn: async () => {
+      const prev = readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+      const session = getCurrentSession();
+      // Supervisors receive 403 on /v1/outlets and /v1/items; synthesize strictly from /v1/auth/me
+      if (session?.role === 'supervisor') {
+        return buildSupervisorSettingsFallback(prev);
+      }
       if (!(await checkApiReachable())) {
-        return readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+        return prev;
       }
       try {
         const [outlets, itemsPage] = await Promise.all([
           fetchOutlets(),
           fetchItems(undefined, 200),
         ]);
-        const prev = readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
         if (outlets.length === 0 || itemsPage.items.length === 0) {
           return prev;
         }
         return writeStorage<SettingsPersistedState>(STORAGE_KEYS.SETTINGS, {
           outlets,
           items: itemsPage.items,
-          teamMembers: prev.teamMembers,
           updatedAtMyt: getNowMytIsoString(),
         });
       } catch (err) {
         if (err instanceof SisaApiUnavailableError) {
-          return readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+          return prev;
         }
         throw err;
       }
     },
-    initialData: () => readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState()),
+    initialData: () => {
+      const stored = readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+      const session = getCurrentSession();
+      if (session?.role === 'supervisor' && session.assignedOutlets.length > 0) {
+        const assignedSet = new Set(session.assignedOutlets.map((ao) => ao.outletId));
+        const filtered = stored.outlets.filter(
+          (o) => o.chainId === session.chainId && assignedSet.has(o.outletId),
+        );
+        if (filtered.length > 0) {
+          return { ...stored, outlets: filtered };
+        }
+      }
+      return stored;
+    },
     initialDataUpdatedAt: 0,
   });
 }
@@ -514,6 +615,50 @@ export function useTodayPrep(outletId = 'out_bangsar_01', enabled = true) {
       }
       try {
         const resp = await fetchPrepToday(outletId);
+        // For supervisor on non-default chains, hydrate missing menu items from /v1/prep/today tasks
+        const session = getCurrentSession();
+        if (session?.role === 'supervisor' && resp.tasks.length > 0) {
+          const prevSettings = readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
+          const hasChainItems = prevSettings.items.some((it) => it.chainId === session.chainId);
+          if (!hasChainItems) {
+            const seen = new Map<string, MenuItem>();
+            for (const t of resp.tasks) {
+              if (!isSafeIdentifierKey(t.itemId) || seen.has(t.itemId)) continue;
+              seen.set(t.itemId, {
+                itemId: t.itemId,
+                chainId: session.chainId,
+                skuCode: t.itemId.toUpperCase(),
+                name: t.itemName,
+                category: 'general',
+                station: t.station,
+                unit: 'pcs',
+                unitWeightKg: 0.1,
+                batchSize: 1,
+                shelfLifeHours: 4,
+                unitCostMyr: 1.0,
+                sellingPriceMyr: 3.0,
+                disposalCostMyr: 0,
+                salvageValueMyr: 0,
+                marginCuMyr: 2.0,
+                wasteCostCoMyr: 1.0,
+                criticalRatio: t.criticalRatio,
+                posAliases: [],
+                outletOverrides: {},
+                isActive: true,
+                updatedAt: getNowMytIsoString(),
+              });
+            }
+            const synthesized = Array.from(seen.values());
+            if (synthesized.length > 0) {
+              const supSettings = buildSupervisorSettingsFallback(prevSettings);
+              writeStorage<SettingsPersistedState>(STORAGE_KEYS.SETTINGS, {
+                ...supSettings,
+                items: synthesized,
+                updatedAtMyt: getNowMytIsoString(),
+              });
+            }
+          }
+        }
         const stored = readStorage<TodayPrepPersistedState>(
           STORAGE_KEYS.TODAY_PREP_STATE,
           getDefaultTodayPrepState(),
@@ -1013,7 +1158,7 @@ export function useSelectTodayOutletMutation() {
   });
 }
 
-function enqueuePendingPrepMutation(
+function enqueuePendingMutation(
   state: TodayPrepPersistedState,
   mutation: PendingMutation,
 ): PendingMutation[] {
@@ -1088,9 +1233,10 @@ export function useTogglePrepTaskMutation() {
             actualPreppedQty: updatedTargetTask?.actualPreppedQty,
           };
           const nextPending = isOffline
-            ? enqueuePendingPrepMutation(prev, {
+            ? enqueuePendingMutation(prev, {
                 idempotencyKey,
                 endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                method: 'PATCH',
                 payload: pendingPayload,
                 createdAtMyt: nowMyt,
               })
@@ -1129,9 +1275,10 @@ export function useTogglePrepTaskMutation() {
             getDefaultTodayPrepState(),
             (prev) => ({
               ...prev,
-              pendingMutations: enqueuePendingPrepMutation(prev, {
+              pendingMutations: enqueuePendingMutation(prev, {
                 idempotencyKey,
                 endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                method: 'PATCH',
                 payload: {
                   outletId: vars.outletId,
                   businessDate: activeBusinessDate,
@@ -1192,9 +1339,10 @@ export function useTogglePrepTaskMutation() {
             getDefaultTodayPrepState(),
             (prev) => ({
               ...prev,
-              pendingMutations: enqueuePendingPrepMutation(prev, {
+              pendingMutations: enqueuePendingMutation(prev, {
                 idempotencyKey,
                 endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                method: 'PATCH',
                 payload: {
                   outletId: vars.outletId,
                   businessDate: activeBusinessDate,
@@ -1280,9 +1428,10 @@ export function useOverridePrepQtyMutation() {
             actualPreppedQty: updatedTargetTask?.actualPreppedQty,
           };
           const nextPending = isOffline
-            ? enqueuePendingPrepMutation(prev, {
+            ? enqueuePendingMutation(prev, {
                 idempotencyKey,
                 endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                method: 'PATCH',
                 payload: pendingPayload,
                 createdAtMyt: nowMyt,
               })
@@ -1321,9 +1470,10 @@ export function useOverridePrepQtyMutation() {
             getDefaultTodayPrepState(),
             (prev) => ({
               ...prev,
-              pendingMutations: enqueuePendingPrepMutation(prev, {
+              pendingMutations: enqueuePendingMutation(prev, {
                 idempotencyKey,
                 endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                method: 'PATCH',
                 payload: {
                   outletId: vars.outletId,
                   businessDate: activeBusinessDate,
@@ -1382,9 +1532,10 @@ export function useOverridePrepQtyMutation() {
             getDefaultTodayPrepState(),
             (prev) => ({
               ...prev,
-              pendingMutations: enqueuePendingPrepMutation(prev, {
+              pendingMutations: enqueuePendingMutation(prev, {
                 idempotencyKey,
                 endpoint: `/v1/prep/tasks/${vars.taskId}`,
+                method: 'PATCH',
                 payload: {
                   outletId: vars.outletId,
                   businessDate: activeBusinessDate,
@@ -1427,122 +1578,218 @@ export function useToggleFallbackMutation() {
   });
 }
 
-export function useSyncTodayNowMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async () => {
-      const probe = await probeApiReachability();
-      const current = readStorage<TodayPrepPersistedState>(
-        STORAGE_KEYS.TODAY_PREP_STATE,
-        getDefaultTodayPrepState(),
-      );
+/** Replay queued /v1/prep/tasks/* and /v1/waste-logs mutations; pauses safely on 401 expiry. */
+export async function replayPendingMutationsNow(
+  queryClient?: QueryClient,
+): Promise<TodayPrepPersistedState> {
+  const probe = await probeApiReachability();
+  const current = readStorage<TodayPrepPersistedState>(
+    STORAGE_KEYS.TODAY_PREP_STATE,
+    getDefaultTodayPrepState(),
+  );
 
-      if (!probe.reachable) {
-        if (
-          probe.mode === 'static_html' &&
-          (typeof navigator === 'undefined' || navigator.onLine)
-        ) {
-          return updateStorage<TodayPrepPersistedState>(
-            STORAGE_KEYS.TODAY_PREP_STATE,
-            getDefaultTodayPrepState(),
-            (prev) => ({
-              ...prev,
-              pendingMutations: [],
-              lastSyncedAtMyt: getNowMytIsoString(),
-            }),
-          );
-        }
-        return current;
-      }
-
-      // Replay queued offline prep mutations sequentially; remove only succeeded items
-      const remaining: PendingMutation[] = [];
-      const blockedTaskIds = new Set<string>();
-      const syncedTasksByOutlet = new Map<string, PrepTask[]>();
-
-      for (const mutation of current.pendingMutations ?? []) {
-        if (!mutation.endpoint.startsWith('/v1/prep/tasks/')) {
-          remaining.push(mutation);
-          continue;
-        }
-        const taskId = mutation.endpoint.slice('/v1/prep/tasks/'.length);
-        // Preserve strict per-task FIFO order when an earlier mutation for the same task failed transiently
-        if (blockedTaskIds.has(taskId)) {
-          remaining.push(mutation);
-          continue;
-        }
-        const payload =
-          mutation.payload && typeof mutation.payload === 'object'
-            ? (mutation.payload as Record<string, unknown>)
-            : {};
-        try {
-          const updated = await patchPrepTask(taskId, {
-            outletId:
-              typeof payload.outletId === 'string'
-                ? payload.outletId
-                : current.selectedOutletId,
-            businessDate:
-              typeof payload.businessDate === 'string'
-                ? payload.businessDate
-                : current.businessDate || SAMPLE_BUSINESS_DATE,
-            ...(payload.status === 'pending' ||
-            payload.status === 'completed' ||
-            payload.status === 'skipped'
-              ? { status: payload.status }
-              : {}),
-            ...(typeof payload.actualPreppedQty === 'number' ||
-            payload.actualPreppedQty === null
-              ? { actualPreppedQty: payload.actualPreppedQty }
-              : {}),
-            idempotencyKey: mutation.idempotencyKey,
-          });
-          const list = syncedTasksByOutlet.get(updated.outletId) ?? [];
-          list.push(updated);
-          syncedTasksByOutlet.set(updated.outletId, list);
-        } catch (err) {
-          // Drop permanent 4xx rejections (except auth/rate-limit/timeout) so stale mutations do not block replay
-          if (
-            err instanceof SisaApiHttpError &&
-            err.status >= 400 &&
-            err.status < 500 &&
-            err.status !== 401 &&
-            err.status !== 403 &&
-            err.status !== 408 &&
-            err.status !== 429
-          ) {
-            continue;
-          }
-          blockedTaskIds.add(taskId);
-          remaining.push(mutation);
-        }
-      }
-
-      const nowMyt = getNowMytIsoString();
+  if (!probe.reachable) {
+    if (
+      probe.mode === 'static_html' &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
       return updateStorage<TodayPrepPersistedState>(
         STORAGE_KEYS.TODAY_PREP_STATE,
         getDefaultTodayPrepState(),
-        (prev) => {
-          let nextMap = prev.tasksByOutlet;
-          for (const [outletKey, syncedTasks] of syncedTasksByOutlet.entries()) {
-            const existing = getOwnOutletTasks(nextMap, outletKey) ?? [];
-            const byId = new Map(syncedTasks.map((t) => [t.taskId, t]));
-            const merged = existing.map((t) => byId.get(t.taskId) ?? t);
-            // Re-apply remaining failed mutations so newer local edits are not overwritten by older synced ones
-            const overlaid = overlayPendingPrepMutations(merged, outletKey, remaining);
-            nextMap = cloneAndSetOutletTasks(nextMap, outletKey, overlaid);
-          }
-          return {
-            ...prev,
-            tasksByOutlet: nextMap,
-            pendingMutations: remaining,
-            lastSyncedAtMyt: remaining.length === 0 ? nowMyt : prev.lastSyncedAtMyt,
-          };
-        },
+        (prev) => ({
+          ...prev,
+          pendingMutations: [],
+          lastSyncedAtMyt: getNowMytIsoString(),
+        }),
       );
+    }
+    return current;
+  }
+
+  const queue = current.pendingMutations ?? [];
+  const remaining: PendingMutation[] = [];
+  const blockedTaskIds = new Set<string>();
+  const syncedTasksByOutlet = new Map<string, PrepTask[]>();
+  const syncedWasteByKey = new Map<string, WasteLogEntry>();
+  let pausedOnAuth = false;
+
+  for (let idx = 0; idx < queue.length; idx += 1) {
+    const mutation = queue[idx];
+
+    if (mutation.endpoint === '/v1/waste-logs') {
+      const payload =
+        mutation.payload && typeof mutation.payload === 'object'
+          ? (mutation.payload as Record<string, unknown>)
+          : {};
+      try {
+        const created = await createWasteLog({
+          outletId: String(payload.outletId ?? current.selectedOutletId),
+          itemId: String(payload.itemId ?? ''),
+          qtyUnits: Math.max(1, Math.round(Number(payload.qtyUnits) || 1)),
+          ...(typeof payload.kg === 'number' && Number.isFinite(payload.kg)
+            ? { kg: payload.kg }
+            : {}),
+          reason: (payload.reason as WasteReason) ?? 'other',
+          ...(typeof payload.notes === 'string' && payload.notes.trim()
+            ? { notes: payload.notes.trim() }
+            : {}),
+          ...(typeof payload.businessDate === 'string'
+            ? { businessDate: payload.businessDate }
+            : {}),
+          idempotencyKey: mutation.idempotencyKey,
+        });
+        syncedWasteByKey.set(mutation.idempotencyKey, created);
+      } catch (err) {
+        if (err instanceof SisaApiHttpError && err.status === 401) {
+          pausedOnAuth = true;
+          markReplayPausedForReauth();
+          remaining.push(...queue.slice(idx));
+          break;
+        }
+        if (
+          err instanceof SisaApiHttpError &&
+          err.status >= 400 &&
+          err.status < 500 &&
+          err.status !== 403 &&
+          err.status !== 408 &&
+          err.status !== 429
+        ) {
+          continue;
+        }
+        remaining.push(mutation);
+      }
+      continue;
+    }
+
+    if (!mutation.endpoint.startsWith('/v1/prep/tasks/')) {
+      remaining.push(mutation);
+      continue;
+    }
+
+    const taskId = mutation.endpoint.slice('/v1/prep/tasks/'.length);
+    // Preserve strict per-task FIFO order when an earlier mutation for the same task failed transiently
+    if (blockedTaskIds.has(taskId)) {
+      remaining.push(mutation);
+      continue;
+    }
+    const payload =
+      mutation.payload && typeof mutation.payload === 'object'
+        ? (mutation.payload as Record<string, unknown>)
+        : {};
+    try {
+      const updated = await patchPrepTask(taskId, {
+        outletId:
+          typeof payload.outletId === 'string'
+            ? payload.outletId
+            : current.selectedOutletId,
+        businessDate:
+          typeof payload.businessDate === 'string'
+            ? payload.businessDate
+            : current.businessDate || SAMPLE_BUSINESS_DATE,
+        ...(payload.status === 'pending' ||
+        payload.status === 'completed' ||
+        payload.status === 'skipped'
+          ? { status: payload.status }
+          : {}),
+        ...(typeof payload.actualPreppedQty === 'number' ||
+        payload.actualPreppedQty === null
+          ? { actualPreppedQty: payload.actualPreppedQty }
+          : {}),
+        idempotencyKey: mutation.idempotencyKey,
+      });
+      const list = syncedTasksByOutlet.get(updated.outletId) ?? [];
+      list.push(updated);
+      syncedTasksByOutlet.set(updated.outletId, list);
+    } catch (err) {
+      if (err instanceof SisaApiHttpError && err.status === 401) {
+        pausedOnAuth = true;
+        markReplayPausedForReauth();
+        remaining.push(...queue.slice(idx));
+        break;
+      }
+      // Drop permanent 4xx rejections (except auth/rate-limit/timeout) so stale mutations do not block replay
+      if (
+        err instanceof SisaApiHttpError &&
+        err.status >= 400 &&
+        err.status < 500 &&
+        err.status !== 403 &&
+        err.status !== 408 &&
+        err.status !== 429
+      ) {
+        continue;
+      }
+      blockedTaskIds.add(taskId);
+      remaining.push(mutation);
+    }
+  }
+
+  if (syncedWasteByKey.size > 0) {
+    updateStorage<WasteLogEntry[]>(
+      STORAGE_KEYS.WASTE_LOGS,
+      FIXTURE_INITIAL_WASTE_LOGS,
+      (prevLogs) => {
+        const replaced = prevLogs.map((entry) =>
+          entry.idempotencyKey && syncedWasteByKey.has(entry.idempotencyKey)
+            ? (syncedWasteByKey.get(entry.idempotencyKey) as WasteLogEntry)
+            : entry,
+        );
+        const existingKeys = new Set(replaced.map((e) => e.idempotencyKey).filter(Boolean));
+        const extra = Array.from(syncedWasteByKey.values()).filter(
+          (e) => !e.idempotencyKey || !existingKeys.has(e.idempotencyKey),
+        );
+        return [...extra, ...replaced];
+      },
+    );
+  }
+
+  if (!pausedOnAuth && remaining.length === 0) {
+    clearReplayPausedForReauth();
+  }
+
+  const nowMyt = getNowMytIsoString();
+  const saved = updateStorage<TodayPrepPersistedState>(
+    STORAGE_KEYS.TODAY_PREP_STATE,
+    getDefaultTodayPrepState(),
+    (prev) => {
+      let nextMap = prev.tasksByOutlet;
+      for (const [outletKey, syncedTasks] of syncedTasksByOutlet.entries()) {
+        const existing = getOwnOutletTasks(nextMap, outletKey) ?? [];
+        const byId = new Map(syncedTasks.map((t) => [t.taskId, t]));
+        const merged = existing.map((t) => byId.get(t.taskId) ?? t);
+        // Re-apply remaining failed mutations so newer local edits are not overwritten by older synced ones
+        const overlaid = overlayPendingPrepMutations(merged, outletKey, remaining);
+        nextMap = cloneAndSetOutletTasks(nextMap, outletKey, overlaid);
+      }
+      return {
+        ...prev,
+        tasksByOutlet: nextMap,
+        pendingMutations: remaining,
+        lastSyncedAtMyt: remaining.length === 0 ? nowMyt : prev.lastSyncedAtMyt,
+      };
     },
+  );
+
+  if (queryClient) {
+    void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
+    void queryClient.invalidateQueries({ queryKey: ['app', 'today-prep'] });
+    if (syncedWasteByKey.size > 0) {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.wasteLogs });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'waste-summary'] });
+    }
+  }
+
+  return saved;
+}
+
+export function useSyncTodayNowMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => replayPendingMutationsNow(queryClient),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
       void queryClient.invalidateQueries({ queryKey: ['app', 'today-prep'] });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.wasteLogs });
+      void queryClient.invalidateQueries({ queryKey: ['app', 'waste-summary'] });
     },
   });
 }
@@ -1577,18 +1824,26 @@ export function useCreateWasteLogMutation() {
       const trimmedNotes = vars.notes?.trim() ? vars.notes.trim() : undefined;
       const idempotencyKey = `waste_${vars.outletId}_${item.itemId}_${nextUniqueSuffix()}`;
 
-      if (await checkApiReachable()) {
+      const requestBody = {
+        outletId: vars.outletId,
+        itemId: item.itemId,
+        qtyUnits: safeQty,
+        ...(validKg !== undefined ? { kg: validKg } : {}),
+        reason: vars.reason,
+        ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+        ...(vars.businessDate ? { businessDate: vars.businessDate } : {}),
+        idempotencyKey,
+      };
+
+      const isOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
+      const probe = isOffline
+        ? { reachable: false, mode: 'unreachable' as const }
+        : await probeApiReachability();
+      let shouldQueuePending = isOffline || probe.mode === 'unreachable';
+
+      if (probe.reachable) {
         try {
-          const created = await createWasteLog({
-            outletId: vars.outletId,
-            itemId: item.itemId,
-            qtyUnits: safeQty,
-            ...(validKg !== undefined ? { kg: validKg } : {}),
-            reason: vars.reason,
-            ...(trimmedNotes ? { notes: trimmedNotes } : {}),
-            ...(vars.businessDate ? { businessDate: vars.businessDate } : {}),
-            idempotencyKey,
-          });
+          const created = await createWasteLog(requestBody);
           const updated = updateStorage<WasteLogEntry[]>(
             STORAGE_KEYS.WASTE_LOGS,
             FIXTURE_INITIAL_WASTE_LOGS,
@@ -1599,6 +1854,7 @@ export function useCreateWasteLogMutation() {
           if (!(err instanceof SisaApiUnavailableError)) {
             throw err;
           }
+          shouldQueuePending = true;
         }
       }
 
@@ -1629,11 +1885,30 @@ export function useCreateWasteLogMutation() {
         FIXTURE_INITIAL_WASTE_LOGS,
         (prev) => [newEntry, ...prev],
       );
+
+      // Enqueue offline waste log into shared pendingMutations[] so it replays cleanly on reconnect/re-auth
+      if (shouldQueuePending) {
+        updateStorage<TodayPrepPersistedState>(
+          STORAGE_KEYS.TODAY_PREP_STATE,
+          getDefaultTodayPrepState(),
+          (prev) => ({
+            ...prev,
+            pendingMutations: enqueuePendingMutation(prev, {
+              idempotencyKey,
+              endpoint: '/v1/waste-logs',
+              method: 'POST',
+              payload: requestBody,
+              createdAtMyt: nowMyt,
+            }),
+          }),
+        );
+      }
       return { newEntry, updated };
     },
     onSuccess: (res) => {
       queryClient.setQueryData(sisaQueryKeys.wasteLogs, res.updated);
       void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.wasteLogs });
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.todayMeta });
       void queryClient.invalidateQueries({ queryKey: ['app', 'waste-summary'] });
     },
   });
@@ -1644,13 +1919,16 @@ export function useCreateWasteLogMutation() {
 export function usePromoteModelMutation() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (vars: { modelVersionId: string; promotedBy?: string }) => {
+    mutationFn: async (vars: { modelVersionId: string }) => {
       const nowMyt = getNowMytIsoString();
-      const promotedBy = vars.promotedBy ?? 'usr_ds_admin';
 
       if (await checkApiReachable()) {
         try {
-          const resp = await promoteModel(vars.modelVersionId, promotedBy);
+          const resp = await promoteModel(vars.modelVersionId);
+          const serverPromotedBy =
+            resp.versions.find((v) => v.modelVersionId === vars.modelVersionId)?.promotedBy ??
+            getCurrentSession()?.userId ??
+            'usr_ds_admin';
           return updateStorage<ModelChampionPersistedState>(
             STORAGE_KEYS.MODEL_CHAMPION,
             getDefaultModelChampionState(),
@@ -1661,7 +1939,7 @@ export function usePromoteModelMutation() {
                 {
                   modelVersionId: vars.modelVersionId,
                   promotedAtMyt: nowMyt,
-                  promotedBy,
+                  promotedBy: serverPromotedBy,
                 },
                 ...(prev.promotedHistory ?? []),
               ],
@@ -1675,6 +1953,7 @@ export function usePromoteModelMutation() {
         }
       }
 
+      const localActorId = getCurrentSession()?.userId ?? 'usr_ds_admin';
       const nextModelState = updateStorage<ModelChampionPersistedState>(
         STORAGE_KEYS.MODEL_CHAMPION,
         getDefaultModelChampionState(),
@@ -1686,7 +1965,7 @@ export function usePromoteModelMutation() {
                 ...v,
                 status: 'champion',
                 promotedAt: nowMyt,
-                promotedBy,
+                promotedBy: localActorId,
               };
             }
             if (v.status === 'champion') {
@@ -1701,7 +1980,7 @@ export function usePromoteModelMutation() {
             {
               modelVersionId: vars.modelVersionId,
               promotedAtMyt: nowMyt,
-              promotedBy,
+              promotedBy: localActorId,
             },
             ...(prev.promotedHistory ?? []),
           ],
@@ -1970,4 +2249,53 @@ export function recomputePrepQuantityForTask(
     item.criticalRatio,
     item.batchSize,
   );
+}
+
+// --- Section 13: Phase 5 Auth Config & DS Admin User Management Queries ---
+
+export function useAuthConfig() {
+  return useQuery<AuthConfigResponse>({
+    queryKey: sisaQueryKeys.authConfig,
+    queryFn: async () => {
+      try {
+        return await fetchAuthConfig();
+      } catch (err) {
+        if (err instanceof SisaApiUnavailableError) {
+          // Fail closed when offline: never synthesize demo quick-login accounts on client
+          return { demoLoginEnabled: false, appEnv: 'offline', demoAccounts: [] };
+        }
+        throw err;
+      }
+    },
+    staleTime: 30_000,
+  });
+}
+
+export function useUsersList(enabled = true) {
+  return useQuery<{ items: AdminUser[] }>({
+    queryKey: sisaQueryKeys.users,
+    enabled,
+    queryFn: () => fetchUsers(),
+  });
+}
+
+export function useCreateUserMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UserCreateBody) => createUser(body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.users });
+    },
+  });
+}
+
+export function usePatchUserMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { userId: string; body: UserPatchBody }) =>
+      patchUser(vars.userId, vars.body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: sisaQueryKeys.users });
+    },
+  });
 }

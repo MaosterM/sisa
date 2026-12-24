@@ -1,6 +1,33 @@
-import { getDefaultOnboardingState, getDefaultSettingsState } from '@/data/fixtures';
-import { isSafeIdentifierKey, readStorage, STORAGE_KEYS } from '@/lib/storage';
+import type { QueryClient } from '@tanstack/react-query';
+import {
+  advanceAuthEpoch,
+  clearReplayPausedForReauth,
+  getAccessToken,
+  getAuthEpoch,
+  getCsrfToken,
+  getCurrentSession,
+  getRegisteredQueryClient,
+  isReplayPausedForReauth,
+  markReplayPausedForReauth,
+  navigateToLogin,
+  setAuthTokens,
+  setSessionProfile,
+  triggerSameUserReauth,
+} from '@/lib/auth';
+import {
+  clearAllTenantAndUserState,
+  getPendingMutationsCount,
+  isSafeIdentifierKey,
+  readOfflineSessionProfile,
+  registerTenantWipeHook,
+  writeOfflineSessionProfile,
+} from '@/lib/storage';
 import type {
+  AdminUser,
+  AuthConfigResponse,
+  AuthMeResponse,
+  AuthSessionProfile,
+  AuthTokenResponse,
   BacktestTriggerResponse,
   DataQualityReport,
   ForecastGridRow,
@@ -12,7 +39,6 @@ import type {
   ModelBacktestsResponse,
   ModelsListResponse,
   ModelVersion,
-  OnboardingState,
   OperatingHours,
   Outlet,
   OutletItemOverride,
@@ -26,8 +52,8 @@ import type {
   PromotionGateDetail,
   PublicModelCardResponse,
   SchoolGroup,
-  SettingsPersistedState,
-  UserRole,
+  UserCreateBody,
+  UserPatchBody,
   WasteLogEntry,
   WasteReason,
   WasteSummaryResponse,
@@ -36,16 +62,9 @@ import type {
 
 // --- Section 1: Configuration & Typed Errors ---
 
-const DEFAULT_CHAIN_ID = 'chn_kopi_kawan';
 const PROBE_TTL_MS = 5_000;
 const PROBE_TIMEOUT_MS = 2_500;
 const REQUEST_TIMEOUT_MS = 10_000;
-
-const ROLE_DEFAULT_USER_IDS: Record<UserRole, string> = {
-  supervisor: 'usr_sup_ali',
-  hq_ops: 'usr_hq_mei',
-  ds_admin: 'usr_ds_admin',
-};
 
 /** Resolve configured API base URL (empty string for same-origin proxy / Nginx). */
 export function getApiBaseUrl(): string {
@@ -85,50 +104,55 @@ export class SisaApiUnavailableError extends Error {
   }
 }
 
-// --- Section 2: Lightweight Caller Context Headers ---
+// --- Section 2: Single-Flight Refresh & Unrecoverable Auth Failure Handling ---
 
-/** Build X-Sisa-Chain-Id, X-Sisa-Role, and X-Sisa-User-Id headers from persisted workspace state. */
-export function getCallerHeaders(): Record<string, string> {
-  const onboarding = readStorage<OnboardingState>(
-    STORAGE_KEYS.ONBOARDING_STATE,
-    getDefaultOnboardingState(),
-  );
-  const settings = readStorage<SettingsPersistedState>(
-    STORAGE_KEYS.SETTINGS,
-    getDefaultSettingsState(),
-  );
+let inFlightRefreshPromise: Promise<AuthTokenResponse | null> | null = null;
+let inFlightSessionBootstrap: Promise<AuthSessionProfile | null> | null = null;
 
-  const chainId = isSafeIdentifierKey(onboarding.chainId)
-    ? onboarding.chainId
-    : isSafeIdentifierKey(settings.outlets[0]?.chainId)
-      ? settings.outlets[0].chainId
-      : DEFAULT_CHAIN_ID;
+/** Handle unrecoverable 401/403 refresh failures safely for shared tablets. */
+async function handleUnrecoverableAuthFailure(): Promise<void> {
+  const hasExistingSession =
+    getCurrentSession() !== null || readOfflineSessionProfile() !== null;
+  if (getPendingMutationsCount() > 0 && hasExistingSession) {
+    // Preserve queued offline mutations until same-user re-auth or explicit wipe
+    markReplayPausedForReauth();
+    return;
+  }
+  await clearAllTenantAndUserState(getRegisteredQueryClient());
+  navigateToLogin();
+}
 
-  const role: UserRole =
-    onboarding.signedInRole === 'supervisor' ||
-    onboarding.signedInRole === 'hq_ops' ||
-    onboarding.signedInRole === 'ds_admin'
-      ? onboarding.signedInRole
-      : 'hq_ops';
-
-  const normalizedEmail = onboarding.signedInEmail?.trim().toLowerCase() ?? '';
-  const matchedMember =
-    settings.teamMembers.find(
-      (m) =>
-        m.role === role &&
-        normalizedEmail.length > 0 &&
-        m.email.trim().toLowerCase() === normalizedEmail,
-    ) ?? settings.teamMembers.find((m) => m.role === role);
-
-  const userId = isSafeIdentifierKey(matchedMember?.userId)
-    ? matchedMember.userId
-    : ROLE_DEFAULT_USER_IDS[role];
-
-  return {
-    'X-Sisa-Chain-Id': chainId,
-    'X-Sisa-Role': role,
-    'X-Sisa-User-Id': userId,
-  };
+/** Deduplicate concurrent 401 refresh calls so single-use refresh tokens never trigger reuse revocation. */
+export async function refreshSessionSingleFlight(): Promise<AuthTokenResponse | null> {
+  if (!inFlightRefreshPromise) {
+    const startEpoch = getAuthEpoch();
+    const promise = requestJson<AuthTokenResponse>(
+      '/v1/auth/refresh',
+      { method: 'POST', body: JSON.stringify({}) },
+      {
+        authenticated: false,
+        withCredentials: true,
+        includeCsrf: true,
+        skipAuthRefresh: true,
+      },
+    )
+      .then((resp) => {
+        // Discard stale refresh result if a logout/wipe happened while request was in flight
+        if (startEpoch !== getAuthEpoch()) {
+          return null;
+        }
+        setAuthTokens(resp.accessToken, resp.csrfToken);
+        return resp;
+      })
+      .finally(() => {
+        // Only clear if this promise is still the active in-flight refresh
+        if (inFlightRefreshPromise === promise) {
+          inFlightRefreshPromise = null;
+        }
+      });
+    inFlightRefreshPromise = promise;
+  }
+  return inFlightRefreshPromise;
 }
 
 // --- Section 3: /healthz Reachability Probe & Cache ---
@@ -149,7 +173,16 @@ let inFlightProbe: Promise<{ reachable: boolean; mode: ApiProbeMode }> | null = 
 export function resetApiProbeCacheForTests(): void {
   probeCache = null;
   inFlightProbe = null;
+  inFlightRefreshPromise = null;
+  inFlightSessionBootstrap = null;
 }
+
+registerTenantWipeHook(() => {
+  probeCache = null;
+  inFlightProbe = null;
+  inFlightRefreshPromise = null;
+  inFlightSessionBootstrap = null;
+});
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', resetApiProbeCacheForTests);
@@ -247,11 +280,15 @@ export async function checkApiReachable(): Promise<boolean> {
   return result.reachable;
 }
 
-// --- Section 4: Low-Level HTTP Request Helper ---
+// --- Section 4: Low-Level HTTP Request Helper (Bearer JWT + CSRF + Single-Flight 401 Retry) ---
 
 interface RequestOptions {
   authenticated?: boolean;
+  withCredentials?: boolean;
+  includeCsrf?: boolean;
+  skipAuthRefresh?: boolean;
   timeoutMs?: number;
+  _retried?: boolean;
 }
 
 async function requestJson<T>(
@@ -274,26 +311,93 @@ async function requestJson<T>(
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (authenticated) {
-    const callerHeaders = getCallerHeaders();
-    for (const [k, v] of Object.entries(callerHeaders)) {
-      headers.set(k, v);
+
+  if (options.includeCsrf) {
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers.set('X-Sisa-CSRF', csrf);
     }
   }
+
+  const requestEpoch = getAuthEpoch();
+  if (authenticated) {
+    let token = getAccessToken();
+    if (!token) {
+      try {
+        await refreshSessionSingleFlight();
+      } catch (err) {
+        if (requestEpoch !== getAuthEpoch()) {
+          throw new SisaApiUnavailableError('Session invalidated while request was in flight', err);
+        }
+        if (err instanceof SisaApiHttpError && (err.status === 401 || err.status === 403)) {
+          await handleUnrecoverableAuthFailure();
+          throw new SisaApiHttpError(401, err.code, err.detail);
+        }
+        throw err;
+      }
+      if (requestEpoch !== getAuthEpoch()) {
+        throw new SisaApiUnavailableError('Session invalidated while request was in flight');
+      }
+      token = getAccessToken();
+      if (!token) {
+        await handleUnrecoverableAuthFailure();
+        throw new SisaApiHttpError(401, 'MISSING_CALLER_CONTEXT', 'Authentication required');
+      }
+    }
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const fetchInit: RequestInit = {
+    ...init,
+    headers,
+    ...(options.withCredentials ? { credentials: 'include' as const } : {}),
+  };
 
   let res: Response;
   try {
     res = await fetchWithTimeout(
       `${getApiBaseUrl()}${path}`,
-      { ...init, headers },
+      fetchInit,
       options.timeoutMs ?? REQUEST_TIMEOUT_MS,
     );
   } catch (err) {
     throw new SisaApiUnavailableError('Network request failed', err);
   }
 
+  if (authenticated && requestEpoch !== getAuthEpoch()) {
+    throw new SisaApiUnavailableError('Session invalidated while request was in flight');
+  }
+
   if (res.status >= 500) {
     throw new SisaApiUnavailableError(`Backend HTTP ${res.status}`);
+  }
+
+  // On 401 for protected routes, execute single-flight refresh + single retry
+  if (res.status === 401 && authenticated && !options.skipAuthRefresh && !options._retried) {
+    try {
+      const refreshed = await refreshSessionSingleFlight();
+      if (refreshed && requestEpoch === getAuthEpoch()) {
+        return requestJson<T>(path, init, { ...options, _retried: true });
+      }
+      // Abort without wiping if a logout/login superseded this request's authEpoch
+      if (requestEpoch !== getAuthEpoch()) {
+        throw new SisaApiUnavailableError('Session invalidated while request was in flight');
+      }
+    } catch (refreshErr) {
+      if (refreshErr instanceof SisaApiUnavailableError) {
+        throw refreshErr;
+      }
+      if (requestEpoch !== getAuthEpoch()) {
+        throw new SisaApiUnavailableError('Session invalidated while request was in flight', refreshErr);
+      }
+      await handleUnrecoverableAuthFailure();
+      if (refreshErr instanceof SisaApiHttpError) {
+        throw new SisaApiHttpError(401, refreshErr.code, refreshErr.detail);
+      }
+      throw new SisaApiHttpError(401, 'TOKEN_REFRESH_FAILED', 'Session expired. Please sign in again.');
+    }
+    await handleUnrecoverableAuthFailure();
+    throw new SisaApiHttpError(401, 'TOKEN_REFRESH_FAILED', 'Session expired. Please sign in again.');
   }
 
   if (!res.ok) {
@@ -533,13 +637,14 @@ export async function ingestPosWebhook(
   const path = chainId
     ? `/v1/ingest/pos-webhook/${encodeURIComponent(chainId)}`
     : '/v1/ingest/pos-webhook';
+  // POS webhooks use machine HMAC credentials (never browser JWT or caller headers)
   return requestJson<PosWebhookResponse>(
     path,
     {
       method: 'POST',
       body: JSON.stringify({ provider, events }),
     },
-    { authenticated: !chainId },
+    { authenticated: false },
   );
 }
 
@@ -636,15 +741,13 @@ export async function fetchModelBacktests(
   );
 }
 
-export async function promoteModel(
-  modelVersionId: string,
-  promotedBy?: string,
-): Promise<ModelsListResponse> {
+export async function promoteModel(modelVersionId: string): Promise<ModelsListResponse> {
+  // Server derives promotedBy strictly from verified CallerContext (zero client spoofing)
   const raw = await requestJson<ModelsListResponse>(
     `/v1/models/${encodeURIComponent(modelVersionId)}/promote`,
     {
       method: 'POST',
-      body: JSON.stringify(promotedBy ? { promotedBy } : {}),
+      body: JSON.stringify({}),
     },
   );
   return {
@@ -824,4 +927,273 @@ export async function patchItem(
     body: JSON.stringify(body),
   });
   return normalizeMenuItem(raw);
+}
+
+// --- Section 11: Phase 5 Auth Endpoints, Lifecycle & DS Admin User Directory ---
+
+export async function fetchAuthConfig(): Promise<AuthConfigResponse> {
+  return requestJson<AuthConfigResponse>(
+    '/v1/auth/config',
+    { method: 'GET' },
+    { authenticated: false },
+  );
+}
+
+export async function loginWithPassword(
+  email: string,
+  password: string,
+): Promise<AuthTokenResponse> {
+  return requestJson<AuthTokenResponse>(
+    '/v1/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    },
+    {
+      authenticated: false,
+      withCredentials: true,
+      includeCsrf: true,
+      skipAuthRefresh: true,
+    },
+  );
+}
+
+export async function logoutFromApi(): Promise<{ status: string }> {
+  const token = getAccessToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return requestJson<{ status: string }>(
+    '/v1/auth/logout',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    },
+    {
+      authenticated: false,
+      withCredentials: true,
+      includeCsrf: true,
+      skipAuthRefresh: true,
+    },
+  );
+}
+
+export async function fetchAuthMe(): Promise<AuthMeResponse> {
+  return requestJson<AuthMeResponse>('/v1/auth/me', { method: 'GET' });
+}
+
+export async function fetchUsers(): Promise<{ items: AdminUser[] }> {
+  return requestJson<{ items: AdminUser[] }>('/v1/users', { method: 'GET' });
+}
+
+export async function createUser(body: UserCreateBody): Promise<AdminUser> {
+  return requestJson<AdminUser>('/v1/users', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function patchUser(
+  userId: string,
+  body: UserPatchBody,
+): Promise<AdminUser> {
+  return requestJson<AdminUser>(`/v1/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
+}
+
+function toSessionProfile(me: AuthMeResponse): AuthSessionProfile {
+  return {
+    userId: me.userId,
+    chainId: me.chainId,
+    role: me.role,
+    outletIds: Array.isArray(me.outletIds) ? me.outletIds : [],
+    displayInitials: me.displayInitials,
+    assignedOutlets: Array.isArray(me.assignedOutlets) ? me.assignedOutlets : [],
+  };
+}
+
+/**
+ * Bootstrap or validate active session on protected route entry:
+ * 1. Returns existing in-memory authenticated session immediately.
+ * 2. Offline: resumes PII-free AuthSessionProfile from sisa:auth-session.
+ * 3. Online: attempts single-flight cookie refresh + /v1/auth/me hydration.
+ */
+export async function ensureAuthenticatedSession(): Promise<AuthSessionProfile | null> {
+  const existing = getCurrentSession();
+  if (getAccessToken() && existing) {
+    return existing;
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const offlineProfile = readOfflineSessionProfile();
+    if (offlineProfile && !isReplayPausedForReauth()) {
+      setSessionProfile(offlineProfile);
+      return offlineProfile;
+    }
+    return null;
+  }
+
+  // Skip blind /v1/auth/refresh when neither CSRF cookie nor cached session exists
+  if (!getCsrfToken() && !readOfflineSessionProfile()) {
+    return null;
+  }
+
+  if (!inFlightSessionBootstrap) {
+    // Capture auth epoch before async refresh so superseded bootstraps cannot clobber newer logins
+    const bootstrapEpoch = getAuthEpoch();
+    const bootstrapPromise = (async () => {
+      try {
+        const refreshed = await refreshSessionSingleFlight();
+        // Abort before /v1/auth/me if logout or another user's login superseded this bootstrap
+        if (bootstrapEpoch !== getAuthEpoch()) {
+          return getCurrentSession();
+        }
+        if (!refreshed) {
+          return null;
+        }
+        let profile: AuthSessionProfile;
+        try {
+          const me = await fetchAuthMe();
+          profile = toSessionProfile(me);
+        } catch (meErr) {
+          // Do not fall back or rethrow stale errors after authEpoch advances
+          if (bootstrapEpoch !== getAuthEpoch()) {
+            return getCurrentSession();
+          }
+          if (meErr instanceof SisaApiHttpError && (meErr.status === 401 || meErr.status === 403)) {
+            throw meErr;
+          }
+          const cached = readOfflineSessionProfile();
+          profile = {
+            userId: refreshed.user.userId,
+            chainId: refreshed.user.chainId,
+            role: refreshed.user.role,
+            outletIds: refreshed.user.outletIds,
+            displayInitials: refreshed.user.displayInitials,
+            assignedOutlets:
+              cached && cached.chainId === refreshed.user.chainId
+                ? cached.assignedOutlets
+                : [],
+          };
+        }
+        // Guard storage & memory profile writes against a newer login/logout epoch
+        if (bootstrapEpoch !== getAuthEpoch()) {
+          return getCurrentSession();
+        }
+        writeOfflineSessionProfile(profile);
+        setSessionProfile(profile);
+        clearReplayPausedForReauth();
+        return profile;
+      } catch (err) {
+        // Stale bootstrap 401/403 or network error must never wipe a newer user's active session
+        if (bootstrapEpoch !== getAuthEpoch()) {
+          return getCurrentSession();
+        }
+        // --- Cold-Boot Offline Fallback vs Authoritative 401/403 Enforcement ---
+        if (err instanceof SisaApiUnavailableError) {
+          const offlineProfile = readOfflineSessionProfile();
+          if (offlineProfile && !isReplayPausedForReauth()) {
+            setSessionProfile(offlineProfile);
+            return offlineProfile;
+          }
+          return null;
+        }
+        // On authoritative 401/403, never auto-authenticate into cached views; force /login?reauth=1
+        const offlineProfile = readOfflineSessionProfile();
+        if (getPendingMutationsCount() > 0 && offlineProfile) {
+          markReplayPausedForReauth();
+          setSessionProfile(null);  // Keep unauthenticated so router redirects to /login?reauth=1
+          return null;
+        }
+        await clearAllTenantAndUserState(getRegisteredQueryClient());
+        return null;
+      }
+    })().finally(() => {
+      // Only clear if this promise is still the active in-flight bootstrap
+      if (inFlightSessionBootstrap === bootstrapPromise) {
+        inFlightSessionBootstrap = null;
+      }
+    });
+    inFlightSessionBootstrap = bootstrapPromise;
+  }
+
+  return inFlightSessionBootstrap;
+}
+
+/**
+ * Authenticate via /v1/auth/login. Enforces shared-tablet isolation: if a different
+ * (userId, chainId) logs in over an un-wiped session, all client caches & queued
+ * mutations are immediately wiped BEFORE persisting the new session.
+ */
+export async function loginWithCredentials(
+  email: string,
+  password: string,
+): Promise<AuthSessionProfile> {
+  const prevProfile = getCurrentSession() ?? readOfflineSessionProfile();
+  const resp = await loginWithPassword(email.trim(), password);
+
+  const isSameUserAndChain = Boolean(
+    prevProfile &&
+      prevProfile.userId === resp.user.userId &&
+      prevProfile.chainId === resp.user.chainId,
+  );
+
+  if (!isSameUserAndChain) {
+    // Wipe previous or orphaned user/tenant state while preserving fresh login CSRF cookie
+    await clearAllTenantAndUserState(getRegisteredQueryClient(), { preserveCookies: true });
+  }
+
+  // Advance authEpoch and clear pre-login single-flight promises (including same-user re-auth)
+  advanceAuthEpoch();
+  inFlightRefreshPromise = null;
+  inFlightSessionBootstrap = null;
+  setAuthTokens(resp.accessToken, resp.csrfToken);
+
+  let profile: AuthSessionProfile;
+  try {
+    const me = await fetchAuthMe();
+    profile = toSessionProfile(me);
+  } catch (err) {
+    if (err instanceof SisaApiHttpError && (err.status === 401 || err.status === 403)) {
+      throw err;
+    }
+    profile = {
+      userId: resp.user.userId,
+      chainId: resp.user.chainId,
+      role: resp.user.role,
+      outletIds: resp.user.outletIds,
+      displayInitials: resp.user.displayInitials,
+      assignedOutlets: [],
+    };
+  }
+
+  writeOfflineSessionProfile(profile);
+  setSessionProfile(profile);
+  clearReplayPausedForReauth();
+
+  const qc = getRegisteredQueryClient();
+  if (qc) {
+    void qc.invalidateQueries({ queryKey: ['app'] });
+  }
+
+  if (isSameUserAndChain && getPendingMutationsCount() > 0) {
+    triggerSameUserReauth();
+  }
+
+  return profile;
+}
+
+/** Revoke server session best-effort and wipe all 5 browser persistence layers. */
+export async function logoutAndWipe(queryClient?: QueryClient): Promise<void> {
+  try {
+    await logoutFromApi();
+  } catch {
+    // Best-effort revocation; local shared-tablet wipe must always succeed even offline
+  } finally {
+    await clearAllTenantAndUserState(queryClient ?? getRegisteredQueryClient());
+  }
 }

@@ -4,12 +4,14 @@ const FONT_CACHE = 'sisa-fonts-v1';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
+  '/login',
   '/today',
   '/onboarding',
   '/forecasts',
   '/waste',
   '/model-lab',
   '/settings',
+  '/users',
 ];
 
 self.addEventListener('install', (event) => {
@@ -183,5 +185,20 @@ self.addEventListener('fetch', (event) => {
   // Same-origin static assets (/assets/*, scripts, styles, icons)
   if (url.origin === self.location.origin) {
     event.respondWith(handleStaticAssetRequest(request));
+  }
+});
+
+// Shared-tablet wipe listener: deletes app shell caches on logout or unrecoverable 401
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SISA_CLEAR_CACHES') {
+    event.waitUntil(
+      caches.keys().then((names) =>
+        Promise.all(
+          names
+            .filter((name) => name.startsWith('sisa-shell-') || name.startsWith('sisa-api-'))
+            .map((name) => caches.delete(name)),
+        ),
+      ),
+    );
   }
 });

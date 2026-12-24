@@ -1,3 +1,8 @@
+import type { QueryClient } from '@tanstack/react-query';
+import type { AuthSessionProfile } from '@/types/domain';
+
+// --- Section 1: Canonical Storage Keys & PII-Free Auth Session Key ---
+
 export const STORAGE_KEYS = {
   ONBOARDING_STATE: 'sisa:onboarding-state',
   TODAY_PREP_STATE: 'sisa:today-prep-state',
@@ -7,6 +12,16 @@ export const STORAGE_KEYS = {
 } as const;
 
 export type SisaStorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS];
+
+/** Stored outside STORAGE_KEYS so Object.values(STORAGE_KEYS) remains the exact 5 canonical keys. */
+export const AUTH_SESSION_STORAGE_KEY = 'sisa:auth-session';
+
+const tenantWipeHooks = new Set<() => void>();
+
+/** Register a synchronous memory-wipe hook (e.g., auth memory tokens & API probe cache). */
+export function registerTenantWipeHook(hook: () => void): void {
+  tenantWipeHooks.add(hook);
+}
 
 const RESERVED_PROTOTYPE_KEYS = new Set([
   '__proto__',
@@ -75,18 +90,11 @@ function isValidOutletOverride(val: unknown): boolean {
   );
 }
 
+// --- Section 2: Strict Schema & Prototype-Pollution Validators ---
+
 function isValidOnboardingState(val: unknown): boolean {
   if (!isPlainObject(val)) return false;
   if (val.chainId !== undefined && !isSafeIdentifierKey(val.chainId)) return false;
-  if (
-    val.signedInRole !== 'supervisor' &&
-    val.signedInRole !== 'hq_ops' &&
-    val.signedInRole !== 'ds_admin'
-  ) {
-    return false;
-  }
-  if (!isOptionalString(val.signedInEmail)) return false;
-  if (!isOptionalNullableString(val.signedInAtMyt)) return false;
   if (typeof val.chainName !== 'string') return false;
   if (val.connectionMode !== 'pos' && val.connectionMode !== 'csv') return false;
   if (typeof val.posProvider !== 'string') return false;
@@ -169,6 +177,13 @@ function isValidPrepTask(val: unknown): boolean {
 
 function isValidPendingMutation(val: unknown): boolean {
   if (!isPlainObject(val)) return false;
+  if (
+    val.method !== undefined &&
+    val.method !== 'PATCH' &&
+    val.method !== 'POST'
+  ) {
+    return false;
+  }
   return (
     typeof val.idempotencyKey === 'string' &&
     typeof val.endpoint === 'string' &&
@@ -284,12 +299,15 @@ function isValidModelChampionState(val: unknown): boolean {
 
 function isValidSettingsState(val: unknown): boolean {
   if (!isPlainObject(val)) return false;
+  // Reject legacy PDPA-violating teamMembers arrays in operational sisa:settings
+  if ('teamMembers' in val && val.teamMembers !== undefined) {
+    return false;
+  }
   if (
     !Array.isArray(val.outlets) ||
     val.outlets.length === 0 ||
     !Array.isArray(val.items) ||
     val.items.length === 0 ||
-    !Array.isArray(val.teamMembers) ||
     typeof val.updatedAtMyt !== 'string'
   ) {
     return false;
@@ -320,7 +338,7 @@ function isValidSettingsState(val: unknown): boolean {
   );
   if (!outletsOk) return false;
 
-  const itemsOk = val.items.every(
+  return val.items.every(
     (it) =>
       isPlainObject(it) &&
       isSafeIdentifierKey(it.itemId) &&
@@ -352,16 +370,32 @@ function isValidSettingsState(val: unknown): boolean {
       typeof it.isActive === 'boolean' &&
       typeof it.updatedAt === 'string',
   );
-  if (!itemsOk) return false;
+}
 
-  return val.teamMembers.every(
-    (m) =>
-      isPlainObject(m) &&
-      typeof m.userId === 'string' &&
-      typeof m.name === 'string' &&
-      typeof m.email === 'string' &&
-      (m.role === 'supervisor' || m.role === 'hq_ops' || m.role === 'ds_admin') &&
-      isStringArray(m.assignedOutlets),
+/** Validate PII-free offline session profile (zero email, fullName, or tokens). */
+export function isValidAuthSessionProfile(val: unknown): val is AuthSessionProfile {
+  if (!isPlainObject(val)) return false;
+  if ('email' in val || 'fullName' in val || 'accessToken' in val || 'refreshToken' in val) {
+    return false;
+  }
+  if (!isSafeIdentifierKey(val.userId) || !isSafeIdentifierKey(val.chainId)) return false;
+  if (val.role !== 'supervisor' && val.role !== 'hq_ops' && val.role !== 'ds_admin') {
+    return false;
+  }
+  if (typeof val.displayInitials !== 'string' || val.displayInitials.trim().length === 0) {
+    return false;
+  }
+  if (!Array.isArray(val.outletIds) || !val.outletIds.every(isSafeIdentifierKey)) {
+    return false;
+  }
+  if (!Array.isArray(val.assignedOutlets)) return false;
+  return val.assignedOutlets.every(
+    (ao) =>
+      isPlainObject(ao) &&
+      !('email' in ao || 'fullName' in ao || 'accessToken' in ao || 'refreshToken' in ao) &&
+      isSafeIdentifierKey(ao.outletId) &&
+      typeof ao.name === 'string' &&
+      typeof ao.state === 'string',
   );
 }
 
@@ -381,6 +415,8 @@ export function isValidStorageShape(key: SisaStorageKey, value: unknown): boolea
       return value !== null && value !== undefined;
   }
 }
+
+// --- Section 3: IndexedDB Mirror & Read/Write Storage Helpers ---
 
 const IDB_NAME = 'sisa-offline-db';
 const IDB_STORE = 'kv';
@@ -407,6 +443,11 @@ function mirrorToIndexedDb(key: string, value: unknown): void {
     req.onsuccess = () => {
       try {
         const db = req.result;
+        // Skip write if database exists in a store-less state (defensive guard)
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.close();
+          return;
+        }
         const tx = db.transaction(IDB_STORE, 'readwrite');
         const store = tx.objectStore(IDB_STORE);
         store.put(value, key);
@@ -508,8 +549,219 @@ export function removeStorage(key: SisaStorageKey): void {
   deleteFromIndexedDb(key);
 }
 
+// --- Section 4: LocalStorage, IndexedDB & Shared-Tablet Cache Wipe ---
+
+function clearAllSisaLocalStorageKeys(): void {
+  if (!canUseLocalStorage()) return;
+  try {
+    Object.values(STORAGE_KEYS).forEach((key) => {
+      window.localStorage.removeItem(key);
+    });
+    window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    // Sweep any additional sisa:* keys so no tenant/session metadata survives
+    const extraKeys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('sisa:')) {
+        extraKeys.push(k);
+      }
+    }
+    for (const k of extraKeys) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore localStorage failures in restricted contexts
+  }
+}
+
+export function readOfflineSessionProfile(): AuthSessionProfile | null {
+  if (!canUseLocalStorage()) return null;
+  try {
+    const raw = window.localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw || raw.trim() === '') return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isValidAuthSessionProfile(parsed)) {
+      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    try {
+      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    return null;
+  }
+}
+
+export function writeOfflineSessionProfile(profile: AuthSessionProfile): AuthSessionProfile {
+  if (canUseLocalStorage()) {
+    try {
+      const sanitized: AuthSessionProfile = {
+        userId: profile.userId,
+        chainId: profile.chainId,
+        role: profile.role,
+        outletIds: [...profile.outletIds],
+        displayInitials: profile.displayInitials,
+        assignedOutlets: profile.assignedOutlets.map((ao) => ({
+          outletId: ao.outletId,
+          name: ao.name,
+          state: ao.state,
+        })),
+      };
+      window.localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(sanitized));
+    } catch {
+      // Ignore
+    }
+  }
+  return profile;
+}
+
+export function clearOfflineSessionProfile(): void {
+  if (!canUseLocalStorage()) return;
+  try {
+    window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+/** Return queued offline mutation count safely without importing fixture defaults. */
+export function getPendingMutationsCount(): number {
+  if (!canUseLocalStorage()) return 0;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.TODAY_PREP_STATE);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as { pendingMutations?: unknown };
+    return Array.isArray(parsed?.pendingMutations) ? parsed.pendingMutations.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Synchronously clear all sisa:* localStorage keys and trigger best-effort IDB cleanup. */
 export function resetAllSisaStorage(): void {
+  clearAllSisaLocalStorageKeys();
   Object.values(STORAGE_KEYS).forEach((key) => {
-    removeStorage(key);
+    deleteFromIndexedDb(key);
   });
+  void clearIndexedDbAll();
+}
+
+/** Clear and delete the sisa-offline-db IndexedDB store awaitably for shared-tablet hygiene. */
+export async function clearIndexedDbAll(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const timer = setTimeout(finish, 300);
+
+    try {
+      const openReq = indexedDB.open(IDB_NAME, IDB_VERSION);
+      // Abort upgrade so clearing an absent DB never creates a store-less v1 database
+      openReq.onupgradeneeded = () => {
+        openReq.transaction?.abort();
+      };
+      openReq.onerror = () => {
+        clearTimeout(timer);
+        finish();
+      };
+      openReq.onsuccess = () => {
+        try {
+          const db = openReq.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.close();
+            // Self-heal any pre-existing store-less v1 database before resolving
+            const delReq = indexedDB.deleteDatabase(IDB_NAME);
+            delReq.onsuccess = () => {
+              clearTimeout(timer);
+              finish();
+            };
+            delReq.onerror = () => {
+              clearTimeout(timer);
+              finish();
+            };
+            delReq.onblocked = () => {
+              clearTimeout(timer);
+              finish();
+            };
+            return;
+          }
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          tx.objectStore(IDB_STORE).clear();
+          tx.oncomplete = () => {
+            db.close();
+            clearTimeout(timer);
+            finish();
+          };
+          tx.onerror = () => {
+            db.close();
+            clearTimeout(timer);
+            finish();
+          };
+        } catch {
+          clearTimeout(timer);
+          finish();
+        }
+      };
+    } catch {
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+
+/** Purge Service Worker sisa-shell-* and sisa-api-* caches via CacheStorage and SW message. */
+export async function clearServiceWorkerCaches(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+    try {
+      navigator.serviceWorker.controller.postMessage({ type: 'SISA_CLEAR_CACHES' });
+    } catch {
+      // Ignore postMessage failure
+    }
+  }
+  if (typeof caches !== 'undefined') {
+    try {
+      const names = await caches.keys();
+      await Promise.all(
+        names
+          .filter((name) => name.startsWith('sisa-shell-') || name.startsWith('sisa-api-'))
+          .map((name) => caches.delete(name)),
+      );
+    } catch {
+      // Ignore CacheStorage errors
+    }
+  }
+}
+
+/**
+ * Complete 5-layer shared-tablet wipe executed on explicit logout, user switch,
+ * or unrecoverable 401/403 when no offline pending mutations require preservation.
+ */
+export async function clearAllTenantAndUserState(
+  queryClient?: QueryClient,
+  options?: { preserveCookies?: boolean },
+): Promise<void> {
+  for (const hook of tenantWipeHooks) {
+    try {
+      hook();
+    } catch {
+      // Ignore individual memory wipe hook failures
+    }
+  }
+  if (queryClient) {
+    queryClient.clear();
+  }
+  // Keep fresh server-set sisa_csrf_token cookie when wiping stale tenant state right after login
+  if (typeof document !== 'undefined' && !options?.preserveCookies) {
+    document.cookie = 'sisa_csrf_token=; Max-Age=0; path=/';
+  }
+  clearAllSisaLocalStorageKeys();
+  await Promise.allSettled([clearIndexedDbAll(), clearServiceWorkerCaches()]);
 }

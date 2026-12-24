@@ -1,3 +1,5 @@
+// --- Section 1: Core Domain Enums & Outlet/Menu Types ---
+
 export type WeekendPattern = 'SAT_SUN' | 'FRI_SAT';
 export type SchoolGroup = 'A' | 'B';
 export type HalalStatus = 'halal_certified' | 'muslim_friendly' | 'non_halal';
@@ -261,18 +263,18 @@ export interface ForecastSeriesResponse {
   points: HourlyForecastPoint[];
 }
 
+// --- Section 2: Persisted Offline & Workspace State Types ---
+
 export interface PendingMutation {
   idempotencyKey: string;
   endpoint: string;
+  method?: 'PATCH' | 'POST';
   payload: unknown;
   createdAtMyt: string;
 }
 
 export interface OnboardingState {
   chainId?: string;
-  signedInRole: UserRole;
-  signedInEmail?: string;
-  signedInAtMyt?: string | null;
   chainName: string;
   connectionMode: 'pos' | 'csv';
   posProvider: PosProvider;
@@ -295,19 +297,95 @@ export interface TodayPrepPersistedState {
   lastSyncedAtMyt: string;
 }
 
-export interface TeamMember {
-  userId: string;
-  name: string;
-  email: string;
-  role: UserRole;
-  assignedOutlets: string[];
-}
-
 export interface SettingsPersistedState {
   outlets: Outlet[];
   items: MenuItem[];
-  teamMembers: TeamMember[];
   updatedAtMyt: string;
+}
+
+// --- Section 3: Phase 5 Auth, Session & DS Admin User Directory Types ---
+
+export interface AuthUserSummary {
+  userId: string;
+  chainId: string;
+  role: UserRole;
+  outletIds: string[];
+  displayInitials: string;
+}
+
+export interface AssignedOutletSummary {
+  outletId: string;
+  name: string;
+  state: string;
+}
+
+export interface AuthMeResponse extends AuthUserSummary {
+  assignedOutlets: AssignedOutletSummary[];
+}
+
+export interface DemoAccountSummary {
+  email: string;
+  role: UserRole;
+  chainId: string;
+  label?: string | null;
+  userId?: string | null;
+  displayInitials?: string | null;
+  outletIds?: string[] | null;
+}
+
+export interface AuthConfigResponse {
+  demoLoginEnabled: boolean;
+  appEnv: string;
+  demoAccounts: DemoAccountSummary[];
+}
+
+export interface AuthTokenResponse {
+  accessToken: string;
+  refreshToken: string;
+  tokenType: 'Bearer';
+  expiresIn: number;
+  csrfToken: string;
+  user: AuthUserSummary;
+}
+
+/** PII-free offline session profile stored in sisa:auth-session for tablet offline continuity. */
+export interface AuthSessionProfile {
+  userId: string;
+  chainId: string;
+  role: UserRole;
+  outletIds: string[];
+  displayInitials: string;
+  assignedOutlets: AssignedOutletSummary[];
+}
+
+export interface AdminUser {
+  userId: string;
+  chainId: string;
+  email: string;
+  fullName: string;
+  displayInitials: string;
+  role: UserRole;
+  outletIds: string[];
+  isActive: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface UserCreateBody {
+  email: string;
+  fullName: string;
+  password: string;
+  role: UserRole;
+  outletIds?: string[];
+  isActive?: boolean;
+}
+
+export interface UserPatchBody {
+  fullName?: string;
+  password?: string;
+  role?: UserRole;
+  outletIds?: string[];
+  isActive?: boolean;
 }
 
 export interface ModelChampionPersistedState {

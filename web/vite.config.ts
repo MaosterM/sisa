@@ -9,12 +9,14 @@ import { defineConfig, type Plugin } from 'vite';
 const APP_SHELL_ROUTES = [
   '/',
   '/index.html',
+  '/login',
   '/today',
   '/onboarding',
   '/forecasts',
   '/waste',
   '/model-lab',
   '/settings',
+  '/users',
 ];
 
 function sisaPrecacheManifestPlugin(): Plugin {
