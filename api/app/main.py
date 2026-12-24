@@ -12,12 +12,14 @@ from arq.connections import RedisSettings
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import get_settings
+from app.config import get_settings, validate_production_security
 from app.core.errors import register_exception_handlers
+from app.core.logging import configure_logging
 from app.core.time import SISA_TIMEZONE
 from app.db.indexes import ensure_collections_and_indexes
 from app.db.mongo import create_mongo_client, ping_mongo
 from app.db.redis import create_redis_client, ping_redis
+from app.routers.auth import router as auth_router
 from app.routers.forecasts import router as forecasts_router
 from app.routers.health import router as health_router
 from app.routers.ingest import router as ingest_router
@@ -25,6 +27,7 @@ from app.routers.models import router as models_router
 from app.routers.prep import router as prep_router
 from app.routers.public import router as public_router
 from app.routers.settings import router as settings_router
+from app.routers.users import router as users_router
 from app.routers.waste import router as waste_router
 
 # --- Operational Constants ---
@@ -35,7 +38,8 @@ __all__ = ["SISA_TIMEZONE", "app", "create_app"]
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize MongoDB 7, Redis 7, ARQ pool, and idempotent indexes on startup."""
-    settings = get_settings()
+    settings = getattr(app.state, "settings", None) or get_settings()
+    validate_production_security(settings)  # Fail fast before opening DB/Redis handles
     app.state.settings = settings
 
     owned_mongo_client: Any = None
@@ -81,6 +85,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # --- FastAPI Application Factory ---
 def create_app() -> FastAPI:
     """Create and configure the Sisa FastAPI application with all Slice 1-5 routers."""
+    configure_logging()
     settings = get_settings()
     application = FastAPI(
         title="Sisa API",
@@ -96,9 +101,11 @@ def create_app() -> FastAPI:
     )
     register_exception_handlers(application)
 
-    # Register public health & showcase routes plus chain-scoped /v1 routes
+    # Register public health & showcase routes plus auth, admin, and chain-scoped /v1 routes
     application.include_router(health_router)
     application.include_router(public_router)
+    application.include_router(auth_router)
+    application.include_router(users_router)
     application.include_router(ingest_router)
     application.include_router(prep_router)
     application.include_router(forecasts_router)
