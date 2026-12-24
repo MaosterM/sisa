@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.core.context import CallerContext, get_caller_context
+from app.core.context import CallerContext, require_roles
 from app.db.mongo import get_db
 from app.db.redis import get_redis
 from app.schemas.common import PaginatedResponse
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/v1/waste-logs", tags=["waste"])
 @router.post("", response_model=WasteLogEntry, status_code=status.HTTP_201_CREATED)
 async def post_waste_log_route(
     payload: WasteLogCreateRequest,
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("supervisor", "hq_ops"))],
     db: Annotated[Any, Depends(get_db)],
     rds: Annotated[Any, Depends(get_redis)],
 ) -> WasteLogEntry:
@@ -31,16 +31,16 @@ async def post_waste_log_route(
 
 @router.get("", response_model=PaginatedResponse[WasteLogEntry])
 async def get_waste_logs_route(
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("supervisor", "hq_ops"))],
     db: Annotated[Any, Depends(get_db)],
     outlet_id: Annotated[str | None, Query(alias="outletId")] = None,
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> PaginatedResponse[WasteLogEntry]:
-    """List chain-scoped waste logs with cursor pagination."""
+    """List chain- and supervisor-outlet-scoped waste logs with cursor pagination."""
     return await list_waste_logs(
         db=db,
-        chain_id=caller.chain_id,
+        caller=caller,
         outlet_id=outlet_id,
         cursor=cursor,
         limit=limit,
@@ -49,7 +49,7 @@ async def get_waste_logs_route(
 
 @router.get("/summary", response_model=WasteSummaryResponse)
 async def get_waste_summary_route(
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("supervisor", "hq_ops"))],
     db: Annotated[Any, Depends(get_db)],
     rds: Annotated[Any, Depends(get_redis)],
     outlet_id: Annotated[str | None, Query(alias="outletId")] = None,
@@ -59,7 +59,7 @@ async def get_waste_summary_route(
     return await get_waste_summary(
         db=db,
         rds=rds,
-        chain_id=caller.chain_id,
+        caller=caller,
         outlet_id=outlet_id,
         days=days,
     )

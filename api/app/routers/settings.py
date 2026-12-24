@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.core.context import CallerContext, get_caller_context
+from app.core.context import CallerContext, require_roles
 from app.db.mongo import get_db
 from app.db.redis import get_redis
 from app.schemas.common import PaginatedResponse
@@ -34,7 +34,7 @@ router = APIRouter(prefix="/v1", tags=["settings"])
 # --- Outlet Routes ---
 @router.get("/outlets", response_model=list[Outlet])
 async def get_outlets_route(
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops", "ds_admin"))],
     db: Annotated[Any, Depends(get_db)],
 ) -> list[Outlet]:
     """List all outlets scoped to caller.chain_id."""
@@ -44,7 +44,7 @@ async def get_outlets_route(
 @router.post("/outlets", response_model=Outlet, status_code=status.HTTP_201_CREATED)
 async def post_outlet_route(
     payload: OutletCreateRequest,
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops", "ds_admin"))],
     db: Annotated[Any, Depends(get_db)],
 ) -> Outlet:
     """Create a new outlet scoped to caller.chain_id."""
@@ -55,7 +55,7 @@ async def post_outlet_route(
 async def patch_outlet_route(
     outletId: str,
     payload: OutletPatchRequest,
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops", "ds_admin"))],
     db: Annotated[Any, Depends(get_db)],
 ) -> Outlet:
     """Update an existing outlet belonging to caller.chain_id."""
@@ -70,7 +70,7 @@ async def patch_outlet_route(
 # --- Menu Item Routes ---
 @router.get("/items", response_model=PaginatedResponse[MenuItem])
 async def get_items_route(
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops", "ds_admin"))],
     db: Annotated[Any, Depends(get_db)],
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
@@ -82,7 +82,7 @@ async def get_items_route(
 @router.post("/items", response_model=MenuItem, status_code=status.HTTP_201_CREATED)
 async def post_item_route(
     payload: MenuItemCreateRequest,
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops", "ds_admin"))],
     db: Annotated[Any, Depends(get_db)],
     rds: Annotated[Any, Depends(get_redis)],
 ) -> MenuItem:
@@ -94,7 +94,7 @@ async def post_item_route(
 async def patch_item_route(
     itemId: str,
     payload: MenuItemPatchRequest,
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops", "ds_admin"))],
     db: Annotated[Any, Depends(get_db)],
     rds: Annotated[Any, Depends(get_redis)],
 ) -> MenuItem:

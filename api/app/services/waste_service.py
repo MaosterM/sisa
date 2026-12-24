@@ -10,11 +10,16 @@ from uuid import uuid4
 
 from pymongo.errors import DuplicateKeyError
 
-from app.core.context import CallerContext
-from app.core.errors import NotFoundError, UnprocessableError
-from app.core.time import ensure_utc, now_utc, to_myt_iso, today_myt_date
+from app.core.context import CallerContext, require_outlet_access, validate_safe_identifier
+from app.core.errors import ConflictError, NotFoundError, UnprocessableError
+from app.core.time import ensure_utc, now_utc, to_myt_iso, today_myt_date, validate_iso_date_str
 from app.db.mongo import round_half_up_float, to_decimal, to_decimal128
-from app.db.redis import invalidate_waste_summary_cache, jittered_ttl, waste_sum_key
+from app.db.redis import (
+    invalidate_waste_summary_cache,
+    jittered_ttl,
+    waste_sum_key,
+    waste_sum_scope,
+)
 from app.schemas.common import PageInfo, PaginatedResponse, WasteReason
 from app.schemas.waste import (
     WasteDaySummary,
@@ -71,6 +76,23 @@ def _doc_to_waste_entry(
     )
 
 
+# --- Idempotency Scoping Helper ---
+def _assert_existing_waste_idempotency_access(
+    caller: CallerContext,
+    existing: dict[str, Any],
+    safe_outlet_id: str,
+) -> None:
+    """Enforce supervisor outlet scope (403) before cross-outlet idempotency conflict (409)."""
+    existing_outlet_id = str(existing.get("outlet_id") or "")
+    # Check existing record's outlet first so unassigned supervisors always get 403, never 201/409
+    require_outlet_access(caller, existing_outlet_id)
+    if existing_outlet_id != safe_outlet_id:
+        raise ConflictError(
+            detail="Idempotency key already used for a different outlet",
+            code="IDEMPOTENCY_KEY_CONFLICT",
+        )
+
+
 # --- Public Slice 4 Waste Services ---
 async def create_waste_log(
     db: Any,
@@ -79,21 +101,33 @@ async def create_waste_log(
     payload: WasteLogCreateRequest,
 ) -> WasteLogEntry:
     """Create a waste log entry with server-side MYR loss, idempotency, and cache busting."""
+    safe_outlet_id = validate_safe_identifier(payload.outlet_id, "outletId")
+    safe_item_id = validate_safe_identifier(payload.item_id, "itemId")
+
+    # Verify outlet belongs to caller.chain_id (404) BEFORE checking supervisor outlet scope (403)
     outlet_doc = await db["outlets"].find_one(
-        {"chain_id": caller.chain_id, "outlet_id": payload.outlet_id}
+        {"chain_id": caller.chain_id, "outlet_id": safe_outlet_id}
     )
     if outlet_doc is None:
         raise NotFoundError(
-            detail=f"Outlet '{payload.outlet_id}' not found for chain",
+            detail=f"Outlet '{safe_outlet_id}' not found for chain",
             code="OUTLET_NOT_FOUND",
         )
+    require_outlet_access(caller, safe_outlet_id)
 
-    item_doc = await db["items"].find_one({"chain_id": caller.chain_id, "item_id": payload.item_id})
+    item_doc = await db["items"].find_one({"chain_id": caller.chain_id, "item_id": safe_item_id})
     if item_doc is None:
         raise NotFoundError(
-            detail=f"Item '{payload.item_id}' not found for chain",
+            detail=f"Item '{safe_item_id}' not found for chain",
             code="ITEM_NOT_FOUND",
         )
+
+    # Validate businessDate strictly after chain 404 and supervisor outlet 403 checks
+    b_date = (
+        validate_iso_date_str(payload.business_date, "businessDate")
+        if payload.business_date is not None
+        else today_myt_date().isoformat()
+    )
 
     idem_key = payload.idempotency_key.strip() if payload.idempotency_key else None
     if idem_key:
@@ -101,9 +135,10 @@ async def create_waste_log(
             {"chain_id": caller.chain_id, "idempotency_key": idem_key}
         )
         if existing is not None:
-            return _doc_to_waste_entry(existing, {payload.item_id: item_doc})
+            _assert_existing_waste_idempotency_access(caller, existing, safe_outlet_id)
+            return _doc_to_waste_entry(existing, {safe_item_id: item_doc})
 
-    resolved = resolve_item_for_outlet(item_doc, payload.outlet_id)
+    resolved = resolve_item_for_outlet(item_doc, safe_outlet_id)
     unit_cost_dec = to_decimal(resolved["waste_cost_co_myr"]).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
@@ -117,14 +152,13 @@ async def create_waste_log(
     )
 
     now_dt = now_utc()
-    b_date = payload.business_date or today_myt_date().isoformat()
     waste_log_id = f"wst_{uuid4().hex[:10].upper()}"
 
     doc: dict[str, Any] = {
         "waste_log_id": waste_log_id,
         "chain_id": caller.chain_id,
-        "outlet_id": payload.outlet_id,
-        "item_id": payload.item_id,
+        "outlet_id": safe_outlet_id,
+        "item_id": safe_item_id,
         "station": resolved["station"],
         "business_date": b_date,
         "logged_at": now_dt,
@@ -149,30 +183,44 @@ async def create_waste_log(
                 {"chain_id": caller.chain_id, "idempotency_key": idem_key}
             )
             if existing is not None:
-                return _doc_to_waste_entry(existing, {payload.item_id: item_doc})
+                _assert_existing_waste_idempotency_access(caller, existing, safe_outlet_id)
+                return _doc_to_waste_entry(existing, {safe_item_id: item_doc})
         raise
 
     await invalidate_waste_summary_cache(rds, caller.chain_id)
-    return _doc_to_waste_entry(doc, {payload.item_id: item_doc})
+    return _doc_to_waste_entry(doc, {safe_item_id: item_doc})
 
 
 async def list_waste_logs(
     db: Any,
-    chain_id: str,
+    caller: CallerContext,
     outlet_id: str | None = None,
     cursor: str | None = None,
     limit: int = 100,
 ) -> PaginatedResponse[WasteLogEntry]:
-    """List chain-scoped waste logs sorted newest-first with cursor pagination."""
+    """List chain- and supervisor-scoped waste logs sorted newest-first with cursor pagination."""
+    chain_id = caller.chain_id
     query: dict[str, Any] = {"chain_id": chain_id, "is_deleted": {"$ne": True}}
-    if outlet_id and outlet_id != "ALL":
-        outlet_doc = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": outlet_id})
+    if outlet_id is not None and outlet_id != "ALL":
+        safe_outlet_id = validate_safe_identifier(outlet_id, "outletId")
+        # Verify outlet belongs to caller.chain_id (404) BEFORE supervisor outlet check (403)
+        outlet_doc = await db["outlets"].find_one(
+            {"chain_id": chain_id, "outlet_id": safe_outlet_id}
+        )
         if outlet_doc is None:
             raise NotFoundError(
-                detail=f"Outlet '{outlet_id}' not found for chain",
+                detail=f"Outlet '{safe_outlet_id}' not found for chain",
                 code="OUTLET_NOT_FOUND",
             )
-        query["outlet_id"] = outlet_id
+        require_outlet_access(caller, safe_outlet_id)
+        query["outlet_id"] = safe_outlet_id
+    elif caller.role == "supervisor":
+        if not caller.outlet_ids:
+            return PaginatedResponse(
+                items=[],
+                page_info=PageInfo(next_cursor=None, has_more=False, limit=limit),
+            )
+        query["outlet_id"] = {"$in": list(caller.outlet_ids)}
 
     docs = (
         await db["waste_logs"]
@@ -225,13 +273,19 @@ async def list_waste_logs(
 async def get_waste_summary(
     db: Any,
     rds: Any,
-    chain_id: str,
+    caller: CallerContext,
     outlet_id: str | None = None,
     days: int = 7,
 ) -> WasteSummaryResponse:
     """Compute windowed waste totals and Newsvendor savings metrics dynamically from MongoDB."""
-    normalized_outlet = None if (outlet_id is None or outlet_id == "ALL") else outlet_id
+    chain_id = caller.chain_id
+    normalized_outlet = (
+        None
+        if (outlet_id is None or outlet_id == "ALL")
+        else validate_safe_identifier(outlet_id, "outletId")
+    )
     if normalized_outlet is not None:
+        # Check chain_id existence (404) BEFORE supervisor outlet scope (403)
         outlet_doc = await db["outlets"].find_one(
             {"chain_id": chain_id, "outlet_id": normalized_outlet}
         )
@@ -240,15 +294,17 @@ async def get_waste_summary(
                 detail=f"Outlet '{normalized_outlet}' not found for chain",
                 code="OUTLET_NOT_FOUND",
             )
+        require_outlet_access(caller, normalized_outlet)
 
     end_d = today_myt_date()
     start_d = end_d - timedelta(days=days - 1)
     start_str = start_d.isoformat()
     end_str = end_d.isoformat()
 
+    cache_scope = waste_sum_scope(normalized_outlet, caller.role, caller.outlet_ids)
     c_key = waste_sum_key(
         chain_id,
-        normalized_outlet or "all",
+        cache_scope,
         f"d{days}:{end_str}",
     )
     if rds is not None:
@@ -264,6 +320,8 @@ async def get_waste_summary(
     }
     if normalized_outlet is not None:
         waste_filter["outlet_id"] = normalized_outlet
+    elif caller.role == "supervisor":
+        waste_filter["outlet_id"] = {"$in": list(caller.outlet_ids)}
 
     waste_docs = await db["waste_logs"].find(waste_filter).to_list(length=5000)
 
@@ -345,6 +403,10 @@ async def get_waste_summary(
     if normalized_outlet is not None:
         fc_filter["outlet_id"] = normalized_outlet
         task_filter["outlet_id"] = normalized_outlet
+    elif caller.role == "supervisor":
+        outlet_in = {"$in": list(caller.outlet_ids)}
+        fc_filter["outlet_id"] = outlet_in
+        task_filter["outlet_id"] = outlet_in
 
     fc_docs = await db["forecasts"].find(fc_filter).to_list(length=5000)
     completed_tasks = await db["prep_tasks"].find(task_filter).to_list(length=5000)

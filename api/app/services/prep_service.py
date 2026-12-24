@@ -12,9 +12,16 @@ from typing import Any
 
 from pymongo.errors import DuplicateKeyError
 
-from app.core.context import CallerContext
-from app.core.errors import NotFoundError, UnprocessableError
-from app.core.time import MYT_TZ, UTC_TZ, now_utc, to_myt_iso, today_myt_str
+from app.core.context import CallerContext, require_outlet_access, validate_safe_identifier
+from app.core.errors import ForbiddenError, NotFoundError, UnprocessableError
+from app.core.time import (
+    MYT_TZ,
+    UTC_TZ,
+    now_utc,
+    to_myt_iso,
+    today_myt_str,
+    validate_iso_date_str,
+)
 from app.db.redis import (
     acquire_singleflight_lock,
     get_fc_ver,
@@ -195,16 +202,30 @@ async def _build_base_today_response(
 async def get_prep_today(
     db: Any,
     rds: Any,
-    chain_id: str,
+    caller: CallerContext,
     outlet_id: str | None = None,
     business_date: str | None = None,
 ) -> PrepTodayResponse:
     """Serve /v1/prep/today with 1-RTT Redis pipeline, singleflight, fallback, and overlay."""
-    b_date = business_date or today_myt_str()
+    chain_id = caller.chain_id
 
     if outlet_id is None:
+        if caller.role == "supervisor":
+            if not caller.outlet_ids:
+                raise ForbiddenError(
+                    detail="Supervisor has no assigned outlets",
+                    code="FORBIDDEN_OUTLET",
+                )
+            outlet_filter: dict[str, Any] = {
+                "chain_id": chain_id,
+                "is_active": True,
+                "outlet_id": {"$in": list(caller.outlet_ids)},
+            }
+        else:
+            outlet_filter = {"chain_id": chain_id, "is_active": True}
+
         first_outlet = await db["outlets"].find_one(
-            {"chain_id": chain_id, "is_active": True},
+            outlet_filter,
             sort=[("code", 1), ("outlet_id", 1)],
         )
         if first_outlet is None:
@@ -214,13 +235,25 @@ async def get_prep_today(
             )
         resolved_outlet_id = str(first_outlet["outlet_id"])
     else:
-        outlet_doc = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": outlet_id})
+        safe_outlet_id = validate_safe_identifier(outlet_id, "outletId")
+        # Verify chain_id existence (404) BEFORE supervisor outlet access (403)
+        outlet_doc = await db["outlets"].find_one(
+            {"chain_id": chain_id, "outlet_id": safe_outlet_id}
+        )
         if outlet_doc is None:
             raise NotFoundError(
-                detail=f"Outlet '{outlet_id}' not found for chain",
+                detail=f"Outlet '{safe_outlet_id}' not found for chain",
                 code="OUTLET_NOT_FOUND",
             )
-        resolved_outlet_id = outlet_id
+        require_outlet_access(caller, safe_outlet_id)
+        resolved_outlet_id = safe_outlet_id
+
+    # Validate businessDate strictly after RBAC and tenant outlet checks
+    b_date = (
+        validate_iso_date_str(business_date, "businessDate")
+        if business_date is not None
+        else today_myt_str()
+    )
 
     fc_ver = await get_fc_ver(rds, chain_id, b_date)
     t_key = today_key(chain_id, resolved_outlet_id, b_date, fc_ver)
@@ -327,14 +360,22 @@ async def patch_prep_task(
     payload: PrepTaskPatchRequest,
 ) -> PrepTask:
     """Persist checkoff in MongoDB prep_tasks & Redis prep_state without bumping fc_ver."""
-    outlet_id, item_id, hour = await _resolve_task_identity(db, caller.chain_id, task_id)
+    safe_task_id = validate_safe_identifier(task_id, "taskId")
+    # Resolve within caller.chain_id (404) BEFORE enforcing supervisor outlet scope (403)
+    outlet_id, item_id, hour = await _resolve_task_identity(db, caller.chain_id, safe_task_id)
+    require_outlet_access(caller, outlet_id)
     if payload.outlet_id and payload.outlet_id != outlet_id:
         raise UnprocessableError(
             detail="Body outletId does not match taskId outlet",
             code="OUTLET_MISMATCH",
         )
 
-    b_date = payload.business_date or today_myt_str()
+    # Validate businessDate after chain task 404, supervisor 403, and outlet mismatch checks
+    b_date = (
+        validate_iso_date_str(payload.business_date, "businessDate")
+        if payload.business_date is not None
+        else today_myt_str()
+    )
     idem_key = payload.idempotency_key.strip() if payload.idempotency_key else None
 
     # Idempotent replay check before mutating
@@ -348,21 +389,23 @@ async def patch_prep_task(
             }
         )
         if existing_idem is not None:
-            today_resp = await get_prep_today(db, rds, caller.chain_id, outlet_id, b_date)
+            today_resp = await get_prep_today(db, rds, caller, outlet_id, b_date)
             for t in today_resp.tasks:
                 if t.task_id == str(existing_idem["task_id"]):
                     return t
 
-    today_resp = await get_prep_today(db, rds, caller.chain_id, outlet_id, b_date)
-    base_task = next((t for t in today_resp.tasks if t.task_id == task_id), None)
+    today_resp = await get_prep_today(db, rds, caller, outlet_id, b_date)
+    base_task = next((t for t in today_resp.tasks if t.task_id == safe_task_id), None)
 
     if base_task is None:
         item_doc = await db["items"].find_one({"chain_id": caller.chain_id, "item_id": item_id})
         if item_doc is None:
-            raise NotFoundError(detail=f"Prep task '{task_id}' not found", code="TASK_NOT_FOUND")
+            raise NotFoundError(
+                detail=f"Prep task '{safe_task_id}' not found", code="TASK_NOT_FOUND"
+            )
         resolved = resolve_item_for_outlet(item_doc, outlet_id)
         base_task = PrepTask(
-            task_id=task_id,
+            task_id=safe_task_id,
             outlet_id=outlet_id,
             item_id=item_id,
             item_name=resolved["name"],
@@ -391,7 +434,7 @@ async def patch_prep_task(
     ).astimezone(UTC_TZ)
 
     update_fields: dict[str, Any] = {
-        "task_id": task_id,
+        "task_id": safe_task_id,
         "chain_id": caller.chain_id,
         "outlet_id": outlet_id,
         "business_date": b_date,
@@ -412,7 +455,7 @@ async def patch_prep_task(
         "chain_id": caller.chain_id,
         "outlet_id": outlet_id,
         "business_date": b_date,
-        "task_id": task_id,
+        "task_id": safe_task_id,
     }
     try:
         await db["prep_tasks"].update_one(
@@ -453,7 +496,7 @@ async def patch_prep_task(
                     "idempotencyKey": idem_key,
                 }
             )
-            await rds.hset(p_key, mapping={"_hydrated": "1", task_id: state_json})
+            await rds.hset(p_key, mapping={"_hydrated": "1", safe_task_id: state_json})
             await rds.expire(p_key, 172800)
 
     return base_task.model_copy(

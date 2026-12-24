@@ -12,7 +12,7 @@ from typing import Any, cast
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 from app.config import Settings
-from app.core.context import CallerContext
+from app.core.context import CallerContext, validate_safe_identifier
 from app.core.errors import ConflictError, NotFoundError, UnprocessableError
 from app.core.time import now_utc, to_myt_iso, today_myt_date, today_myt_str
 from app.db.redis import (
@@ -310,11 +310,12 @@ async def get_model_backtests(
     db: Any, chain_id: str, model_version_id: str, rds: Any = None
 ) -> ModelBacktestsResponse:
     """Return rolling-origin folds, drift series, and cross-model comparison."""
+    safe_model_version_id = validate_safe_identifier(model_version_id, "modelVersionId")
     docs, _ = await _load_scoped_model_docs(db, chain_id, rds=rds)
-    target = next((d for d in docs if str(d["model_version_id"]) == model_version_id), None)
+    target = next((d for d in docs if str(d["model_version_id"]) == safe_model_version_id), None)
     if target is None:
         raise NotFoundError(
-            detail=f"Model version '{model_version_id}' not found",
+            detail=f"Model version '{safe_model_version_id}' not found",
             code="MODEL_NOT_FOUND",
         )
 
@@ -371,7 +372,7 @@ async def get_model_backtests(
         for d in docs
     ]
     return ModelBacktestsResponse(
-        model_version_id=model_version_id,
+        model_version_id=safe_model_version_id,
         folds=folds,
         drift=drift,
         comparison=comparison,
@@ -388,11 +389,14 @@ async def promote_model(
     arq_pool: Any = None,
 ) -> ModelsListResponse:
     """Validate 5 promotion gates, swap champion within caller.chain_id, and re-score."""
+    safe_model_version_id = validate_safe_identifier(model_version_id, "modelVersionId")
+    # Ignore client-supplied promoted_by (PDPA: only record opaque server-verified caller.user_id)
+    _ = promoted_by
     docs, scope = await _load_scoped_model_docs(db, caller.chain_id, rds=rds)
-    target = next((d for d in docs if str(d["model_version_id"]) == model_version_id), None)
+    target = next((d for d in docs if str(d["model_version_id"]) == safe_model_version_id), None)
     if target is None:
         raise NotFoundError(
-            detail=f"Model version '{model_version_id}' not found",
+            detail=f"Model version '{safe_model_version_id}' not found",
             code="MODEL_NOT_FOUND",
         )
 
@@ -400,7 +404,7 @@ async def promote_model(
         return await list_models(db, caller.chain_id, rds=rds)
 
     champion_doc = next((d for d in docs if d.get("status") == "champion"), None)
-    if champion_doc is not None and str(champion_doc["model_version_id"]) != model_version_id:
+    if champion_doc is not None and str(champion_doc["model_version_id"]) != safe_model_version_id:
         gates = _evaluate_5_gates(champion_doc, target)
         failed = [g for g in gates if not g.passed]
         if failed:
@@ -416,7 +420,7 @@ async def promote_model(
         await _ensure_tenant_models_cloned(db, rds, caller.chain_id)
 
     now_dt = now_utc()
-    actor = promoted_by.strip() if promoted_by and promoted_by.strip() else caller.user_id
+    actor = caller.user_id
     expected_champ_id = str(champion_doc["model_version_id"]) if champion_doc is not None else None
 
     # Serialize tenant champion swap so concurrent promotions never hit partial state
@@ -424,11 +428,11 @@ async def promote_model(
         rds, f"model_swap:{caller.chain_id}", ttl_seconds=15, wait_seconds=_SWAP_WAIT_TIMEOUT_S
     ):
         current_target = await db["model_versions"].find_one(
-            {"chain_id": caller.chain_id, "model_version_id": model_version_id}
+            {"chain_id": caller.chain_id, "model_version_id": safe_model_version_id}
         )
         if current_target is None:
             raise NotFoundError(
-                detail=f"Model version '{model_version_id}' not found",
+                detail=f"Model version '{safe_model_version_id}' not found",
                 code="MODEL_NOT_FOUND",
             )
         if current_target.get("status") == "champion":
@@ -453,12 +457,12 @@ async def promote_model(
                 {
                     "chain_id": caller.chain_id,
                     "status": "champion",
-                    "model_version_id": {"$ne": model_version_id},
+                    "model_version_id": {"$ne": safe_model_version_id},
                 },
                 {"$set": {"status": "archived"}},
             )
             res = await db["model_versions"].update_one(
-                {"chain_id": caller.chain_id, "model_version_id": model_version_id},
+                {"chain_id": caller.chain_id, "model_version_id": safe_model_version_id},
                 {
                     "$set": {
                         "status": "champion",
@@ -469,7 +473,7 @@ async def promote_model(
             )
             if res.matched_count == 0:
                 raise NotFoundError(
-                    detail=f"Model version '{model_version_id}' not found",
+                    detail=f"Model version '{safe_model_version_id}' not found",
                     code="MODEL_NOT_FOUND",
                 )
         except DuplicateKeyError as exc:
@@ -479,7 +483,7 @@ async def promote_model(
             ) from exc
 
     promoted_doc = await db["model_versions"].find_one(
-        {"chain_id": caller.chain_id, "model_version_id": model_version_id}
+        {"chain_id": caller.chain_id, "model_version_id": safe_model_version_id}
     )
     today_d = today_myt_date()
     today_str = today_d.isoformat()
@@ -512,7 +516,7 @@ async def promote_model(
 
     await db["forecasts"].update_many(
         {"chain_id": caller.chain_id, "target_date": {"$gte": today_str}, "is_active": True},
-        {"$set": {"model_version_id": model_version_id}},
+        {"$set": {"model_version_id": safe_model_version_id}},
     )
     # Bump fc_ver across all affected horizon dates so today+1..today+6 caches invalidate
     for tdate in sorted(affected_dates):
@@ -524,8 +528,8 @@ async def promote_model(
                 "infer_chain_forecasts",
                 caller.chain_id,
                 today_str,
-                model_version_id,
-                _job_id=f"infer:{caller.chain_id}:{today_str}:{model_version_id}",
+                safe_model_version_id,
+                _job_id=f"infer:{caller.chain_id}:{today_str}:{safe_model_version_id}",
             )
 
     return await list_models(db, caller.chain_id, rds=rds)

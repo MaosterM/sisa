@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 
-from app.core.context import CallerContext, get_caller_context
+from app.core.context import CallerContext, require_roles
 from app.db.mongo import get_db
 from app.db.redis import get_redis
 from app.schemas.prep import PrepTask, PrepTaskPatchRequest, PrepTodayResponse
@@ -19,7 +19,7 @@ router = APIRouter(prefix="/v1/prep", tags=["prep"])
 # --- Prep Routes ---
 @router.get("/today", response_model=PrepTodayResponse)
 async def get_prep_today_route(
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("supervisor", "hq_ops"))],
     db: Annotated[Any, Depends(get_db)],
     rds: Annotated[Any, Depends(get_redis)],
     outlet_id: Annotated[str | None, Query(alias="outletId")] = None,
@@ -29,7 +29,7 @@ async def get_prep_today_route(
     return await get_prep_today(
         db=db,
         rds=rds,
-        chain_id=caller.chain_id,
+        caller=caller,
         outlet_id=outlet_id,
         business_date=business_date,
     )
@@ -39,7 +39,7 @@ async def get_prep_today_route(
 async def patch_prep_task_route(
     taskId: str,
     payload: PrepTaskPatchRequest,
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("supervisor"))],
     db: Annotated[Any, Depends(get_db)],
     rds: Annotated[Any, Depends(get_redis)],
 ) -> PrepTask:

@@ -16,6 +16,7 @@ from arq.connections import RedisSettings
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.config import Settings, get_settings
+from app.core.logging import configure_logging, redact_text
 from app.core.time import MYT_TZ, UTC_TZ, now_utc, today_myt_str
 from app.db.indexes import ensure_collections_and_indexes
 from app.db.mongo import create_mongo_client, ping_mongo
@@ -67,14 +68,17 @@ async def record_dlq_failure(
 ) -> None:
     """Persist unrecoverable task failure into MongoDB job_dlq and Redis sisa:dlq:nightly."""
     failed_at = now_utc()
-    tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-4000:]
+    # Redact full traceback BEFORE tail-slicing so secrets straddling -4000 cannot leak
+    full_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    tb_text = redact_text(full_tb)[-4000:]
+    err_msg = redact_text(str(exc))[:500]
     doc = {
         "task_id": task_id,
         "chain_id": chain_id,
         "business_date": business_date,
         "stage": stage,
         "error_type": type(exc).__name__,
-        "error_message": str(exc)[:500],
+        "error_message": err_msg,
         "traceback": tb_text,
         "attempt_count": attempt_count,
         "failed_at": failed_at,
@@ -92,7 +96,7 @@ async def record_dlq_failure(
                     "businessDate": business_date,
                     "stage": stage,
                     "errorType": type(exc).__name__,
-                    "errorMessage": str(exc)[:500],
+                    "errorMessage": err_msg,
                     "attemptCount": attempt_count,
                     "failedAt": failed_at.astimezone(MYT_TZ).isoformat(timespec="seconds"),
                 }
@@ -144,7 +148,8 @@ def _resolve_ctx_deps(ctx: dict[str, Any]) -> tuple[Any, Any, Settings]:
 
 # --- Worker Lifecycle Hooks ---
 async def startup(ctx: dict[str, Any]) -> None:
-    """Initialize MongoDB 7, Redis 7, and indexes in ARQ worker context."""
+    """Initialize structured logging, MongoDB 7, Redis 7, and indexes in ARQ worker ctx."""
+    configure_logging()
     settings = get_settings()
     ctx["settings"] = settings
 

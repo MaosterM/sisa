@@ -6,8 +6,9 @@ import contextlib
 from datetime import date, datetime
 from typing import Any
 
+from app.core.context import validate_safe_identifier
 from app.core.errors import NotFoundError, UnprocessableError
-from app.core.time import MYT_TZ, UTC_TZ, today_myt_str
+from app.core.time import MYT_TZ, UTC_TZ, today_myt_str, validate_iso_date_str
 from app.db.redis import fc_series_key, get_fc_ver, jittered_ttl
 from app.schemas.common import PageInfo, PaginatedResponse
 from app.schemas.forecasts import (
@@ -81,22 +82,30 @@ async def get_forecast_series(
     days: int = 7,
 ) -> ForecastSeriesResponse:
     """Return 1-to-7 day hourly P10/P50/P90 + Newsvendor prep curve for one outlet x item."""
-    outlet_doc = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": outlet_id})
+    safe_outlet_id = validate_safe_identifier(outlet_id, "outletId")
+    safe_item_id = validate_safe_identifier(item_id, "itemId")
+
+    outlet_doc = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": safe_outlet_id})
     if outlet_doc is None:
         raise NotFoundError(
-            detail=f"Outlet '{outlet_id}' not found for chain",
+            detail=f"Outlet '{safe_outlet_id}' not found for chain",
             code="OUTLET_NOT_FOUND",
         )
-    item_doc = await db["items"].find_one({"chain_id": chain_id, "item_id": item_id})
+    item_doc = await db["items"].find_one({"chain_id": chain_id, "item_id": safe_item_id})
     if item_doc is None:
         raise NotFoundError(
-            detail=f"Item '{item_id}' not found for chain",
+            detail=f"Item '{safe_item_id}' not found for chain",
             code="ITEM_NOT_FOUND",
         )
 
-    s_date = start_date or today_myt_str()
+    # Validate startDate strictly after tenant outlet/item 404 checks
+    s_date = (
+        validate_iso_date_str(start_date, "startDate")
+        if start_date is not None
+        else today_myt_str()
+    )
     fc_ver = await get_fc_ver(rds, chain_id, s_date)
-    c_key = fc_series_key(chain_id, outlet_id, item_id, s_date, days, fc_ver)
+    c_key = fc_series_key(chain_id, safe_outlet_id, safe_item_id, s_date, days, fc_ver)
 
     if rds is not None:
         with contextlib.suppress(Exception):
@@ -113,17 +122,17 @@ async def get_forecast_series(
     ) = await fetch_forecasts_with_3tier_fallback(
         db=db,
         chain_id=chain_id,
-        outlet_id=outlet_id,
+        outlet_id=safe_outlet_id,
         target_dates=target_dates,
-        item_id=item_id,
+        item_id=safe_item_id,
     )
 
-    resolved_item = resolve_item_for_outlet(item_doc, outlet_id)
+    resolved_item = resolve_item_for_outlet(item_doc, safe_outlet_id)
     actuals_map = await _load_hourly_sales_actuals(
         db=db,
         chain_id=chain_id,
-        outlet_id=outlet_id,
-        item_id=item_id,
+        outlet_id=safe_outlet_id,
+        item_id=safe_item_id,
         target_dates=target_dates,
     )
 
@@ -132,7 +141,7 @@ async def get_forecast_series(
     critical_ratio = resolved_item["critical_ratio"]
 
     for tdate in target_dates:
-        fc_doc = fc_map.get((item_id, tdate))
+        fc_doc = fc_map.get((safe_item_id, tdate))
         if fc_doc is None:
             continue
         model_version_id = str(fc_doc.get("model_version_id", model_version_id))
@@ -162,8 +171,8 @@ async def get_forecast_series(
 
     freshness = build_freshness_meta(freshness_status, source_run_date, latest_gen)
     response = ForecastSeriesResponse(
-        outlet_id=outlet_id,
-        item_id=item_id,
+        outlet_id=safe_outlet_id,
+        item_id=safe_item_id,
         timezone="Asia/Kuala_Lumpur",
         model_version_id=model_version_id,
         critical_ratio=critical_ratio,
@@ -192,17 +201,25 @@ async def get_forecasts_grid(
     limit: int = 100,
 ) -> PaginatedResponse[ForecastGridRow]:
     """Return cursor-paginated hourly forecast grid across items and outlets."""
-    b_date = business_date or today_myt_str()
+    # Validate optional outletId (404) before validating businessDate (422)
     outlets_filter: dict[str, Any] = {"chain_id": chain_id}
+    safe_outlet_id: str | None = None
     if outlet_id is not None:
-        outlets_filter["outlet_id"] = outlet_id
+        safe_outlet_id = validate_safe_identifier(outlet_id, "outletId")
+        outlets_filter["outlet_id"] = safe_outlet_id
 
     outlets_docs = await db["outlets"].find(outlets_filter).to_list(length=500)
-    if outlet_id is not None and not outlets_docs:
+    if safe_outlet_id is not None and not outlets_docs:
         raise NotFoundError(
-            detail=f"Outlet '{outlet_id}' not found for chain",
+            detail=f"Outlet '{safe_outlet_id}' not found for chain",
             code="OUTLET_NOT_FOUND",
         )
+
+    b_date = (
+        validate_iso_date_str(business_date, "businessDate")
+        if business_date is not None
+        else today_myt_str()
+    )
 
     outlets_by_id = {str(o["outlet_id"]): o for o in outlets_docs}
     items_docs = await db["items"].find({"chain_id": chain_id}).to_list(length=1000)

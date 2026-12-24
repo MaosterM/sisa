@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.core.errors import NotFoundError
+from app.core.errors import ForbiddenError, NotFoundError
 from app.core.time import today_myt_str
 from app.schemas.forecasts import ForecastSeriesResponse
 from app.schemas.models import PublicModelCardResponse
@@ -15,6 +15,7 @@ from app.services.model_service import get_model_backtests, list_models
 PUBLIC_CHAIN_ID = "chn_kopi_kawan"
 PUBLIC_DEFAULT_OUTLET_ID = "out_bangsar_01"
 PUBLIC_DEFAULT_ITEM_ID = "itm_curry_puff"
+PUBLIC_SAMPLE_DAYS = 1
 
 
 # --- Public Service Functions ---
@@ -23,9 +24,21 @@ async def get_public_sample_forecast(
     rds: Any,
     outlet_id: str = PUBLIC_DEFAULT_OUTLET_ID,
     item_id: str = PUBLIC_DEFAULT_ITEM_ID,
-    days: int = 1,
+    days: int = PUBLIC_SAMPLE_DAYS,
 ) -> ForecastSeriesResponse:
-    """Serve live chn_kopi_kawan forecast series without authentication."""
+    """Serve strictly the curated chn_kopi_kawan showcase forecast sample without auth."""
+    # --- Curated Public Showcase Allowlist Guard ---
+    # Prevent unauthenticated enumeration of other outlets, SKUs, or 7-day actuals
+    if (
+        outlet_id != PUBLIC_DEFAULT_OUTLET_ID
+        or item_id != PUBLIC_DEFAULT_ITEM_ID
+        or days != PUBLIC_SAMPLE_DAYS
+    ):
+        raise ForbiddenError(
+            detail="Public sample forecast is restricted to the curated showcase sample",
+            code="PUBLIC_SAMPLE_RESTRICTED",
+        )
+
     today_str = today_myt_str()
     series = await get_forecast_series(
         db=db,

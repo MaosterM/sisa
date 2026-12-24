@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 
-from app.core.context import CallerContext, get_caller_context
+from app.core.context import CallerContext, require_roles
 from app.db.mongo import get_db
 from app.db.redis import get_redis
 from app.schemas.common import PaginatedResponse
@@ -20,7 +20,7 @@ router = APIRouter(prefix="/v1/forecasts", tags=["forecasts"])
 # --- Forecast Routes ---
 @router.get("", response_model=ForecastSeriesResponse)
 async def get_forecasts_route(
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops", "ds_admin"))],
     db: Annotated[Any, Depends(get_db)],
     rds: Annotated[Any, Depends(get_redis)],
     outlet_id: Annotated[str, Query(alias="outletId")],
@@ -42,7 +42,7 @@ async def get_forecasts_route(
 
 @router.get("/grid", response_model=PaginatedResponse[ForecastGridRow])
 async def get_forecasts_grid_route(
-    caller: Annotated[CallerContext, Depends(get_caller_context)],
+    caller: Annotated[CallerContext, Depends(require_roles("hq_ops"))],
     db: Annotated[Any, Depends(get_db)],
     outlet_id: Annotated[str | None, Query(alias="outletId")] = None,
     business_date: Annotated[str | None, Query(alias="businessDate")] = None,

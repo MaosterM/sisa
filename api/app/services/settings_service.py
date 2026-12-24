@@ -230,10 +230,11 @@ async def patch_outlet(
     db: Any, chain_id: str, outlet_id: str, payload: OutletPatchRequest
 ) -> Outlet:
     """Partially update an outlet belonging to caller.chain_id."""
-    existing = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": outlet_id})
+    safe_outlet_id = validate_safe_identifier(outlet_id, "outletId")
+    existing = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": safe_outlet_id})
     if existing is None:
         raise NotFoundError(
-            detail=f"Outlet '{outlet_id}' not found for chain",
+            detail=f"Outlet '{safe_outlet_id}' not found for chain",
             code="OUTLET_NOT_FOUND",
         )
 
@@ -243,12 +244,12 @@ async def patch_outlet(
         updates[key] = val
 
     await db["outlets"].update_one(
-        {"chain_id": chain_id, "outlet_id": outlet_id},
+        {"chain_id": chain_id, "outlet_id": safe_outlet_id},
         {"$set": updates},
     )
-    updated = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": outlet_id})
+    updated = await db["outlets"].find_one({"chain_id": chain_id, "outlet_id": safe_outlet_id})
     if updated is None:
-        raise NotFoundError(detail=f"Outlet '{outlet_id}' not found", code="OUTLET_NOT_FOUND")
+        raise NotFoundError(detail=f"Outlet '{safe_outlet_id}' not found", code="OUTLET_NOT_FOUND")
     return _doc_to_outlet(updated)
 
 
@@ -302,6 +303,7 @@ def _compute_overrides_with_economics(
     for oid, ov in raw_overrides.items():
         if not isinstance(ov, dict):
             continue
+        safe_oid = validate_safe_identifier(str(oid), "outletId")
         clean = dict(ov)
         sp = clean.get("selling_price_myr", base_doc["selling_price_myr"])
         uc = clean.get("unit_cost_myr", base_doc["unit_cost_myr"])
@@ -311,7 +313,7 @@ def _compute_overrides_with_economics(
         clean["margin_cu_myr"] = float(cu)
         clean["waste_cost_co_myr"] = float(co)
         clean["critical_ratio"] = cr
-        out[str(oid)] = clean
+        out[safe_oid] = clean
     return out
 
 
@@ -380,10 +382,11 @@ async def patch_item(
     payload: MenuItemPatchRequest,
 ) -> MenuItem:
     """Update item economics, bump settings_ver, re-project active forecasts, then bump fc_ver."""
-    existing = await db["items"].find_one({"chain_id": chain_id, "item_id": item_id})
+    safe_item_id = validate_safe_identifier(item_id, "itemId")
+    existing = await db["items"].find_one({"chain_id": chain_id, "item_id": safe_item_id})
     if existing is None:
         raise NotFoundError(
-            detail=f"Item '{item_id}' not found for chain",
+            detail=f"Item '{safe_item_id}' not found for chain",
             code="ITEM_NOT_FOUND",
         )
 
@@ -433,7 +436,7 @@ async def patch_item(
 
     # Step 1: Persist updated item document in MongoDB
     await db["items"].update_one(
-        {"chain_id": chain_id, "item_id": item_id},
+        {"chain_id": chain_id, "item_id": safe_item_id},
         {"$set": {k: v for k, v in merged.items() if k != "_id"}},
     )
 
@@ -447,7 +450,7 @@ async def patch_item(
         .find(
             {
                 "chain_id": chain_id,
-                "item_id": item_id,
+                "item_id": safe_item_id,
                 "target_date": {"$gte": today_str},
                 "is_active": True,
             }
@@ -502,7 +505,7 @@ async def patch_item(
                         "chain_id": chain_id,
                         "outlet_id": oid,
                         "target_date": fc_doc["target_date"],
-                        "item_id": item_id,
+                        "item_id": safe_item_id,
                         "run_date": fc_doc["run_date"],
                     },
                     {
