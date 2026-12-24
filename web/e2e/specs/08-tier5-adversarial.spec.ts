@@ -1,9 +1,15 @@
-import { expect, resetClientPersistence, test } from '../fixtures/test-context';
+import {
+  authenticateOfflineSession,
+  expect,
+  resetClientPersistence,
+  test,
+} from '../fixtures/test-context';
 import { assertMinTapTargets, assertZeroDecorativeAnimations } from '../helpers/assertions';
 
 test.describe('08 — Tier 5 White-Box Adversarial E2E Checks', () => {
   test.beforeEach(async ({ page }) => {
     await resetClientPersistence(page);
+    await authenticateOfflineSession(page, 'hq_ops');
   });
 
   test('T5-E2E-01: Wrong-shape JSON in all 5 sisa:* keys recovers cleanly across all app routes', async ({
@@ -99,15 +105,13 @@ test.describe('08 — Tier 5 White-Box Adversarial E2E Checks', () => {
               posAliases: { bad: 1 },
             },
           ],
-          teamMembers: [],
           updatedAtMyt: '2026-11-26T01:00:00+08:00',
         }),
       );
       localStorage.setItem(
         'sisa:onboarding-state',
         JSON.stringify({
-          signedInRole: 'hq_ops',
-          signedInEmail: 123,
+          chainId: '__proto__',
           chainName: 'Kopi Kawan Malaysia Sdn Bhd',
           connectionMode: 'csv',
           posProvider: 'storehub',
@@ -131,8 +135,8 @@ test.describe('08 — Tier 5 White-Box Adversarial E2E Checks', () => {
 
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved for/i)).toBeVisible();
+    await page.getByRole('button', { name: 'Save Chain Profile' }).click();
+    await expect(page.getByText(/Chain profile saved for/i)).toBeVisible();
     await page.getByRole('button', { name: 'Load 90-Day Sample CSV' }).click();
     await expect(page.getByText(/90 \/ 90 days/i)).toBeVisible();
 

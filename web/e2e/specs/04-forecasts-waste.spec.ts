@@ -1,4 +1,9 @@
-import { expect, resetClientPersistence, test } from '../fixtures/test-context';
+import {
+  authenticateOfflineSession,
+  expect,
+  resetClientPersistence,
+  test,
+} from '../fixtures/test-context';
 import {
   assertTanStackGridCapabilities,
   assertVisxFanChart,
@@ -16,6 +21,7 @@ async function selectRadixOption(
 test.describe('04 — Forecast Explorer & Waste Log (F9)', () => {
   test.beforeEach(async ({ page }) => {
     await resetClientPersistence(page);
+    await authenticateOfflineSession(page, 'hq_ops');
   });
 
   test('T1-F09-01 + T1-F09-02 + T1-F05-03: /forecasts dynamic filters & Visx P10-P90 + last-week fan chart with MYT ticks', async ({

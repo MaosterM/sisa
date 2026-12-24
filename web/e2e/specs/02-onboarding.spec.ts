@@ -7,7 +7,12 @@ import {
   buildValidKopitiam90dCsv,
   buildWarningShort7dCsv,
 } from '../fixtures/csv';
-import { expect, resetClientPersistence, test } from '../fixtures/test-context';
+import {
+  authenticateOfflineSession,
+  expect,
+  resetClientPersistence,
+  test,
+} from '../fixtures/test-context';
 import { assertZeroDecorativeAnimations } from '../helpers/assertions';
 
 async function selectRadixOption(
@@ -23,23 +28,22 @@ async function selectRadixOption(
 test.describe('02 — Sign-In & Onboarding Flow (F7)', () => {
   test.beforeEach(async ({ page }) => {
     await resetClientPersistence(page);
+    await authenticateOfflineSession(page, 'hq_ops');
   });
 
-  test('T1-F07-01: Sign-in controls and both POS Webhook Connector and 90-Day CSV Upload channels are accessible', async ({
+  test('T1-F07-01: Authenticated workspace context and both POS Webhook Connector and 90-Day CSV Upload channels are accessible', async ({
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
 
     await expect(
-      page.getByRole('heading', { level: 1, name: /Sign-In & POS \/ 90-Day CSV Onboarding/i }),
+      page.getByRole('heading', { level: 1, name: /POS & 90-Day CSV Onboarding/i }),
     ).toBeVisible();
 
     await page.getByLabel(/Chain Name/i).fill('Kopi Warisan Sdn Bhd');
-    await page.getByLabel(/Operator Email/i).fill('supervisor@kopiwarisan.my');
-    await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved for supervisor@kopiwarisan\.my/i)).toBeVisible();
+    await page.getByRole('button', { name: 'Save Chain Profile' }).click();
+    await expect(page.getByText(/Chain profile saved for Kopi Warisan Sdn Bhd/i)).toBeVisible();
 
     // CSV upload tab is default and exposes file input
     await expect(page.getByRole('tab', { name: /90-Day POS CSV Upload/i })).toHaveAttribute(

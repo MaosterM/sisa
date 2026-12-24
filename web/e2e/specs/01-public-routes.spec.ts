@@ -138,8 +138,23 @@ test.describe('01 — Public Routes (F5 Hero, F6 Landing / How It Works / Pricin
     await nav.getByRole('link', { name: 'Pricing' }).click();
     await expect(page).toHaveURL(/\/pricing$/);
 
+    await expect(nav.getByRole('link', { name: 'Start Audit' })).toHaveAttribute(
+      'href',
+      '/onboarding',
+    );
+    await page.route('**/v1/auth/config', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          demoLoginEnabled: false,
+          appEnv: 'production',
+          demoAccounts: [],
+        }),
+      }),
+    );
     await nav.getByRole('link', { name: 'Start Audit' }).click();
-    await expect(page).toHaveURL(/\/onboarding$/);
+    await expect(page).toHaveURL(/\/login\?redirect=%2Fonboarding/);
   });
 
   test('T2-F05-05: Unknown route renders visible fallback UI with navigation link back to / or /today', async ({

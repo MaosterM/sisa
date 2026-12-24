@@ -1,4 +1,9 @@
-import { expect, resetClientPersistence, test } from '../fixtures/test-context';
+import {
+  authenticateOfflineSession,
+  expect,
+  resetClientPersistence,
+  test,
+} from '../fixtures/test-context';
 import {
   assertMinTapTargets,
   assertZeroDecorativeAnimations,
@@ -8,6 +13,7 @@ import {
 test.describe('03 — Today Tablet-First Prep List & Offline SW Persistence (F8)', () => {
   test.beforeEach(async ({ page }) => {
     await resetClientPersistence(page);
+    await authenticateOfflineSession(page, 'supervisor');
   });
 
   test('T1-F08-01 + T1-F08-02: /today renders station & MYT hour prep list with newsvendor targets and zero overflow', async ({

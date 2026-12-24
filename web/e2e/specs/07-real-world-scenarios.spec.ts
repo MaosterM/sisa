@@ -1,5 +1,10 @@
 import { buildValidKopitiam90dCsv } from '../fixtures/csv';
-import { expect, resetClientPersistence, test } from '../fixtures/test-context';
+import {
+  authenticateOfflineSession,
+  expect,
+  resetClientPersistence,
+  test,
+} from '../fixtures/test-context';
 import {
   assertMinTapTargets,
   assertPublicMotionAndReducedMotion,
@@ -29,6 +34,7 @@ test.describe('07 — Real-World Malaysian F&B Scenarios (Tier 4: T4-S01..T4-S06
     runtimeGuard,
   }) => {
     runtimeGuard.allowConsoleErrorsWhileOffline = true;
+    await authenticateOfflineSession(page, 'supervisor');
     await page.goto('/today', { waitUntil: 'networkidle' });
 
     await assertMinTapTargets(page, 44, 'main');
@@ -60,6 +66,7 @@ test.describe('07 — Real-World Malaysian F&B Scenarios (Tier 4: T4-S01..T4-S06
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
+    await authenticateOfflineSession(page, 'hq_ops');
     await page.goto('/forecasts', { waitUntil: 'networkidle' });
     await selectRadixOption(page, 'Select Forecast Outlet', /Kota Bharu Central/i);
     await selectRadixOption(page, 'Select Forecast Menu Item', /Nasi Lemak Bungkus/i);
@@ -77,6 +84,7 @@ test.describe('07 — Real-World Malaysian F&B Scenarios (Tier 4: T4-S01..T4-S06
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
+    await authenticateOfflineSession(page, 'hq_ops');
     await page.goto('/waste', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('waste-total-myr')).toHaveText('RM 49.40');
     await expect(page.getByTestId('waste-total-kg')).toHaveText('4.38 kg');
@@ -114,6 +122,7 @@ test.describe('07 — Real-World Malaysian F&B Scenarios (Tier 4: T4-S01..T4-S06
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
+    await authenticateOfflineSession(page, 'ds_admin');
     await page.goto('/model-lab', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('backtest-chart-svg')).toBeVisible();
     await expect(page.getByTestId('drift-chart-svg')).toBeVisible();
@@ -137,10 +146,10 @@ test.describe('07 — Real-World Malaysian F&B Scenarios (Tier 4: T4-S01..T4-S06
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
+    await authenticateOfflineSession(page, 'hq_ops');
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     await page.getByLabel(/Chain Name/i).fill('Roti Bakar Klang Chain');
-    await page.getByLabel(/Operator Email/i).fill('ops@rotibakar.my');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+    await page.getByRole('button', { name: 'Save Chain Profile' }).click();
 
     await page
       .locator('input[type="file"][aria-label="Upload 90-day POS CSV"]')
@@ -175,6 +184,7 @@ test.describe('07 — Real-World Malaysian F&B Scenarios (Tier 4: T4-S01..T4-S06
     await page.goto('/pricing', { waitUntil: 'networkidle' });
     await expect(page.locator('main')).toContainText(/RM\s?\d+[\s\S]*\/\s*outlet/i);
 
+    await authenticateOfflineSession(page, 'hq_ops');
     for (const route of ['/onboarding', '/today', '/forecasts', '/waste', '/model-lab', '/settings']) {
       await page.goto(route, { waitUntil: 'networkidle' });
       await assertZeroDecorativeAnimations(page);

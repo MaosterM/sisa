@@ -1,4 +1,9 @@
-import { expect, resetClientPersistence, test } from '../fixtures/test-context';
+import {
+  authenticateOfflineSession,
+  expect,
+  resetClientPersistence,
+  test,
+} from '../fixtures/test-context';
 
 async function selectRadixOption(
   page: import('@playwright/test').Page,
@@ -12,6 +17,7 @@ async function selectRadixOption(
 test.describe('05 — Model Lab & Settings (F10)', () => {
   test.beforeEach(async ({ page }) => {
     await resetClientPersistence(page);
+    await authenticateOfflineSession(page, 'ds_admin');
   });
 
   test('T1-F10-01 + T1-F10-02 + T2-F10-03: /model-lab renders backtest & drift Visx charts across viewports and model comparison metrics', async ({
@@ -100,7 +106,7 @@ test.describe('05 — Model Lab & Settings (F10)', () => {
     await page.goto('/settings', { waitUntil: 'networkidle' });
 
     await expect(
-      page.getByRole('heading', { level: 1, name: /Outlets, Menu Economics & User Roles/i }),
+      page.getByRole('heading', { level: 1, name: /Outlets & Menu Economics/i }),
     ).toBeVisible();
 
     const karipapCard = page.getByTestId('item-settings-card-itm_curry_puff');
@@ -137,29 +143,30 @@ test.describe('05 — Model Lab & Settings (F10)', () => {
     expect(karipap.criticalRatio).toBeCloseTo(2 / 3, 2);
   });
 
-  test('T1-F10-05: /settings User Roles assignment persists across reload', async ({
+  test('T1-F10-05: ds_admin manages chain user directory via /settings -> /users CRUD', async ({
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
     await page.goto('/settings', { waitUntil: 'networkidle' });
+    await page.getByTestId('manage-users-link').click();
+    await expect(page).toHaveURL(/\/users$/);
+    await expect(
+      page.getByRole('heading', { level: 1, name: /Chain User Directory/i }),
+    ).toBeVisible();
 
-    await page.getByRole('tab', { name: /User Roles/i }).click();
-    await selectRadixOption(page, 'Role for Ali Rahman', 'HQ Ops');
-    await page.getByRole('button', { name: 'Save Roles' }).click();
-    await expect(page.getByText(/User roles saved/i)).toBeVisible();
+    await page.getByTestId('new-user-fullname').fill('Nurul Huda');
+    await page.getByTestId('new-user-email').fill('nurul.e2e@sisa.local');
+    await page.getByTestId('new-user-password').fill('StrongPass123!');
+    await selectRadixOption(page, 'New User Role', 'Outlet Supervisor');
+    await page.getByTestId('create-user-submit-btn').click();
 
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.getByRole('tab', { name: /User Roles/i }).click();
-    await expect(page.getByRole('combobox', { name: 'Role for Ali Rahman' })).toContainText(
-      'HQ Ops',
-    );
+    await expect(page.getByTestId('users-notice-banner')).toContainText(/NH/i);
+    const nurulRow = page.locator('tbody tr', { hasText: 'Nurul Huda' });
+    await expect(nurulRow).toBeVisible();
+    await nurulRow.getByRole('button', { name: /Edit/i }).click();
 
-    const settings = await page.evaluate(() =>
-      JSON.parse(localStorage.getItem('sisa:settings') || '{}'),
-    );
-    const ali = settings.teamMembers.find(
-      (m: { userId: string }) => m.userId === 'usr_sup_ali',
-    );
-    expect(ali.role).toBe('hq_ops');
+    await selectRadixOption(page, 'Edit User Role', 'HQ Ops Manager');
+    await page.getByTestId('save-user-edit-btn').click();
+    await expect(nurulRow).toContainText(/HQ Ops Manager/i);
   });
 });

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildValidKopitiam90dCsv } from '../fixtures/csv';
 import {
+  authenticateOfflineSession,
   expect,
   resetClientPersistence,
   SISA_STORAGE_KEYS,
@@ -41,6 +42,7 @@ function hexToRgb(hex: string): string {
 test.describe('06 — Cross-Route Invariants, Auth Motion Cutoff & Pairwise Suite (F5, F11, T3-01..T3-13)', () => {
   test.beforeEach(async ({ page }) => {
     await resetClientPersistence(page);
+    await authenticateOfflineSession(page, 'hq_ops');
   });
 
   test('T1-F05-02 + T1-F05-04: Palette, typography, tabular numerals & Malaysian F&B fixtures across app views', async ({
@@ -75,7 +77,7 @@ test.describe('06 — Cross-Route Invariants, Auth Motion Cutoff & Pairwise Suit
     await expect(page.locator('main')).toContainText(/RM\s*\d+\.\d{2}/);
   });
 
-  test('T1-F05-05 + T2-F05-02: Zero decorative CSS, WAAPI, SMIL, rAF, non-chart canvas, or ASCII animations across all 6 auth routes', async ({
+  test('T1-F05-05 + T2-F05-02: Zero decorative CSS, WAAPI, SMIL, rAF, non-chart canvas, or ASCII animations across all auth routes', async ({
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
@@ -83,6 +85,14 @@ test.describe('06 — Cross-Route Invariants, Auth Motion Cutoff & Pairwise Suit
       await page.goto(route, { waitUntil: 'networkidle' });
       await assertZeroDecorativeAnimations(page);
     }
+
+    await authenticateOfflineSession(page, 'ds_admin');
+    await page.goto('/users', { waitUntil: 'networkidle' });
+    await assertZeroDecorativeAnimations(page);
+
+    await page.getByTestId('logout-btn').click();
+    await expect(page).toHaveURL(/\/login/);
+    await assertZeroDecorativeAnimations(page);
   });
 
   test('T2-F05-04: Corrupted JSON in all 5 sisa:* localStorage keys recovers cleanly to fixture defaults', async ({
@@ -116,22 +126,27 @@ test.describe('06 — Cross-Route Invariants, Auth Motion Cutoff & Pairwise Suit
     await page.getByTestId('complete-onboarding-btn').click();
     await expect(page).toHaveURL(/\/today$/);
 
+    const onboardingRaw = await page.evaluate(() => localStorage.getItem('sisa:onboarding-state'));
+    expect(onboardingRaw).not.toBeNull();
+    expect(JSON.parse(onboardingRaw!).completedAtMyt).toBeTruthy();
+
+    // Switch to supervisor role to execute /today prep checkoffs
+    await authenticateOfflineSession(page, 'supervisor');
+    await page.goto('/today', { waitUntil: 'networkidle' });
+
     const prepToggle = page.getByTestId('prep-toggle-tsk_out_bangsar_01_itm_curry_puff_08');
     await prepToggle.click();
     await expect(prepToggle).toHaveAttribute('aria-pressed', 'true');
 
-    // Switch outlet to SS2 Kopitiam from CSV
+    // Switch outlet to SS2 Kopitiam
     await page.getByRole('combobox', { name: 'Select Outlet for Prep List' }).click();
     await page.getByRole('option', { name: /SS2 Kopitiam/i }).click();
     await expect(page.locator('main')).toContainText(/Kaya Butter Toast/i);
     await expect(page.locator('main')).toContainText(/Nasi Lemak Bungkus/i);
 
     await page.reload({ waitUntil: 'networkidle' });
-    const onboardingRaw = await page.evaluate(() => localStorage.getItem('sisa:onboarding-state'));
     const todayRaw = await page.evaluate(() => localStorage.getItem('sisa:today-prep-state'));
-    expect(onboardingRaw).not.toBeNull();
     expect(todayRaw).not.toBeNull();
-    expect(JSON.parse(onboardingRaw!).completedAtMyt).toBeTruthy();
   });
 
   test('T3-02 (F8 x F5) + T3-13 (F11 x F8): Online + offline SW mutations survive offline reload and reconnection on production build', async ({
@@ -140,6 +155,7 @@ test.describe('06 — Cross-Route Invariants, Auth Motion Cutoff & Pairwise Suit
     runtimeGuard,
   }) => {
     runtimeGuard.allowConsoleErrorsWhileOffline = true;
+    await authenticateOfflineSession(page, 'supervisor');
     await page.goto('/today', { waitUntil: 'networkidle' });
 
     const taskA = page.getByTestId('prep-toggle-tsk_out_bangsar_01_itm_curry_puff_08');
@@ -210,6 +226,7 @@ test.describe('06 — Cross-Route Invariants, Auth Motion Cutoff & Pairwise Suit
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
+    await authenticateOfflineSession(page, 'ds_admin');
     await page.goto('/model-lab', { waitUntil: 'networkidle' });
     await page.getByTestId('promote-btn-lgbm_q_v2.5.0_rc1').click();
     await page.getByRole('button', { name: 'Confirm Promotion' }).click();
@@ -225,12 +242,15 @@ test.describe('06 — Cross-Route Invariants, Auth Motion Cutoff & Pairwise Suit
     page,
     runtimeGuard: _runtimeGuard,
   }) => {
+    // Clear pre-authenticated beforeEach session so Start Audit exercises unauthenticated /login redirect
+    await resetClientPersistence(page);
     await assertPublicMotionAndReducedMotion(page, '/');
     await page.goto('/how-it-works', { waitUntil: 'networkidle' });
     await page.goto('/pricing', { waitUntil: 'networkidle' });
     await page.getByRole('navigation', { name: 'Public navigation' }).getByRole('link', { name: 'Start Audit' }).click();
-    await expect(page).toHaveURL(/\/onboarding$/);
+    await expect(page).toHaveURL(/\/login/);
 
+    await authenticateOfflineSession(page, 'hq_ops');
     for (const route of AUTH_ROUTES) {
       await page.goto(route, { waitUntil: 'networkidle' });
       await assertZeroDecorativeAnimations(page);
