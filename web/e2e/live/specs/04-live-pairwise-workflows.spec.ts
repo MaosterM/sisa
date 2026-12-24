@@ -15,6 +15,7 @@ import {
   findQualifyingChallenger,
   getWasteSummary,
   type LiveModelsApiPayload,
+  loginInBrowser,
   parseKgText,
   parseMyrText,
   resetClientAndSw,
@@ -36,6 +37,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
 
     const ingestPromise = page.waitForResponse(
@@ -72,6 +74,10 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     await completeBtn.click();
     await expect(page).toHaveURL(/\/today$/);
 
+    // Switch to supervisor role to perform /today task mutation, then back to hq_ops for /forecasts
+    await loginInBrowser(page, 'supervisor');
+    await page.goto('/today', { waitUntil: 'networkidle' });
+
     const targetTaskId = 'tsk_out_bangsar_01_itm_curry_puff_08';
     const initialSnapshot = await capturePrepTaskState(page, targetTaskId, 'out_bangsar_01');
     const toggleBtn = page.getByTestId(`prep-toggle-${targetTaskId}`);
@@ -83,6 +89,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       await toggleBtn.click();
       expect((await patchPromise).status()).toBeLessThan(300);
 
+      await loginInBrowser(page, 'hq_ops');
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
       // Await the live SS2 series fetch so synchronous initialData does not race grid/chart assertions
       const ss2FcPromise = page.waitForResponse(
@@ -108,6 +115,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     const baselineItem = await captureItemBaseline(page, 'itm_curry_puff');
 
     try {
@@ -185,6 +193,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard,
   }) => {
+    await loginInBrowser(page, 'ds_admin');
     const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
       role: 'ds_admin',
     });
@@ -247,6 +256,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
       await page.goto('/forecasts', { waitUntil: 'networkidle' });
       await expect(page.locator('main')).toContainText(expectedChampionId);
 
+      await loginInBrowser(page, 'hq_ops');
       await page.goto('/today', { waitUntil: 'networkidle' });
       await expect(page.locator('main')).toContainText(expectedChampionId);
     } finally {
@@ -259,6 +269,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     const baselineItem = await captureItemBaseline(page, 'itm_curry_puff');
 
     try {
@@ -382,6 +393,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard,
   }) => {
+    await loginInBrowser(page, 'ds_admin');
     const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
       role: 'ds_admin',
     });
@@ -463,11 +475,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
     liveRuntimeGuard.allowApiErrors = true;
 
-    await page.goto('/onboarding', { waitUntil: 'networkidle' });
-    await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved/i)).toBeVisible();
-
+    await loginInBrowser(page, 'supervisor');
     await warmUpServiceWorker(page, '/today');
     await assertMinTapTargets(page, 44, 'main');
     await assertZeroDecorativeAnimations(page);
@@ -510,11 +518,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
     liveRuntimeGuard.allowApiErrors = true;
 
-    await page.goto('/onboarding', { waitUntil: 'networkidle' });
-    await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved/i)).toBeVisible();
-
+    await loginInBrowser(page, 'supervisor');
     await warmUpServiceWorker(page, '/today');
     await expect(page.getByTestId('online-status-badge')).toContainText(/Online/i);
 
@@ -604,11 +608,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard: _guard,
   }) => {
-    await page.goto('/onboarding', { waitUntil: 'networkidle' });
-    await selectRadixOption(page, 'Workspace Role', 'HQ Ops Manager');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved/i)).toBeVisible();
-
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/forecasts', { waitUntil: 'networkidle' });
     await page.getByRole('tab', { name: '7d (168)' }).click();
     const wpklSig = await assertVisxFanChart(page, { requireLastWeekLabel: true });
@@ -649,6 +649,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     const baselineTeh = await captureItemBaseline(page, 'itm_teh_tarik');
 
     try {
@@ -761,11 +762,7 @@ test.describe('04 — Live Tier 3 Pairwise & Tier 4 Real-World Malaysian F&B Bro
     page,
     liveRuntimeGuard,
   }) => {
-    await page.goto('/onboarding', { waitUntil: 'networkidle' });
-    await selectRadixOption(page, 'Workspace Role', 'Data Scientist / Admin');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved/i)).toBeVisible();
-
+    await loginInBrowser(page, 'ds_admin');
     const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
       role: 'ds_admin',
     });

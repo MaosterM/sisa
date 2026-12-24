@@ -69,6 +69,15 @@ export const test = base.extend<{ liveRuntimeGuard: LiveRuntimeGuardState }>({
     const failedAssetRequests: string[] = [];
     const unexpectedApiErrors: string[] = [];
 
+    // Stub external Google Fonts CDN so sandboxed/offline live E2E runners
+    // do not emit net::ERR_NAME_NOT_RESOLVED console errors.
+    await page.route('https://fonts.googleapis.com/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/css', body: '' }),
+    );
+    await page.route('https://fonts.gstatic.com/**', (route) =>
+      route.fulfill({ status: 204, body: '' }),
+    );
+
     const isSameOriginAsset = (urlStr: string): boolean => {
       try {
         const u = new URL(urlStr);
@@ -197,9 +206,10 @@ export async function clearLocalStorageOnly(page: Page): Promise<void> {
   });
 }
 
-// Clear browser storage, CacheStorage, and unregister all Service Workers for a cold start
+// Clear browser storage, cookies, CacheStorage, and unregister all Service Workers for a cold start
 export async function resetClientAndSw(page: Page): Promise<void> {
   await clearLocalStorageOnly(page);
+  await page.context().clearCookies();
   await page.evaluate(async () => {
     if ('caches' in window) {
       const keys = await caches.keys();
@@ -338,31 +348,169 @@ export function parseKgText(raw: string): number {
   return Number(val.toFixed(2));
 }
 
-// Direct API call helper for deterministic baseline capture and teardown restoration
+export type LiveRole = 'supervisor' | 'hq_ops' | 'ds_admin';
+
+const LIVE_DEMO_EMAIL_BY_CHAIN_ROLE: Record<string, Record<LiveRole, string>> = {
+  chn_kopi_kawan: {
+    supervisor: 'ali@kopikawan.my',
+    hq_ops: 'meiling@kopikawan.my',
+    ds_admin: 'farid@kopikawan.my',
+  },
+  chn_mamak_maju: {
+    supervisor: 'sup@mamakmaju.my',
+    hq_ops: 'hq@mamakmaju.my',
+    ds_admin: 'ds@mamakmaju.my',
+  },
+};
+
+const LIVE_DEMO_PASSWORD =
+  process.env.DEMO_USER_PASSWORD || 'dev-only-sisa-demo-password';
+
+const liveJwtCache = new Map<string, string>();
+
+// Resolve demo account email via isolated Node fetch so page.context() cookies remain untouched
+async function resolveDemoAccountEmail(
+  page: Page,
+  role: LiveRole,
+  chainId: string,
+): Promise<string> {
+  const baseUrl = resolveApiBaseUrl(page);
+  try {
+    const cfgRes = await fetch(`${baseUrl}/v1/auth/config`);
+    if (cfgRes.ok) {
+      const cfg = (await cfgRes.json()) as {
+        demoAccounts?: Array<{ email: string; role: string; chainId: string }>;
+      };
+      const matched = cfg.demoAccounts?.find(
+        (a) => a.chainId === chainId && a.role === role,
+      );
+      if (matched?.email) return matched.email;
+    }
+  } catch {
+    // Fallback to static seeded map below
+  }
+  return (
+    LIVE_DEMO_EMAIL_BY_CHAIN_ROLE[chainId]?.[role] ??
+    LIVE_DEMO_EMAIL_BY_CHAIN_ROLE.chn_kopi_kawan[role]
+  );
+}
+
+// Obtain Bearer JWT via isolated Node fetch so background helper logins never overwrite browser cookies
+async function getLiveBearerToken(
+  page: Page,
+  role: LiveRole,
+  chainId: string,
+): Promise<string> {
+  const baseUrl = resolveApiBaseUrl(page);
+  const cacheKey = `${baseUrl}|${chainId}|${role}`;
+  const cached = liveJwtCache.get(cacheKey);
+  if (cached) return cached;
+
+  const email = await resolveDemoAccountEmail(page, role, chainId);
+  const res = await fetch(`${baseUrl}/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password: LIVE_DEMO_PASSWORD }),
+  });
+  if (!res.ok) {
+    throw new Error(
+      `Live auth login failed for ${email} (${res.status}): ${await res.text()}`,
+    );
+  }
+  const body = (await res.json()) as { accessToken: string };
+  liveJwtCache.set(cacheKey, body.accessToken);
+  return body.accessToken;
+}
+
+// --- Browser Login Helper With Landing-Route Network Settle ---
+/** Sign in through the real /login UI against the live FastAPI /v1/auth/login endpoint. */
+export async function loginInBrowser(
+  page: Page,
+  role: LiveRole = 'hq_ops',
+  chainId: string = DEFAULT_CHAIN_ID,
+): Promise<void> {
+  const email = await resolveDemoAccountEmail(page, role, chainId);
+  await page.goto('/login?reauth=1', { waitUntil: 'networkidle' });
+
+  // Track in-flight /v1/* and /healthz requests plus last activity timestamp so SPA landing queries settle
+  const inFlightApi = new Set<Request>();
+  let lastApiActivityMs = Date.now();
+  const isTrackedApi = (url: string): boolean => /\/v1\/|\/healthz/.test(url);
+  const onReq = (req: Request): void => {
+    if (isTrackedApi(req.url())) {
+      inFlightApi.add(req);
+      lastApiActivityMs = Date.now();
+    }
+  };
+  const onDone = (req: Request): void => {
+    if (inFlightApi.delete(req)) {
+      lastApiActivityMs = Date.now();
+    }
+  };
+  page.on('request', onReq);
+  page.on('requestfinished', onDone);
+  page.on('requestfailed', onDone);
+
+  try {
+    const loginPromise = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().includes('/v1/auth/login'),
+    );
+    const mePromise = page.waitForResponse(
+      (res) => res.request().method() === 'GET' && res.url().includes('/v1/auth/me'),
+    );
+
+    await page.getByTestId('login-email-input').fill(email);
+    await page.getByTestId('login-password-input').fill(LIVE_DEMO_PASSWORD);
+    await page.getByTestId('login-submit-btn').click();
+
+    const loginRes = await loginPromise;
+    expect(loginRes.status(), `Expected 200 on /v1/auth/login for ${email}`).toBe(200);
+    const meRes = await mePromise;
+    expect(meRes.status(), `Expected 200 on /v1/auth/me for ${email}`).toBe(200);
+    await expect(page).not.toHaveURL(/\/login/);
+
+    // Anchor quiet window after SPA route transition so /healthz -> /v1/* waterfall finishes before caller goto()
+    lastApiActivityMs = Date.now();
+    await expect
+      .poll(() => inFlightApi.size === 0 && Date.now() - lastApiActivityMs >= 500, {
+        timeout: 15_000,
+        intervals: [100],
+      })
+      .toBe(true);
+  } finally {
+    page.off('request', onReq);
+    page.off('requestfinished', onDone);
+    page.off('requestfailed', onDone);
+  }
+}
+
+// Direct API call helper for deterministic baseline capture and teardown restoration (Bearer JWT)
 export async function apiRequestJson<T>(
   page: Page,
   method: 'GET' | 'POST' | 'PATCH',
   path: string,
   options: {
     body?: unknown;
-    role?: 'supervisor' | 'hq_ops' | 'ds_admin';
+    role?: LiveRole;
     chainId?: string;
   } = {},
 ): Promise<{ status: number; data: T }> {
   const baseUrl = resolveApiBaseUrl(page);
   const url = `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
+  const role = options.role ?? 'ds_admin';
+  const chainId = options.chainId ?? DEFAULT_CHAIN_ID;
+  const token = await getLiveBearerToken(page, role, chainId);
   const headers: Record<string, string> = {
-    'X-Sisa-Chain-Id': options.chainId ?? DEFAULT_CHAIN_ID,
-    'X-Sisa-Role': options.role ?? 'ds_admin',
-    'X-Sisa-User-Id': 'usr_e2e_live',
+    Authorization: `Bearer ${token}`,
   };
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await page.context().request.fetch(url, {
+  // Use isolated Node fetch so direct API helpers do not share or mutate page.context() cookies
+  const res = await fetch(url, {
     method,
     headers,
-    data: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
   const text = await res.text();
   let parsed: T;
@@ -371,7 +519,7 @@ export async function apiRequestJson<T>(
   } catch {
     parsed = text as unknown as T;
   }
-  return { status: res.status(), data: parsed };
+  return { status: res.status, data: parsed };
 }
 
 // Capture and restore a MenuItem's economics & batchSize so settings mutations stay idempotent
@@ -491,7 +639,7 @@ export async function restoreChampionModel(
   if (currentChampion && originalModel && passesPromotionGates(originalModel, currentChampion)) {
     await apiRequestJson(page, 'POST', `/v1/models/${originalChampionId}/promote`, {
       role: 'ds_admin',
-      body: { promotedBy: 'usr_e2e_restore' },
+      body: {},
     });
   }
 }

@@ -14,6 +14,7 @@ import {
   capturePrepTaskState,
   clearLocalStorageOnly,
   expect,
+  loginInBrowser,
   resetClientAndSw,
   restorePrepTask,
   selectRadixOption,
@@ -30,6 +31,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
 
     const ingestPromise = page.waitForResponse(
@@ -77,6 +79,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'supervisor');
     await page.goto('/today', { waitUntil: 'networkidle' });
 
     const targetTaskId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
@@ -140,6 +143,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/today', { waitUntil: 'networkidle' });
 
     const kbPrepPromise = page.waitForResponse(
@@ -180,6 +184,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     const fileInput = page.locator('input[type="file"][aria-label="Upload 90-day POS CSV"]');
     const csvA = buildRunUniqueKopitiam90dCsv('dedup-repeat');
@@ -239,6 +244,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     liveRuntimeGuard,
   }) => {
     liveRuntimeGuard.allowedApiErrorStatuses = [400, 422];
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/onboarding', { waitUntil: 'networkidle' });
     const fileInput = page.locator('input[type="file"][aria-label="Upload 90-day POS CSV"]');
 
@@ -288,6 +294,7 @@ test.describe('02 — Live Vertical Slices 1 & 2 (CSV Onboarding, Today Prep & 1
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'supervisor');
     await page.goto('/today', { waitUntil: 'networkidle' });
 
     const toggle = page.getByTestId('toggle-fallback-switch');

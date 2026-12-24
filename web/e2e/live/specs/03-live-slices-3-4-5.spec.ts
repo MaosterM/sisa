@@ -9,6 +9,7 @@ import {
   findQualifyingChallenger,
   getWasteSummary,
   type LiveModelsApiPayload,
+  loginInBrowser,
   parseKgText,
   parseMyrText,
   resetClientAndSw,
@@ -28,9 +29,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     page,
     liveRuntimeGuard,
   }) => {
-    await page.goto('/onboarding', { waitUntil: 'networkidle' });
-    await selectRadixOption(page, 'Workspace Role', 'Data Scientist / Admin');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+    await loginInBrowser(page, 'ds_admin');
 
     const modelsPromise = page.waitForResponse(
       (res) => res.request().method() === 'GET' && res.url().endsWith('/v1/models') && res.status() === 200,
@@ -101,6 +100,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/waste', { waitUntil: 'networkidle' });
 
     const beforeSummary = await getWasteSummary(page);
@@ -189,6 +189,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     const baselineItem = await captureItemBaseline(page, 'itm_curry_puff');
 
     try {
@@ -311,6 +312,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     liveRuntimeGuard,
   }) => {
     liveRuntimeGuard.allowedApiErrorStatuses = [400, 422];
+    await loginInBrowser(page, 'ds_admin');
     const modelsRes = await apiRequestJson<LiveModelsApiPayload>(page, 'GET', '/v1/models', {
       role: 'ds_admin',
     });
@@ -346,7 +348,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
           page,
           'POST',
           `/v1/models/${baselineModel.modelVersionId}/promote`,
-          { role: 'ds_admin', body: { promotedBy: 'usr_ds_admin' } },
+          { role: 'ds_admin', body: {} },
         );
         expect([200, 400, 422]).toContain(gateRes.status);
       }
@@ -360,6 +362,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     const baselineItem = await captureItemBaseline(page, 'itm_curry_puff');
 
     try {
@@ -403,6 +406,7 @@ test.describe('03 — Live Vertical Slices 3, 4 & 5 (Model Lab, Waste/Settings &
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'hq_ops');
     // Ensure out_kb_04 yields an empty ledger regardless of client-side or server-side outlet filtering
     await page.route('**/v1/waste-logs*', async (route) => {
       const req = route.request();

@@ -4,15 +4,14 @@ import {
   captureApiRequests,
   capturePrepTaskState,
   clearLocalStorageOnly,
-  DEFAULT_CHAIN_ID,
   expect,
   getWasteSummary,
   listAllCachedUrls,
+  loginInBrowser,
   parseKgText,
   parseMyrText,
   resetClientAndSw,
   restorePrepTask,
-  selectRadixOption,
   SISA_STORAGE_KEYS,
   test,
   warmUpServiceWorker,
@@ -28,6 +27,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     page,
     liveRuntimeGuard: _guard,
   }) => {
+    await loginInBrowser(page, 'supervisor');
     await warmUpServiceWorker(page, '/today');
 
     let prepNetworkHits = 0;
@@ -50,45 +50,43 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     expect(allCachedUrls.some((u) => /\/assets\/.*\.(js|css)/i.test(u))).toBe(true);
   });
 
-  // L-T1-02: Protected /v1/* routes carry X-Sisa-Chain-Id and X-Sisa-Role matching /onboarding role switcher
-  test('L-T1-02: Authenticated /v1/* requests send X-Sisa-Chain-Id and dynamic X-Sisa-Role headers', async ({
+  // L-T1-02: Protected /v1/* routes carry Authorization: Bearer JWT and zero legacy X-Sisa-* headers
+  test('L-T1-02: Authenticated /v1/* requests send Bearer JWT without X-Sisa-* headers across role switches', async ({
     page,
     liveRuntimeGuard: _guard,
   }) => {
-    await page.goto('/onboarding', { waitUntil: 'networkidle' });
-    await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved/i)).toBeVisible();
+    await loginInBrowser(page, 'supervisor');
 
     const capture = captureApiRequests(page, /\/v1\//);
     try {
-      for (const route of ['/today', '/forecasts', '/waste', '/model-lab', '/settings'] as const) {
+      for (const route of ['/today', '/waste'] as const) {
         await page.goto(route, { waitUntil: 'networkidle' });
       }
 
-      const protectedCalls = capture.requests.filter((r) => !r.pathname.startsWith('/v1/public/'));
-      expect(protectedCalls.length, 'Expected live /v1/* calls across authenticated routes').toBeGreaterThan(0);
+      const protectedCalls = capture.requests.filter(
+        (r) => !r.pathname.startsWith('/v1/public/') && !r.pathname.startsWith('/v1/auth/'),
+      );
+      expect(protectedCalls.length, 'Expected live /v1/* calls across supervisor routes').toBeGreaterThan(0);
       for (const req of protectedCalls) {
-        expect(req.headers['x-sisa-chain-id'], `Missing X-Sisa-Chain-Id on ${req.method} ${req.pathname}`).toBe(
-          DEFAULT_CHAIN_ID,
-        );
-        expect(req.headers['x-sisa-role'], `Expected supervisor role on ${req.method} ${req.pathname}`).toBe(
-          'supervisor',
-        );
+        expect(
+          req.headers['authorization'],
+          `Missing Bearer JWT on ${req.method} ${req.pathname}`,
+        ).toMatch(/^Bearer\s+\S+/);
+        expect(req.headers['x-sisa-chain-id']).toBeUndefined();
+        expect(req.headers['x-sisa-role']).toBeUndefined();
+        expect(req.headers['x-sisa-user-id']).toBeUndefined();
       }
 
-      // Switch role to Data Scientist / Admin and verify /v1/models reflects ds_admin
+      // Switch to Data Scientist / Admin via real /login and verify /v1/models uses fresh Bearer JWT
       capture.clear();
-      await page.goto('/onboarding', { waitUntil: 'networkidle' });
-      await selectRadixOption(page, 'Workspace Role', 'Data Scientist / Admin');
-      await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-
+      await loginInBrowser(page, 'ds_admin');
       await page.goto('/model-lab', { waitUntil: 'networkidle' });
       const modelCalls = capture.requests.filter((r) => r.pathname.startsWith('/v1/models'));
       expect(modelCalls.length).toBeGreaterThan(0);
       for (const req of modelCalls) {
-        expect(req.headers['x-sisa-chain-id']).toBe(DEFAULT_CHAIN_ID);
-        expect(req.headers['x-sisa-role']).toBe('ds_admin');
+        expect(req.headers['authorization']).toMatch(/^Bearer\s+\S+/);
+        expect(req.headers['x-sisa-chain-id']).toBeUndefined();
+        expect(req.headers['x-sisa-role']).toBeUndefined();
       }
     } finally {
       capture.stop();
@@ -104,6 +102,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
     liveRuntimeGuard.allowApiErrors = true;
 
+    await loginInBrowser(page, 'supervisor');
     await warmUpServiceWorker(page, '/today');
     await expect(page.getByTestId('online-status-badge')).toContainText(/Online/i);
 
@@ -138,6 +137,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
     liveRuntimeGuard.allowApiErrors = true;
 
+    await loginInBrowser(page, 'supervisor');
     await warmUpServiceWorker(page, '/today');
 
     const targetTaskId = 'tsk_out_bangsar_01_itm_kaya_toast_08';
@@ -201,6 +201,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     liveRuntimeGuard.allowApiErrors = true;
     liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
 
+    await loginInBrowser(page, 'hq_ops');
     await page.route('**/v1/forecasts**', (route) =>
       route.fulfill({
         status: 503,
@@ -232,6 +233,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     liveRuntimeGuard.allowApiErrors = true;
     liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
 
+    await loginInBrowser(page, 'supervisor');
     await page.goto('/today', { waitUntil: 'networkidle' });
     const targetTaskId = 'tsk_out_bangsar_01_itm_curry_puff_08';
     const initialSnapshot = await capturePrepTaskState(page, targetTaskId, 'out_bangsar_01');
@@ -294,7 +296,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     page,
     liveRuntimeGuard: _guard,
   }) => {
-    await page.goto('/', { waitUntil: 'load' });
+    await loginInBrowser(page, 'hq_ops');
     await page.evaluate((keys) => {
       keys.forEach((key, idx) => {
         localStorage.setItem(key, idx % 2 === 0 ? '{corrupt-json' : '{"unexpected":true}');
@@ -331,6 +333,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     liveRuntimeGuard.allowConsoleErrorsWhileOffline = true;
     liveRuntimeGuard.allowApiErrors = true;
 
+    await loginInBrowser(page, 'supervisor');
     await warmUpServiceWorker(page, '/today');
     await page.goto('/waste', { waitUntil: 'networkidle' });
 
@@ -441,17 +444,14 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     }
   });
 
-  // L-T2-11: Role switch propagates fresh caller headers and __proto__ outletId guards never crash /today or /forecasts
-  test('L-T2-11: Switching role updates X-Sisa-Role headers and outletId=__proto__ guards prevent prototype pollution', async ({
+  // L-T2-11: Role switch propagates fresh Bearer JWT and __proto__ outletId guards never crash /today or /forecasts
+  test('L-T2-11: Switching role updates Bearer JWT scope and outletId=__proto__ guards prevent prototype pollution', async ({
     page,
     liveRuntimeGuard,
   }) => {
     liveRuntimeGuard.allowedApiErrorStatuses = [400, 404, 422];
 
-    await page.goto('/onboarding', { waitUntil: 'networkidle' });
-    await selectRadixOption(page, 'Workspace Role', 'HQ Ops Manager');
-    await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
-    await expect(page.getByText(/Profile saved/i)).toBeVisible();
+    await loginInBrowser(page, 'hq_ops');
 
     const capture = captureApiRequests(page, /\/v1\//);
     try {
@@ -459,22 +459,20 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
       const hqCalls = capture.requests.filter((r) => r.pathname.startsWith('/v1/forecasts'));
       expect(hqCalls.length).toBeGreaterThan(0);
       for (const req of hqCalls) {
-        expect(req.headers['x-sisa-chain-id']).toBe(DEFAULT_CHAIN_ID);
-        expect(req.headers['x-sisa-role']).toBe('hq_ops');
+        expect(req.headers['authorization']).toMatch(/^Bearer\s+\S+/);
+        expect(req.headers['x-sisa-role']).toBeUndefined();
       }
 
-      // Switch role to supervisor and verify fresh /v1/* headers immediately reflect supervisor
+      // Switch role to supervisor and verify fresh Bearer JWT immediately queries /v1/prep/today
       capture.clear();
-      await page.goto('/onboarding', { waitUntil: 'networkidle' });
-      await selectRadixOption(page, 'Workspace Role', 'Outlet Supervisor');
-      await page.getByRole('button', { name: 'Save Sign-In Profile' }).click();
+      await loginInBrowser(page, 'supervisor');
 
       await page.goto('/today', { waitUntil: 'networkidle' });
       const supCalls = capture.requests.filter((r) => r.pathname.startsWith('/v1/prep/today'));
       expect(supCalls.length).toBeGreaterThan(0);
       for (const req of supCalls) {
-        expect(req.headers['x-sisa-chain-id']).toBe(DEFAULT_CHAIN_ID);
-        expect(req.headers['x-sisa-role']).toBe('supervisor');
+        expect(req.headers['authorization']).toMatch(/^Bearer\s+\S+/);
+        expect(req.headers['x-sisa-role']).toBeUndefined();
       }
     } finally {
       capture.stop();
@@ -499,6 +497,7 @@ test.describe('01 — Live API Wiring, Caller Context, SW /v1/ Bypass & Offline 
     await expect(page.getByRole('heading', { level: 1, name: /Today's Kitchen Prep List/i })).toBeVisible();
     await expect(page.locator('[data-testid^="prep-card-"]').first()).toBeVisible();
 
+    await loginInBrowser(page, 'hq_ops');
     await page.goto('/forecasts?outletId=__proto__', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('quantile-fan-chart-svg')).toBeVisible();
 
