@@ -37,6 +37,7 @@ import {
   REQUIRED_CSV_FIELDS,
   suggestColumnMapping,
 } from '@/lib/csv';
+import { useAuthSession } from '@/lib/auth';
 import {
   getNowMytIsoString,
   useIngestCsvMutation,
@@ -50,7 +51,6 @@ import type {
   DataQualityReport,
   OnboardingState,
   PosProvider,
-  UserRole,
 } from '@/types/domain';
 
 const UNMAPPED_SENTINEL = '__unmapped__';
@@ -84,6 +84,7 @@ const POS_PROVIDERS: ReadonlyArray<{
 
 export function OnboardingPage() {
   const navigate = useNavigate();
+  const { session } = useAuthSession();
   const { data: persisted } = useOnboardingState();
   const { data: settings } = useSettingsState();
   const saveMutation = useSaveOnboardingMutation();
@@ -95,21 +96,15 @@ export function OnboardingPage() {
   );
   const uploadSeqRef = useRef(0);
   const activeChainId =
-    persisted.chainId ?? settings.outlets[0]?.chainId ?? 'chn_kopi_kawan';
+    session?.chainId ??
+    persisted.chainId ??
+    settings.outlets[0]?.chainId ??
+    'chn_kopi_kawan';
 
   const [chainName, setChainName] = useState(
     typeof persisted.chainName === 'string'
       ? persisted.chainName
       : 'Kopi Kawan Malaysia Sdn Bhd',
-  );
-  const [signedInEmail, setSignedInEmail] = useState(
-    typeof persisted.signedInEmail === 'string'
-      ? persisted.signedInEmail
-      : 'meiling@kopikawan.my',
-  );
-  const [signedInRole, setSignedInRole] = useState<UserRole>(persisted.signedInRole);
-  const [signedInAtMyt, setSignedInAtMyt] = useState<string | null>(
-    persisted.signedInAtMyt ?? null,
   );
   const [connectionMode, setConnectionMode] = useState<'csv' | 'pos'>(
     persisted.connectionMode,
@@ -140,13 +135,9 @@ export function OnboardingPage() {
   const buildSnapshot = (
     overrides?: Partial<OnboardingState>,
   ): OnboardingState => {
-    const safeEmail = typeof signedInEmail === 'string' ? signedInEmail.trim() : '';
     const safeChainName = typeof chainName === 'string' ? chainName.trim() : '';
     return {
       chainId: activeChainId,
-      signedInRole,
-      signedInEmail: safeEmail || 'ops@kopikawan.my',
-      signedInAtMyt,
       chainName: safeChainName || 'Kopi Kawan Malaysia Sdn Bhd',
       connectionMode,
       posProvider,
@@ -165,11 +156,12 @@ export function OnboardingPage() {
   };
 
   const handleSaveProfile = () => {
-    const nowMyt = getNowMytIsoString();
-    const safeEmail = typeof signedInEmail === 'string' ? signedInEmail.trim() : '';
-    setSignedInAtMyt(nowMyt);
-    setProfileNotice(`Profile saved for ${safeEmail || 'operator'} (${signedInRole}).`);
-    saveMutation.mutate(buildSnapshot({ signedInAtMyt: nowMyt }));
+    const safeChainName =
+      typeof chainName === 'string' && chainName.trim().length > 0
+        ? chainName.trim()
+        : 'Kopi Kawan Malaysia Sdn Bhd';
+    setProfileNotice(`Chain profile saved for ${safeChainName} (${activeChainId}).`);
+    saveMutation.mutate(buildSnapshot({ chainName: safeChainName }));
   };
 
   const syncCsvToApi = async (
@@ -423,7 +415,7 @@ export function OnboardingPage() {
             )}
           </div>
           <h1 className="mt-2 font-display text-2xl font-bold text-kopi sm:text-3xl">
-            Sign-In &amp; POS / 90-Day CSV Onboarding
+            POS &amp; 90-Day CSV Onboarding
           </h1>
           <p className="mt-1 text-sm text-pass">
             Connect your Malaysian POS webhook or upload 90 days of historical sales CSV in{' '}
@@ -443,22 +435,22 @@ export function OnboardingPage() {
         </Button>
       </div>
 
-      {/* Step 1: Sign-in & Chain Context */}
+      {/* Step 1: Authenticated Chain Workspace (PDPA-safe, zero unverified role switching) */}
       <Card>
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <CardTitle className="font-display text-xl">
-                1. Operator Sign-In &amp; Chain Profile
+                1. Authenticated Chain Workspace
               </CardTitle>
               <CardDescription>
-                Authenticate your chain workspace and role before ingesting sales history.
+                Verified chain tenancy and role are derived from your authenticated session.
               </CardDescription>
             </div>
-            {signedInAtMyt && (
+            {session && (
               <Badge variant="default" className="font-tabular">
                 <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                Signed in · {signedInRole}
+                {session.displayInitials} · {session.role} · {session.chainId}
               </Badge>
             )}
           </div>
@@ -481,44 +473,27 @@ export function OnboardingPage() {
             </div>
 
             <div className="space-y-1.5">
-              <label
-                htmlFor="onboarding-email"
-                className="text-xs font-semibold uppercase tracking-wide text-pass"
-              >
-                Operator Email
-              </label>
-              <Input
-                id="onboarding-email"
-                type="email"
-                value={signedInEmail}
-                onChange={(e) => setSignedInEmail(e.target.value)}
-                placeholder="meiling@kopikawan.my"
-              />
+              <span className="block text-xs font-semibold uppercase tracking-wide text-pass">
+                Verified Chain ID
+              </span>
+              <div className="font-tabular flex min-h-10 items-center rounded-lg border border-kopi/15 bg-marble px-3 text-sm font-semibold text-kopi">
+                {activeChainId}
+              </div>
             </div>
 
             <div className="space-y-1.5">
               <span className="block text-xs font-semibold uppercase tracking-wide text-pass">
-                Workspace Role
+                Authenticated Role
               </span>
-              <Select
-                value={signedInRole}
-                onValueChange={(val) => setSignedInRole(val as UserRole)}
-              >
-                <SelectTrigger aria-label="Workspace Role">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="hq_ops">HQ Ops Manager</SelectItem>
-                  <SelectItem value="supervisor">Outlet Supervisor</SelectItem>
-                  <SelectItem value="ds_admin">Data Scientist / Admin</SelectItem>
-                </SelectContent>
-              </Select>
+              <div className="font-tabular flex min-h-10 items-center rounded-lg border border-kopi/15 bg-marble px-3 text-sm font-semibold text-kopi">
+                {session?.role ?? 'hq_ops'} ({session?.displayInitials ?? 'OP'})
+              </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <Button type="button" variant="outline" onClick={handleSaveProfile}>
-              Save Sign-In Profile
+              Save Chain Profile
             </Button>
             {profileNotice && (
               <p className="text-xs font-medium text-pandan" role="status">

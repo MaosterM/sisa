@@ -21,6 +21,7 @@ import {
   FIXTURE_OUTLETS,
   resolveItemForOutlet,
 } from '@/data/fixtures';
+import { canAccessRoute, useAuthSession } from '@/lib/auth';
 import {
   useForecastSeries,
   useOnboardingState,
@@ -32,6 +33,8 @@ import { formatMyr, formatMytDateTime, formatMytHour } from '@/lib/utils';
 type HorizonOption = '1' | '3' | '7';
 
 export function ForecastsPage() {
+  const { session } = useAuthSession();
+  const canViewToday = session ? canAccessRoute(session.role, '/today') : false;
   const { data: onboarding } = useOnboardingState();
   const settingsQuery = useSettingsState();
   const settings = settingsQuery.data;
@@ -144,9 +147,11 @@ export function ForecastsPage() {
           <Button asChild variant="outline">
             <Link to="/settings">Edit Cu/Co Economics</Link>
           </Button>
-          <Button asChild>
-            <Link to="/today">Open /today Prep</Link>
-          </Button>
+          {canViewToday && (
+            <Button asChild>
+              <Link to="/today">Open /today Prep</Link>
+            </Button>
+          )}
         </div>
       </div>
 

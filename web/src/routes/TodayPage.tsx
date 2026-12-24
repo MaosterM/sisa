@@ -26,6 +26,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { canAccessRoute, useAuthSession } from '@/lib/auth';
 import {
   useOnboardingState,
   useOnlineStatus,
@@ -49,7 +50,10 @@ const HOUR_WAVE_LABELS: Record<number, string> = {
 };
 
 export function TodayPage() {
+  const { session } = useAuthSession();
   const isOnline = useOnlineStatus();
+  const canMutatePrep = session?.role === 'supervisor';
+  const canViewForecasts = session ? canAccessRoute(session.role, '/forecasts') : false;
   const { data: onboarding } = useOnboardingState();
   const settingsQuery = useSettingsState();
   const settings = settingsQuery.data;
@@ -169,6 +173,11 @@ export function TodayPage() {
                 Pending Sync ({pendingCount})
               </Badge>
             )}
+            {!canMutatePrep && (
+              <Badge variant="outline" className="font-tabular" data-testid="today-readonly-badge">
+                Read-Only (Supervisor required for checkoffs)
+              </Badge>
+            )}
           </div>
 
           <h1 className="font-display text-2xl font-bold text-kopi sm:text-3xl">
@@ -186,9 +195,11 @@ export function TodayPage() {
           <Button asChild variant="outline" size="touch" className="min-h-12 min-w-12">
             <Link to="/waste">Log Waste (10s)</Link>
           </Button>
-          <Button asChild size="touch" className="min-h-12 min-w-12">
-            <Link to="/forecasts">View 7-Day Forecasts</Link>
-          </Button>
+          {canViewForecasts && (
+            <Button asChild size="touch" className="min-h-12 min-w-12">
+              <Link to="/forecasts">View 7-Day Forecasts</Link>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -466,13 +477,14 @@ export function TodayPage() {
                       )}
                     </div>
 
-                    {/* Touch Controls: >= 48x48 px, gap-2 (>= 8px) */}
+                    {/* Touch Controls: >= 48x48 px, gap-2 (>= 8px); read-only disabled for hq_ops */}
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"
                         variant="outline"
                         size="touch"
                         className="min-h-12 min-w-12 px-3"
+                        disabled={!canMutatePrep}
                         aria-label={`Decrease ${task.itemName} at ${formatMytHour(task.hour)}`}
                         onClick={() =>
                           overrideQtyMutation.mutate({
@@ -498,6 +510,7 @@ export function TodayPage() {
                         variant="outline"
                         size="touch"
                         className="min-h-12 min-w-12 px-3"
+                        disabled={!canMutatePrep}
                         aria-label={`Increase ${task.itemName} at ${formatMytHour(task.hour)}`}
                         onClick={() =>
                           overrideQtyMutation.mutate({
@@ -516,6 +529,7 @@ export function TodayPage() {
                         variant={isDone ? 'default' : 'secondary'}
                         size="touch"
                         className="min-h-12 min-w-[152px] px-4"
+                        disabled={!canMutatePrep}
                         aria-pressed={isDone}
                         data-testid={`prep-toggle-${task.taskId}`}
                         onClick={() =>

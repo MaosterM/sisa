@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { AlertTriangle, Trash2 } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
 import {
   WasteBarChart,
 } from '@/components/charts/WasteBarChart';
@@ -33,10 +33,14 @@ import {
   resolveItemForOutlet,
 } from '@/data/fixtures';
 import { SisaApiHttpError } from '@/lib/api';
+import { canAccessRoute, useAuthSession } from '@/lib/auth';
 import {
   useCreateWasteLogMutation,
   useOnboardingState,
+  useOnlineStatus,
   useSettingsState,
+  useSyncTodayNowMutation,
+  useTodayMeta,
   useWasteLogs,
   useWasteSummary,
 } from '@/lib/queries';
@@ -52,11 +56,18 @@ const WASTE_REASONS: WasteReason[] = [
 ];
 
 export function WastePage() {
+  const { session } = useAuthSession();
+  const isOnline = useOnlineStatus();
+  const isSupervisor = session?.role === 'supervisor';
+  const canViewSettings = session ? canAccessRoute(session.role, '/settings') : false;
   const { data: logs } = useWasteLogs();
   const { data: onboarding } = useOnboardingState();
+  const { data: todayMeta } = useTodayMeta();
   const settingsQuery = useSettingsState();
   const settings = settingsQuery.data;
   const createWasteMutation = useCreateWasteLogMutation();
+  const syncNowMutation = useSyncTodayNowMutation();
+  const pendingCount = todayMeta.pendingMutations.length;
 
   const [entryOutletId, setEntryOutletId] = useState(
     settings.outlets[0]?.outletId ?? 'out_bangsar_01',
@@ -196,9 +207,16 @@ export function WastePage() {
     <div className="min-w-0 space-y-6 overflow-x-hidden">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
-          <Badge variant="outline" className="font-tabular">
-            Route 7 · /waste
-          </Badge>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="font-tabular">
+              Route 7 · /waste
+            </Badge>
+            {pendingCount > 0 && (
+              <Badge variant="warning" className="font-tabular" data-testid="waste-pending-sync-badge">
+                Pending Sync ({pendingCount})
+              </Badge>
+            )}
+          </div>
           <h1 className="mt-2 font-display text-2xl font-bold text-kopi sm:text-3xl">
             10-Second Waste Log &amp; Weekly Ringgit Loss
           </h1>
@@ -210,9 +228,25 @@ export function WastePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button asChild variant="outline" size="touch" className="min-h-12 min-w-12">
-            <Link to="/settings">Adjust Unit Waste Costs</Link>
-          </Button>
+          {pendingCount > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              size="touch"
+              className="min-h-12 min-w-12 gap-2"
+              disabled={!isOnline || syncNowMutation.isPending}
+              onClick={() => syncNowMutation.mutate()}
+              data-testid="waste-sync-now-btn"
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              <span>Sync Now ({pendingCount})</span>
+            </Button>
+          )}
+          {canViewSettings && (
+            <Button asChild variant="outline" size="touch" className="min-h-12 min-w-12">
+              <Link to="/settings">Adjust Unit Waste Costs</Link>
+            </Button>
+          )}
           <Button asChild size="touch" className="min-h-12 min-w-12">
             <Link to="/today">Back to /today</Link>
           </Button>
@@ -402,7 +436,11 @@ export function WastePage() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="ALL">All Outlets ({settings.outlets.length})</SelectItem>
+              <SelectItem value="ALL">
+                {isSupervisor
+                  ? `All Assigned Outlets (${settings.outlets.length})`
+                  : `All Outlets (${settings.outlets.length})`}
+              </SelectItem>
               {settings.outlets.map((o) => (
                 <SelectItem key={o.outletId} value={o.outletId}>
                   {o.name} ({o.code})

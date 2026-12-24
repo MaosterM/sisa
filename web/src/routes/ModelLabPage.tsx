@@ -24,6 +24,7 @@ import {
   CardTitle,
 } from '@/components/ui/card';
 import { SisaApiHttpError } from '@/lib/api';
+import { canAccessRoute, useAuthSession } from '@/lib/auth';
 import {
   useModelBacktests,
   useModelVersions,
@@ -40,6 +41,9 @@ function formatSignedPct(ratio: number, decimals = 1): string {
 }
 
 export function ModelLabPage() {
+  const { session } = useAuthSession();
+  const canManageModels = session?.role === 'ds_admin';
+  const canViewToday = session ? canAccessRoute(session.role, '/today') : false;
   const { data: modelState, dataUpdatedAt: modelsUpdatedAt } = useModelVersions();
 
   const champion =
@@ -47,9 +51,10 @@ export function ModelLabPage() {
       (v) => v.modelVersionId === modelState.championModelId,
     ) ?? modelState.versions[0];
 
+  // Skip /v1/models/{id}/backtests for hq_ops (403 on backend; initialData charts remain visible)
   const { data: backtestData } = useModelBacktests(
     champion.modelVersionId,
-    modelsUpdatedAt > 0,
+    modelsUpdatedAt > 0 && canManageModels,
   );
   const promoteMutation = usePromoteModelMutation();
 
@@ -106,12 +111,11 @@ export function ModelLabPage() {
     : [];
 
   const handleConfirmPromote = async () => {
-    if (!candidateToPromote) return;
+    if (!candidateToPromote || !canManageModels) return;
     setPromotionError(null);
     try {
       await promoteMutation.mutateAsync({
         modelVersionId: candidateToPromote.modelVersionId,
-        promotedBy: 'usr_ds_admin',
       });
       setPromotionBanner(
         `Promoted ${candidateToPromote.name} (${candidateToPromote.modelVersionId}) to active Champion across /forecasts and /today.`,
@@ -145,6 +149,11 @@ export function ModelLabPage() {
             <Badge variant="default" className="font-tabular" data-testid="active-champion-badge">
               Active Champion: {champion.modelVersionId}
             </Badge>
+            {!canManageModels && (
+              <Badge variant="warning" className="font-tabular" data-testid="modellab-readonly-badge">
+                Read-Only (DS Admin required for promotion &amp; backtests)
+              </Badge>
+            )}
           </div>
           <h1 className="mt-2 font-display text-2xl font-bold text-kopi sm:text-3xl">
             Model Lab — Backtests, Drift &amp; Champion Governance
@@ -161,9 +170,11 @@ export function ModelLabPage() {
           <Button asChild variant="outline">
             <Link to="/forecasts">Inspect on /forecasts</Link>
           </Button>
-          <Button asChild>
-            <Link to="/today">Open /today</Link>
-          </Button>
+          {canViewToday && (
+            <Button asChild>
+              <Link to="/today">Open /today</Link>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -407,7 +418,7 @@ export function ModelLabPage() {
                           <span className="font-tabular text-xs font-semibold text-pandan">
                             Active ({version.promotedAt ? formatMytDateTime(version.promotedAt) : 'Default'})
                           </span>
-                        ) : (
+                        ) : canManageModels ? (
                           <Button
                             type="button"
                             size="sm"
@@ -418,6 +429,10 @@ export function ModelLabPage() {
                             <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Promote to Champion</span>
                           </Button>
+                        ) : (
+                          <span className="font-tabular text-xs text-pass">
+                            DS Admin only
+                          </span>
                         )}
                       </td>
                     </tr>

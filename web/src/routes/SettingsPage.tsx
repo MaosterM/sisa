@@ -26,6 +26,7 @@ import {
   MALAYSIAN_STATES,
 } from '@/data/fixtures';
 import { SisaApiHttpError } from '@/lib/api';
+import { useAuthSession } from '@/lib/auth';
 import {
   getNowMytIsoString,
   nextUniqueSuffix,
@@ -43,18 +44,17 @@ import type {
   Outlet,
   PosProvider,
   SchoolGroup,
-  TeamMember,
-  UserRole,
   WeekendPattern,
 } from '@/types/domain';
 
 export function SettingsPage() {
+  const { session } = useAuthSession();
+  const isDsAdmin = session?.role === 'ds_admin';
   const { data: persisted } = useSettingsState();
   const updateSettingsMutation = useUpdateSettingsMutation();
 
   const [outlets, setOutlets] = useState<Outlet[]>(persisted.outlets);
   const [items, setItems] = useState<MenuItem[]>(persisted.items);
-  const [teamMembers, setTeamMembers] = useState<TeamMember[]>(persisted.teamMembers);
   const [isDirty, setIsDirty] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -66,9 +66,8 @@ export function SettingsPage() {
     if (!isDirty) {
       setOutlets(persisted.outlets);
       setItems(persisted.items);
-      setTeamMembers(persisted.teamMembers);
     }
-  }, [isDirty, persisted.items, persisted.outlets, persisted.teamMembers, persisted.updatedAtMyt]);
+  }, [isDirty, persisted.items, persisted.outlets, persisted.updatedAtMyt]);
 
   const handleSaveAll = async (sourceLabel = 'All settings') => {
     setSaveError(null);
@@ -77,11 +76,9 @@ export function SettingsPage() {
         ...current,
         outlets,
         items,
-        teamMembers,
       }));
       setOutlets(saved.outlets);
       setItems(saved.items);
-      setTeamMembers(saved.teamMembers);
       setIsDirty(false);
       setSaveNotice(
         `${sourceLabel} saved (${formatMytDateTime(saved.updatedAtMyt)}). Updated /waste MYR loss, /forecasts CR/Q*, and /today prep targets.`,
@@ -196,28 +193,6 @@ export function SettingsPage() {
     setItems((prev) => [...prev, newItem]);
   };
 
-  const handleMemberChange = (userId: string, patch: Partial<TeamMember>) => {
-    setIsDirty(true);
-    setTeamMembers((prev) =>
-      prev.map((m) => (m.userId === userId ? { ...m, ...patch } : m)),
-    );
-  };
-
-  const handleAddTeamMember = () => {
-    setIsDirty(true);
-    const idx = teamMembers.length + 1;
-    setTeamMembers((prev) => [
-      ...prev,
-      {
-        userId: `usr_custom_${nextUniqueSuffix()}`,
-        name: `Outlet Lead ${idx}`,
-        email: `lead${idx}@kopikawan.my`,
-        role: 'supervisor',
-        assignedOutlets: [outlets[0]?.outletId ?? 'out_bangsar_01'],
-      },
-    ]);
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -226,16 +201,24 @@ export function SettingsPage() {
             Route 9 · /settings
           </Badge>
           <h1 className="mt-2 font-display text-2xl font-bold text-kopi sm:text-3xl">
-            Outlets, Menu Economics &amp; User Roles
+            Outlets &amp; Menu Economics
           </h1>
           <p className="mt-1 text-sm text-pass">
-            Configure Malaysian state holiday/weekend calendars, Newsvendor{' '}
-            <span className="font-tabular">Cu / Co / CR</span> unit economics, and role
-            access. Changes persist to <span className="font-tabular">sisa:settings</span>.
+            Configure Malaysian state holiday/weekend calendars and Newsvendor{' '}
+            <span className="font-tabular">Cu / Co / CR</span> unit economics. Changes
+            persist to <span className="font-tabular">sisa:settings</span>.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isDsAdmin && (
+            <Button asChild variant="outline" data-testid="manage-users-link">
+              <Link to="/users">
+                <Users className="h-4 w-4" aria-hidden="true" />
+                <span>Manage Users (/users)</span>
+              </Link>
+            </Button>
+          )}
           <Button asChild variant="outline">
             <Link to="/waste">Check /waste</Link>
           </Button>
@@ -280,10 +263,6 @@ export function SettingsPage() {
           <TabsTrigger value="outlets">
             <Building2 className="mr-2 h-4 w-4" aria-hidden="true" />
             Outlets &amp; Holidays ({outlets.length})
-          </TabsTrigger>
-          <TabsTrigger value="roles">
-            <Users className="mr-2 h-4 w-4" aria-hidden="true" />
-            User Roles ({teamMembers.length})
           </TabsTrigger>
         </TabsList>
 
@@ -651,89 +630,6 @@ export function SettingsPage() {
                         <SelectItem value="qashier">Qashier</SelectItem>
                         <SelectItem value="loyverse">Loyverse</SelectItem>
                         <SelectItem value="csv">CSV</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </TabsContent>
-
-        {/* Tab 3: Team Member Roles */}
-        <TabsContent value="roles" className="space-y-4 pt-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-sm text-pass">
-              Assign permissions across <span className="font-semibold text-kopi">HQ Ops</span>,{' '}
-              <span className="font-semibold text-kopi">Outlet Supervisor</span>, and{' '}
-              <span className="font-semibold text-kopi">Data Scientist / Admin</span>.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="outline" onClick={handleAddTeamMember}>
-                <Plus className="h-4 w-4" aria-hidden="true" />
-                <span>Add Team Member</span>
-              </Button>
-              <Button type="button" onClick={() => handleSaveAll('User roles')}>
-                <Save className="h-4 w-4" aria-hidden="true" />
-                <span>Save Roles</span>
-              </Button>
-            </div>
-          </div>
-
-          <div className="grid gap-3">
-            {teamMembers.map((member) => (
-              <Card key={member.userId}>
-                <CardContent className="grid gap-3 p-4 sm:grid-cols-3">
-                  <div className="space-y-1">
-                    <label
-                      htmlFor={`member-name-${member.userId}`}
-                      className="text-xs font-semibold text-pass"
-                    >
-                      Name
-                    </label>
-                    <Input
-                      id={`member-name-${member.userId}`}
-                      value={member.name}
-                      onChange={(e) =>
-                        handleMemberChange(member.userId, { name: e.target.value })
-                      }
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label
-                      htmlFor={`member-email-${member.userId}`}
-                      className="text-xs font-semibold text-pass"
-                    >
-                      Email
-                    </label>
-                    <Input
-                      id={`member-email-${member.userId}`}
-                      type="email"
-                      value={member.email}
-                      onChange={(e) =>
-                        handleMemberChange(member.userId, { email: e.target.value })
-                      }
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <span className="block text-xs font-semibold text-pass">
-                      Role
-                    </span>
-                    <Select
-                      value={member.role}
-                      onValueChange={(val) =>
-                        handleMemberChange(member.userId, { role: val as UserRole })
-                      }
-                    >
-                      <SelectTrigger aria-label={`Role for ${member.name}`}>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="hq_ops">HQ Ops</SelectItem>
-                        <SelectItem value="supervisor">Outlet Supervisor</SelectItem>
-                        <SelectItem value="ds_admin">Data Scientist / Admin</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
