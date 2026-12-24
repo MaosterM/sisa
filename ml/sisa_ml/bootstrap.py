@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -13,6 +16,7 @@ from typing import Any
 
 import polars as pl
 from bson.decimal128 import Decimal128
+from pwdlib import PasswordHash
 from pymongo import ASCENDING, DESCENDING, IndexModel, MongoClient, UpdateOne
 from pymongo.errors import CollectionInvalid
 from redis import Redis
@@ -292,6 +296,64 @@ _COLLECTION_SPECS: tuple[_CollectionSpec, ...] = (
             ),
         ),
     ),
+    _CollectionSpec(
+        name="users",
+        indexes=(
+            IndexModel(
+                [("chain_id", ASCENDING), ("user_id", ASCENDING)],
+                unique=True,
+                name="uq_users_chain_user",
+            ),
+            IndexModel(
+                [("chain_id", ASCENDING), ("email", ASCENDING)],
+                unique=True,
+                name="uq_users_chain_email",
+            ),
+            IndexModel(
+                [("email", ASCENDING)],
+                unique=True,
+                name="uq_users_email",
+            ),
+            IndexModel(
+                [("chain_id", ASCENDING), ("role", ASCENDING), ("is_active", ASCENDING)],
+                name="idx_users_chain_role_active",
+            ),
+        ),
+    ),
+    _CollectionSpec(
+        name="refresh_tokens",
+        indexes=(
+            IndexModel(
+                [("chain_id", ASCENDING), ("token_hash", ASCENDING)],
+                unique=True,
+                name="uq_refresh_tokens_chain_hash",
+            ),
+            IndexModel(
+                [("chain_id", ASCENDING), ("family_id", ASCENDING), ("revoked_at", ASCENDING)],
+                name="idx_refresh_tokens_chain_family_revoked",
+            ),
+            IndexModel(
+                [("expires_at", ASCENDING)],
+                expireAfterSeconds=0,
+                name="ttl_refresh_tokens_expires_at",
+            ),
+        ),
+    ),
+    _CollectionSpec(
+        name="webhook_credentials",
+        indexes=(
+            IndexModel(
+                [("chain_id", ASCENDING), ("key_id", ASCENDING)],
+                unique=True,
+                name="uq_webhook_credentials_chain_key",
+            ),
+            IndexModel(
+                [("key_id", ASCENDING)],
+                unique=True,
+                name="uq_webhook_credentials_key",
+            ),
+        ),
+    ),
 )
 
 
@@ -301,7 +363,7 @@ def _dec(value: float, places: int = 2) -> Decimal128:
 
 
 def ensure_collections_and_indexes_sync(db: Any) -> None:
-    """Idempotently initialize all 11 MongoDB 7 collections and 26 indexes."""
+    """Idempotently initialize all 14 MongoDB 7 collections and 35 indexes."""
     existing = set(db.list_collection_names())
     for spec in _COLLECTION_SPECS:
         if spec.name not in existing:
@@ -816,6 +878,154 @@ def _load_recent_sales_40d(
     return pl.DataFrame(rows).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
 
 
+# --- Phase 5 Dev-Gated Multi-Chain Auth & Webhook Seeding (Decoupled from app.*) ---
+_WEBHOOK_ENC_DOMAIN = b"sisa:v1:webhook:enc"
+_WEBHOOK_MAC_DOMAIN = b"sisa:v1:webhook:mac"
+
+
+def _encrypt_webhook_secret_v1(plaintext_secret: str, master_key: str) -> str:
+    """Encrypt a webhook secret into v1:... CTR-XOR + HMAC-SHA256 format (no chain_id AAD)."""
+    master_bytes = master_key.encode("utf-8")
+    enc_key = hmac.new(master_bytes, _WEBHOOK_ENC_DOMAIN, hashlib.sha256).digest()
+    mac_key = hmac.new(master_bytes, _WEBHOOK_MAC_DOMAIN, hashlib.sha256).digest()
+    nonce = os.urandom(16)
+    pt_bytes = plaintext_secret.encode("utf-8")
+
+    ciphertext = bytearray(len(pt_bytes))
+    counter = 0
+    offset = 0
+    while offset < len(pt_bytes):
+        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+        chunk_len = min(len(block), len(pt_bytes) - offset)
+        for i in range(chunk_len):
+            ciphertext[offset + i] = pt_bytes[offset + i] ^ block[i]
+        offset += chunk_len
+        counter += 1
+
+    ct_bytes = bytes(ciphertext)
+    tag = hmac.new(mac_key, b"v1" + nonce + ct_bytes, hashlib.sha256).digest()
+    blob = base64.urlsafe_b64encode(nonce + ct_bytes + tag).decode("ascii")
+    return f"v1:{blob}"
+
+
+def _seed_security_dev_fixtures(db: Any) -> None:
+    """Seed non-prod demo users and encrypted webhook_credentials for both chains."""
+    app_env = os.environ.get("APP_ENV", "development").strip().lower()
+    enable_demo_raw = os.environ.get("ENABLE_DEMO_LOGIN", "true").strip().lower()
+    if app_env == "production" or enable_demo_raw in ("false", "0", "no"):
+        logger.info("Skipping demo user and dev webhook credential seeding (APP_ENV=%s)", app_env)
+        return
+
+    demo_password = os.environ.get("DEMO_USER_PASSWORD") or "dev-only-sisa-demo-password"
+    master_key = os.environ.get("WEBHOOK_MASTER_KEY") or "dev-only-change-me-webhook-master-key-32b"
+    now_utc = datetime.now(UTC_TZ)
+    password_hasher = PasswordHash.recommended()
+
+    seeded_users: tuple[dict[str, Any], ...] = (
+        # Chain A: Kopi Kawan
+        {
+            "user_id": "usr_hq_mei",
+            "chain_id": "chn_kopi_kawan",
+            "email": "meiling@kopikawan.my",
+            "full_name": "Mei Ling Tan",
+            "display_initials": "ML",
+            "role": "hq_ops",
+            "outlet_ids": [],
+        },
+        {
+            "user_id": "usr_sup_ali",
+            "chain_id": "chn_kopi_kawan",
+            "email": "ali@kopikawan.my",
+            "full_name": "Ali Rahman",
+            "display_initials": "AR",
+            "role": "supervisor",
+            "outlet_ids": ["out_bangsar_01", "out_ss2_05"],
+        },
+        {
+            "user_id": "usr_ds_admin",
+            "chain_id": "chn_kopi_kawan",
+            "email": "farid@kopikawan.my",
+            "full_name": "Farid Hakim",
+            "display_initials": "FH",
+            "role": "ds_admin",
+            "outlet_ids": [],
+        },
+        # Chain B: Mamak Maju
+        {
+            "user_id": "usr_mmj_hq",
+            "chain_id": "chn_mamak_maju",
+            "email": "hq@mamakmaju.my",
+            "full_name": "Mamak HQ Ops",
+            "display_initials": "MH",
+            "role": "hq_ops",
+            "outlet_ids": [],
+        },
+        {
+            "user_id": "usr_mmj_sup",
+            "chain_id": "chn_mamak_maju",
+            "email": "sup@mamakmaju.my",
+            "full_name": "Mamak Supervisor",
+            "display_initials": "MS",
+            "role": "supervisor",
+            "outlet_ids": ["out_mamak_kl_01"],
+        },
+        {
+            "user_id": "usr_mmj_ds",
+            "chain_id": "chn_mamak_maju",
+            "email": "ds@mamakmaju.my",
+            "full_name": "Mamak DS Admin",
+            "display_initials": "MD",
+            "role": "ds_admin",
+            "outlet_ids": [],
+        },
+    )
+
+    user_ops = [
+        UpdateOne(
+            {"chain_id": u["chain_id"], "user_id": u["user_id"]},
+            {
+                "$set": {
+                    **u,
+                    "password_hash": password_hasher.hash(demo_password),
+                    "is_active": True,
+                    "updated_at": now_utc,
+                },
+                "$setOnInsert": {"created_at": now_utc},
+            },
+            upsert=True,
+        )
+        for u in seeded_users
+    ]
+    if user_ops:
+        db["users"].bulk_write(user_ops, ordered=False)
+
+    wh_key_a = os.environ.get("SISA_WEBHOOK_KEY_ID_A") or "whk_chn_kopi_kawan_dev"
+    wh_sec_a = os.environ.get("SISA_WEBHOOK_SECRET_A") or "dev-only-webhook-secret-chn-kopi-kawan"
+    wh_key_b = os.environ.get("SISA_WEBHOOK_KEY_ID_B") or "whk_chn_mamak_maju_dev"
+    wh_sec_b = os.environ.get("SISA_WEBHOOK_SECRET_B") or "dev-only-webhook-secret-chn-mamak-maju"
+
+    webhook_ops = [
+        UpdateOne(
+            {"chain_id": cid, "key_id": key_id},
+            {
+                "$set": {
+                    "chain_id": cid,
+                    "key_id": key_id,
+                    "secret_ciphertext": _encrypt_webhook_secret_v1(secret, master_key),
+                    "is_active": True,
+                },
+                "$setOnInsert": {"created_at": now_utc},
+            },
+            upsert=True,
+        )
+        for cid, key_id, secret in (
+            ("chn_kopi_kawan", wh_key_a, wh_sec_a),
+            ("chn_mamak_maju", wh_key_b, wh_sec_b),
+        )
+    ]
+    db["webhook_credentials"].bulk_write(webhook_ops, ordered=False)
+
+
 # --- Main Bootstrap Pipeline ---
 def run_bootstrap(
     mongo_uri: str | None = None,
@@ -921,6 +1131,7 @@ def run_bootstrap(
 
         chain_ids = sorted({str(o["chain_id"]) for o in dataset.outlets})
         sales_inserted, had_existing_sales = _seed_sales_if_needed(db, dataset.sales_df, chain_ids)
+        _seed_security_dev_fixtures(db)
 
         # Step 4: Backtest, MLflow logging & conditional champion promotion
         train_res = run_training_and_backtest(

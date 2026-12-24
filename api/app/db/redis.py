@@ -6,12 +6,14 @@ import asyncio
 import contextlib
 import hashlib
 import random
+import re
 from typing import Any, cast
 from uuid import uuid4
 
 import redis.asyncio as aioredis
 from fastapi import Request
 
+from app.core.errors import RateLimitError
 from app.core.time import now_utc
 
 # --- Lua Compare-and-Delete Lock Release Script ---
@@ -22,6 +24,22 @@ else
     return 0
 end
 """
+
+# --- Lua Atomic Fixed-Window Rate Limiter Script ---
+_RATE_LIMIT_LUA = """
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+end
+local ttl = redis.call("TTL", KEYS[1])
+if ttl < 0 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+    ttl = tonumber(ARGV[1])
+end
+return {current, ttl}
+"""
+
+_IP_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 # --- Canonical Redis Key Builders ---
@@ -67,6 +85,21 @@ def items_cache_key(chain_id: str, settings_ver: str) -> str:
     return f"sisa:v1:items:{chain_id}:v{settings_ver}"
 
 
+def waste_sum_scope(outlet_id: str | None, role: str, outlet_ids: tuple[str, ...]) -> str:
+    """Derive tenant- and supervisor-isolated cache scope segment for waste_sum_key."""
+    if outlet_id is not None:
+        return outlet_id
+    if role == "supervisor":
+        if not outlet_ids:
+            # Leading '_' cannot pass validate_safe_identifier, preventing outletId collisions
+            return "_sup_empty"
+        # Deterministic hash of sorted assigned outlets prevents cross-role cache poisoning
+        digest = hashlib.sha256(",".join(sorted(set(outlet_ids))).encode("utf-8")).hexdigest()[:16]
+        return f"_sup_{digest}"
+    # Leading '_' keeps chain-wide scope disjoint from any valid outletId (e.g., "all")
+    return "_all"
+
+
 def waste_sum_key(chain_id: str, outlet_or_all: str, window_key: str) -> str:
     """Chain-scoped waste summary cache key."""
     return f"sisa:v1:waste_sum:{chain_id}:{outlet_or_all}:{window_key}"
@@ -76,6 +109,29 @@ def lock_key(raw_scope: str) -> str:
     """Hashed singleflight lock key."""
     digest = hashlib.sha256(raw_scope.encode("utf-8")).hexdigest()[:24]
     return f"sisa:v1:lock:{digest}"
+
+
+def sanitize_client_ip(client_ip: str | None) -> str:
+    """Normalize client IP into a safe Redis key segment."""
+    raw = (client_ip or "").strip()
+    if not raw:
+        return "unknown"
+    return _IP_SAFE_RE.sub("_", raw)[:64] or "unknown"
+
+
+def webhook_rl_key(chain_id: str, client_ip: str) -> str:
+    """Chain- and IP-scoped POS webhook rate-limit bucket key."""
+    return f"sisa:v1:rl:webhook:{chain_id}:{sanitize_client_ip(client_ip)}"
+
+
+def webhook_unauth_rl_key(client_ip: str) -> str:
+    """IP-scoped unauthenticated POS webhook probe rate-limit bucket key."""
+    return f"sisa:v1:rl:webhook_unauth:{sanitize_client_ip(client_ip)}"
+
+
+def csv_rl_key(chain_id: str, user_id: str) -> str:
+    """Chain- and user-scoped CSV ingestion rate-limit bucket key."""
+    return f"sisa:v1:rl:csv:{chain_id}:{user_id}"
 
 
 def jittered_ttl(base_seconds: int, max_jitter_seconds: int) -> int:
@@ -171,6 +227,32 @@ async def invalidate_waste_summary_cache(rds: Any, chain_id: str) -> None:
         keys = [k async for k in rds.scan_iter(match=prefix, count=100)]
         if keys:
             await rds.delete(*keys)
+
+
+# --- Atomic Rate Limiting Helper ---
+async def enforce_rate_limit(
+    rds: Any,
+    key: str,
+    *,
+    limit: int,
+    window_seconds: int = 60,
+    detail: str = "Rate limit exceeded",
+) -> None:
+    """Enforce atomic fixed-window Redis rate limit; fails open if Redis is unavailable."""
+    if rds is None:
+        return
+    try:
+        raw_result = await rds.eval(_RATE_LIMIT_LUA, 1, key, str(window_seconds))
+        current = int(raw_result[0])
+        ttl = int(raw_result[1])
+    except Exception:
+        # Fail open cleanly when Redis is unavailable or returns transient I/O errors
+        return
+    if current > limit:
+        raise RateLimitError(
+            detail=detail,
+            retry_after=max(1, ttl),
+        )
 
 
 # --- FastAPI Dependency ---

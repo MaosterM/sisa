@@ -167,3 +167,48 @@ db.job_dlq.createIndex(
   { chain_id: 1, business_date: -1, failed_at: -1 },
   { name: "idx_job_dlq_chain_date_failed" }
 );
+
+// --- 12. users (sole PDPA-restricted store for staff full_name, email, password_hash) ---
+ensureCollection("users");
+db.users.createIndex(
+  { chain_id: 1, user_id: 1 },
+  { unique: true, name: "uq_users_chain_user" }
+);
+db.users.createIndex(
+  { chain_id: 1, email: 1 },
+  { unique: true, name: "uq_users_chain_email" }
+);
+db.users.createIndex(
+  { email: 1 },
+  { unique: true, name: "uq_users_email" }
+);
+db.users.createIndex(
+  { chain_id: 1, role: 1, is_active: 1 },
+  { name: "idx_users_chain_role_active" }
+);
+
+// --- 13. refresh_tokens (rotated SHA-256 refresh hashes & family reuse tracking) ---
+ensureCollection("refresh_tokens");
+db.refresh_tokens.createIndex(
+  { chain_id: 1, token_hash: 1 },
+  { unique: true, name: "uq_refresh_tokens_chain_hash" }
+);
+db.refresh_tokens.createIndex(
+  { chain_id: 1, family_id: 1, revoked_at: 1 },
+  { name: "idx_refresh_tokens_chain_family_revoked" }
+);
+db.refresh_tokens.createIndex(
+  { expires_at: 1 },
+  { expireAfterSeconds: 0, name: "ttl_refresh_tokens_expires_at" }
+);
+
+// --- 14. webhook_credentials (encrypted per-chain POS HMAC secrets) ---
+ensureCollection("webhook_credentials");
+db.webhook_credentials.createIndex(
+  { chain_id: 1, key_id: 1 },
+  { unique: true, name: "uq_webhook_credentials_chain_key" }
+);
+db.webhook_credentials.createIndex(
+  { key_id: 1 },
+  { unique: true, name: "uq_webhook_credentials_key" }
+);

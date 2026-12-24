@@ -255,12 +255,73 @@ COLLECTION_SPECS: tuple[CollectionSpec, ...] = (
             ),
         ),
     ),
+    # 12. users (sole PDPA-restricted store for staff full_name, email, password_hash)
+    CollectionSpec(
+        name="users",
+        indexes=(
+            IndexModel(
+                [("chain_id", ASCENDING), ("user_id", ASCENDING)],
+                unique=True,
+                name="uq_users_chain_user",
+            ),
+            IndexModel(
+                [("chain_id", ASCENDING), ("email", ASCENDING)],
+                unique=True,
+                name="uq_users_chain_email",
+            ),
+            IndexModel(
+                [("email", ASCENDING)],
+                unique=True,
+                name="uq_users_email",
+            ),
+            IndexModel(
+                [("chain_id", ASCENDING), ("role", ASCENDING), ("is_active", ASCENDING)],
+                name="idx_users_chain_role_active",
+            ),
+        ),
+    ),
+    # 13. refresh_tokens (rotated SHA-256 refresh hashes & family reuse tracking)
+    CollectionSpec(
+        name="refresh_tokens",
+        indexes=(
+            IndexModel(
+                [("chain_id", ASCENDING), ("token_hash", ASCENDING)],
+                unique=True,
+                name="uq_refresh_tokens_chain_hash",
+            ),
+            IndexModel(
+                [("chain_id", ASCENDING), ("family_id", ASCENDING), ("revoked_at", ASCENDING)],
+                name="idx_refresh_tokens_chain_family_revoked",
+            ),
+            IndexModel(
+                [("expires_at", ASCENDING)],
+                expireAfterSeconds=0,
+                name="ttl_refresh_tokens_expires_at",
+            ),
+        ),
+    ),
+    # 14. webhook_credentials (encrypted per-chain POS HMAC secrets)
+    CollectionSpec(
+        name="webhook_credentials",
+        indexes=(
+            IndexModel(
+                [("chain_id", ASCENDING), ("key_id", ASCENDING)],
+                unique=True,
+                name="uq_webhook_credentials_chain_key",
+            ),
+            IndexModel(
+                [("key_id", ASCENDING)],
+                unique=True,
+                name="uq_webhook_credentials_key",
+            ),
+        ),
+    ),
 )
 
 
 # --- Idempotent Collection & Index Bootstrap ---
 async def ensure_collections_and_indexes(db: AsyncDatabase[Any]) -> None:
-    """Create all 11 Sisa MongoDB 7 collections (including sales time-series) and indexes."""
+    """Create all 14 Sisa MongoDB 7 collections (including sales time-series) and 35 indexes."""
     existing = set(await db.list_collection_names())
 
     for spec in COLLECTION_SPECS:

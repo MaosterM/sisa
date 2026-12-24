@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pytest
+from pwdlib import PasswordHash
 from pymongo import UpdateOne
 
 from sisa_features.calendar import UTC_TZ
@@ -54,11 +56,14 @@ class _InMemoryCollection:
                 return False
         return True
 
-    def _enforce_single_champion_and_sparse_keys(self, doc: dict[str, Any]) -> None:
+    def _enforce_single_champion_and_sparse_keys(
+        self, doc: dict[str, Any], exclude: dict[str, Any] | None = None
+    ) -> None:
         if self.name == "model_versions" and doc.get("status") == "champion":
             for other in self.docs:
                 if (
-                    other is not doc
+                    other is not exclude
+                    and other is not doc
                     and other.get("chain_id") == doc.get("chain_id")
                     and other.get("status") == "champion"
                     and other.get("model_version_id") != doc.get("model_version_id")
@@ -66,6 +71,31 @@ class _InMemoryCollection:
                     raise RuntimeError(
                         "E11000 duplicate key error uq_model_versions_single_champion"
                     )
+        if self.name == "users":
+            for other in self.docs:
+                if other is exclude or other is doc:
+                    continue
+                if other.get("chain_id") == doc.get("chain_id") and other.get("user_id") == doc.get(
+                    "user_id"
+                ):
+                    raise RuntimeError("E11000 duplicate key error uq_users_chain_user")
+                if other.get("email") == doc.get("email"):
+                    raise RuntimeError("E11000 duplicate key error uq_users_email")
+        if self.name == "refresh_tokens":
+            for other in self.docs:
+                if (
+                    other is not exclude
+                    and other is not doc
+                    and other.get("chain_id") == doc.get("chain_id")
+                    and other.get("token_hash") == doc.get("token_hash")
+                ):
+                    raise RuntimeError("E11000 duplicate key error uq_refresh_tokens_chain_hash")
+        if self.name == "webhook_credentials":
+            for other in self.docs:
+                if other is exclude or other is doc:
+                    continue
+                if other.get("key_id") == doc.get("key_id"):
+                    raise RuntimeError("E11000 duplicate key error uq_webhook_credentials_key")
         if (
             self.name in ("prep_tasks", "waste_logs")
             and "idempotency_key" in doc
@@ -91,13 +121,14 @@ class _InMemoryCollection:
 
     def update_one(self, flt: dict[str, Any], update: dict[str, Any], upsert: bool = False) -> None:
         payload = update.get("$set", {})
+        set_on_insert = update.get("$setOnInsert", {})
         target = self.find_one(flt)
         if target is not None:
             candidate = {**target, **payload}
-            self._enforce_single_champion_and_sparse_keys(candidate)
+            self._enforce_single_champion_and_sparse_keys(candidate, exclude=target)
             target.update(payload)
         elif upsert:
-            new_doc = {**flt, **payload}
+            new_doc = {**flt, **set_on_insert, **payload}
             self._enforce_single_champion_and_sparse_keys(new_doc)
             self.docs.append(new_doc)
 
@@ -189,15 +220,15 @@ def test_bootstrap_end_to_end_and_idempotency(tmp_path: Path) -> None:
     assert summary1.lgbm_wape < summary1.seasonal_naive_wape
     assert summary1.champion_model_id == "lgbm_q_v2.5.0"
 
-    # All 11 collections + 26 indexes initialized
-    assert len(db.list_collection_names()) == 11
+    # All 14 collections + 35 indexes initialized
+    assert len(db.list_collection_names()) == 14
     assert db["sales"].timeseries == {
         "timeField": "ts",
         "metaField": "meta",
         "granularity": "hours",
     }
     total_indexes = sum(len(db[c].indexes) for c in db.list_collection_names())
-    assert total_indexes == 26
+    assert total_indexes == 35
 
     # Both chains seeded for multi-tenant isolation tests
     assert len(db["outlets"].find({"chain_id": "chn_kopi_kawan"})) == 5
@@ -206,6 +237,30 @@ def test_bootstrap_end_to_end_and_idempotency(tmp_path: Path) -> None:
     assert len(db["items"].find({"chain_id": "chn_mamak_maju"})) == 4
     assert len(db["waste_logs"].find({"chain_id": "chn_kopi_kawan"})) == 4
     assert len(db["waste_logs"].find({"chain_id": "chn_mamak_maju"})) == 2
+
+    # Phase 5: 6 demo users & 2 encrypted webhook_credentials seeded across both chains
+    users = db["users"].find()
+    assert len(users) == 6
+    ph = PasswordHash.recommended()
+    sup_ali = db["users"].find_one({"chain_id": "chn_kopi_kawan", "user_id": "usr_sup_ali"})
+    assert sup_ali is not None
+    assert sup_ali["outlet_ids"] == ["out_bangsar_01", "out_ss2_05"]
+    assert sup_ali["display_initials"] == "AR"
+    assert ph.verify("dev-only-sisa-demo-password", sup_ali["password_hash"])
+    mmj_sup = db["users"].find_one({"chain_id": "chn_mamak_maju", "user_id": "usr_mmj_sup"})
+    assert mmj_sup is not None
+    assert mmj_sup["outlet_ids"] == ["out_mamak_kl_01"]
+    assert mmj_sup["display_initials"] == "MS"
+    for u in users:
+        assert u["display_initials"].isalpha() and u["display_initials"].isupper()
+        assert "created_at" in u and "updated_at" in u
+
+    wh_creds = db["webhook_credentials"].find()
+    assert len(wh_creds) == 2
+    for cred in wh_creds:
+        assert str(cred["secret_ciphertext"]).startswith("v1:")
+        assert "secret" not in cred
+        assert cred["is_active"] is True
 
     # All 3 models stored; single champion invariant honored
     models = db["model_versions"].find()
@@ -265,6 +320,33 @@ def test_bootstrap_end_to_end_and_idempotency(tmp_path: Path) -> None:
     assert len(db["forecasts"].docs) == fc_count_before
     assert len(db["prep_tasks"].docs) == task_count_before
     assert len(db["model_versions"].docs) == 3
+    assert len(db["users"].docs) == 6
+    assert len(db["webhook_credentials"].docs) == 2
+
+
+def test_bootstrap_skips_demo_seed_in_production(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify APP_ENV=production initializes 14 collections/35 indexes but skips demo seeding."""
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("ENABLE_DEMO_LOGIN", "true")
+    db = _InMemoryMongoDB()
+    rds = _InMemoryRedis()
+    mlflow_uri = (tmp_path / "mlruns_prod").resolve().as_uri()
+
+    run_bootstrap(
+        mlflow_uri=mlflow_uri,
+        days=120,
+        seed=42,
+        reference_date=date(2026, 11, 27),
+        folds=4,
+        mongo_db=db,
+        redis_client=rds,
+    )
+    assert len(db.list_collection_names()) == 14
+    assert sum(len(db[c].indexes) for c in db.list_collection_names()) == 35
+    assert db["users"].docs == []
+    assert db["webhook_credentials"].docs == []
 
 
 def test_negative_promotion_keeps_seasonal_naive_champion() -> None:
