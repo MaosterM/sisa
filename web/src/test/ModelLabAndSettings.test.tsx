@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { setAuthSessionForTests } from '@/lib/auth';
 import { createSisaQueryClient } from '@/lib/queries';
 import { readStorage, resetAllSisaStorage, STORAGE_KEYS } from '@/lib/storage';
 import { createSisaRouter } from '@/router';
@@ -30,6 +31,7 @@ describe('Route 8 — /model-lab & Route 9 — /settings Cross-Route State', () 
   });
 
   it('renders BacktestChart & DriftChart SVGs and handles AlertDialog Cancel vs Confirm champion promotion', async () => {
+    setAuthSessionForTests('ds_admin');
     const user = userEvent.setup();
     renderAt('/model-lab');
 
@@ -83,11 +85,12 @@ describe('Route 8 — /model-lab & Route 9 — /settings Cross-Route State', () 
   });
 
   it('guards Cu <= 0 / Co <= 0 on /settings and immediately updates /waste MYR and /forecasts CR/Q*', async () => {
+    setAuthSessionForTests('hq_ops');
     const user = userEvent.setup();
     renderAt('/settings');
 
     expect(
-      await screen.findByRole('heading', { name: /Outlets, Menu Economics/i }),
+      await screen.findByRole('heading', { name: /Outlets & Menu Economics/i }),
     ).toBeInTheDocument();
 
     // Test Cu <= 0 guard on Curry Puff (sellingPrice = 1.00 <= unitCost = 1.10)

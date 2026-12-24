@@ -4,6 +4,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FIXTURE_MENU_ITEMS, generateSample90DayCsv } from '@/data/fixtures';
+import { setAuthSessionForTests } from '@/lib/auth';
 import {
   evaluateCsvDataQuality,
   normalizeCsvHeaders,
@@ -190,6 +191,7 @@ describe('CSV Parser & Data Quality Engine (lib/csv.ts)', () => {
 describe('Route 4 — /onboarding Interactive Workflow', () => {
   beforeEach(() => {
     resetAllSisaStorage();
+    setAuthSessionForTests('hq_ops');
   });
 
   it('loads 90-day sample CSV, allows column remapping, and completes onboarding to /today', async () => {

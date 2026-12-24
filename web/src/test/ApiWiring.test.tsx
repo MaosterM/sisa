@@ -19,13 +19,13 @@ import {
   checkApiReachable,
   createOutlet,
   getApiBaseUrl,
-  getCallerHeaders,
   normalizeOutlet,
   patchOutlet,
   probeApiReachability,
   resetApiProbeCacheForTests,
   SisaApiHttpError,
 } from '@/lib/api';
+import { getAccessToken, setAuthSessionForTests } from '@/lib/auth';
 import { createSisaQueryClient } from '@/lib/queries';
 import {
   isValidStorageShape,
@@ -88,54 +88,116 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     resetApiProbeCacheForTests();
   });
 
-  // --- Section 1: api.ts unit invariants (base URL, headers, probe, errors) ---
+  // --- Section 1: api.ts unit invariants (base URL, Bearer JWT, single-flight 401 refresh, probe, errors) ---
 
-  it('resolves caller headers from OnboardingState + Settings and omits auth headers on public routes', async () => {
+  it('sends Bearer JWT on protected routes, omits auth headers on public routes, and performs single-flight 401 refresh + retry', async () => {
     expect(getApiBaseUrl()).toBe('');
 
-    writeStorage(STORAGE_KEYS.ONBOARDING_STATE, {
-      ...getDefaultOnboardingState(),
-      chainId: 'chn_mamak_maju',
-      signedInRole: 'supervisor',
-      signedInEmail: 'ali@kopikawan.my',
-    });
+    setAuthSessionForTests('supervisor', { chainId: 'chn_mamak_maju' }, 'expired-jwt-1');
+    document.cookie = 'sisa_csrf_token=csrf-cookie-abc; path=/';
 
-    expect(getCallerHeaders()).toEqual({
-      'X-Sisa-Chain-Id': 'chn_mamak_maju',
-      'X-Sisa-Role': 'supervisor',
-      'X-Sisa-User-Id': 'usr_sup_ali',
-    });
+    const recordedCalls: Array<{
+      url: string;
+      auth: string | null;
+      csrf: string | null;
+      headerKeys: string[];
+      credentials: RequestCredentials | undefined;
+    }> = [];
+    let refreshCount = 0;
 
-    const recordedCalls: Array<{ url: string; headers: Headers }> = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString();
-        recordedCalls.push({ url, headers: new Headers(init?.headers) });
+        const headers = new Headers(init?.headers);
+        recordedCalls.push({
+          url,
+          auth: headers.get('Authorization'),
+          csrf: headers.get('X-Sisa-CSRF'),
+          headerKeys: Array.from(headers.keys()).map((k) => k.toLowerCase()),
+          credentials: init?.credentials,
+        });
+
         if (url.endsWith('/healthz')) {
           return jsonResponse({ status: 'ok', mongo: 'ok', redis: 'ok', mlflow: 'ok', timezone: 'Asia/Kuala_Lumpur' });
         }
-        return jsonResponse({
-          champion: FIXTURE_MODEL_VERSIONS[2],
-          versions: FIXTURE_MODEL_VERSIONS,
-          folds: FIXTURE_BACKTEST_FOLDS,
-          drift: FIXTURE_DRIFT_SERIES,
-        });
+        if (url.endsWith('/v1/public/model-card')) {
+          return jsonResponse({
+            champion: FIXTURE_MODEL_VERSIONS[2],
+            versions: FIXTURE_MODEL_VERSIONS,
+            folds: FIXTURE_BACKTEST_FOLDS,
+            drift: FIXTURE_DRIFT_SERIES,
+          });
+        }
+        if (url.endsWith('/v1/auth/refresh')) {
+          refreshCount += 1;
+          return jsonResponse({
+            accessToken: 'fresh-jwt-2',
+            refreshToken: 'rot-refresh-2',
+            tokenType: 'Bearer',
+            expiresIn: 900,
+            csrfToken: 'csrf-cookie-abc',
+            user: {
+              userId: 'usr_sup_01',
+              chainId: 'chn_mamak_maju',
+              role: 'supervisor',
+              outletIds: ['out_bangsar_01'],
+              displayInitials: 'AR',
+            },
+          });
+        }
+        if (url.includes('/v1/prep/today')) {
+          if (headers.get('Authorization') === 'Bearer expired-jwt-1') {
+            return jsonResponse({ detail: 'Token expired', code: 'TOKEN_EXPIRED' }, 401);
+          }
+          return jsonResponse({
+            outletId: 'out_bangsar_01',
+            businessDate: SAMPLE_BUSINESS_DATE,
+            timezone: 'Asia/Kuala_Lumpur',
+            modelVersionId: 'lgbm_q_v2.4.0',
+            isFallback: false,
+            freshness: {
+              status: 'READY',
+              sourceRunDate: SAMPLE_BUSINESS_DATE,
+              generatedAtMyt: `${SAMPLE_BUSINESS_DATE}T04:00:00+08:00`,
+              banner: null,
+            },
+            tasks: [],
+          });
+        }
+        return jsonResponse({}, 404);
       }),
     );
 
     expect(await checkApiReachable()).toBe(true);
-    const { fetchPublicModelCard } = await import('@/lib/api');
+    const { fetchPrepToday, fetchPublicModelCard } = await import('@/lib/api');
     await fetchPublicModelCard();
 
+    // Concurrent 401s on protected endpoints must trigger exactly ONE /v1/auth/refresh
+    await Promise.all([
+      fetchPrepToday('out_bangsar_01'),
+      fetchPrepToday('out_bangsar_01'),
+    ]);
+
+    expect(refreshCount).toBe(1);
+    expect(getAccessToken()).toBe('fresh-jwt-2');
+
+    const refreshCall = recordedCalls.find((c) => c.url.endsWith('/v1/auth/refresh'));
+    expect(refreshCall?.credentials).toBe('include');
+    expect(refreshCall?.csrf).toBe('csrf-cookie-abc');
+
+    const publicCall = recordedCalls.find((c) => c.url.endsWith('/v1/public/model-card'));
+    expect(publicCall?.auth).toBeNull();
+
     for (const call of recordedCalls) {
-      expect(call.headers.get('X-Sisa-Chain-Id')).toBeNull();
-      expect(call.headers.get('X-Sisa-Role')).toBeNull();
-      expect(call.headers.get('X-Sisa-User-Id')).toBeNull();
+      for (const headerKey of call.headerKeys) {
+        expect(headerKey).not.toMatch(/^x-sisa-(chain-id|role|user-id)$/);
+      }
     }
   });
 
   it('treats 200 text/html on /healthz as static SPA fallback (unreachable) and distinguishes 4xx vs 5xx errors', async () => {
+    setAuthSessionForTests('ds_admin');
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => htmlResponse()),
@@ -187,12 +249,14 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
   // --- Section 2: Slice 1 (/onboarding CSV FormData) ---
 
   it('Slice 1: sends POST /v1/ingest/csv FormData with exact fields and updates report on upload & remapping', async () => {
+    setAuthSessionForTests('hq_ops', {}, 'jwt-hq-1');
     const user = userEvent.setup();
     const ingestRequests: Array<{
       fileName: string | null;
       columnMapping: string | null;
       posProvider: string | null;
-      chainHeader: string | null;
+      authHeader: string | null;
+      headerKeys: string[];
     }> = [];
 
     vi.stubGlobal(
@@ -220,7 +284,8 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
             fileName: fileEntry?.name ?? null,
             columnMapping: mappingStr,
             posProvider: fd.get('posProvider') as string | null,
-            chainHeader: headers.get('X-Sisa-Chain-Id'),
+            authHeader: headers.get('Authorization'),
+            headerKeys: Array.from(headers.keys()).map((k) => k.toLowerCase()),
           });
           const parsedMapping = mappingStr ? (JSON.parse(mappingStr) as Record<string, string>) : {};
           const serverReport: DataQualityReport = {
@@ -265,8 +330,11 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     expect(ingestRequests[0]).toMatchObject({
       fileName: 'kopi_test.csv',
       posProvider: 'csv',
-      chainHeader: 'chn_kopi_kawan',
+      authHeader: 'Bearer jwt-hq-1',
     });
+    for (const headerKey of ingestRequests[0].headerKeys) {
+      expect(headerKey).not.toMatch(/^x-sisa-(chain-id|role|user-id)$/);
+    }
     expect(JSON.parse(ingestRequests[0].columnMapping ?? '{}')).toMatchObject({
       timestamp: 'receipt_time_myt',
       outlet: 'outlet_code',
@@ -285,6 +353,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
   // --- Section 3: Slice 2 (/today prep tasks, offline queue replay, /forecasts) ---
 
   it('Slice 2: hydrates /today from GET /v1/prep/today (normalizing nulls), queues offline edits, and replays succeeded mutations on Sync Now', async () => {
+    setAuthSessionForTests('supervisor');
     const user = userEvent.setup();
     const patchPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
     let failSecondPatch = false;
@@ -420,6 +489,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
   // --- Section 4: Slice 3 (/model-lab 422 PROMOTION_GATE_FAILED handling) ---
 
   it('Slice 3: fetches /v1/models + backtests and catches 422 PROMOTION_GATE_FAILED cleanly with inline alert & zero unhandled rejections', async () => {
+    setAuthSessionForTests('ds_admin');
     const user = userEvent.setup();
     const unhandledRejections: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
@@ -507,6 +577,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
   // --- Section 5: Slice 4 (/waste & /settings CRUD) ---
 
   it('Slice 4: wires /waste (GET/POST + summary) and /settings (GET outlets/items + PATCH /v1/items)', async () => {
+    setAuthSessionForTests('hq_ops');
     const user = userEvent.setup();
     const apiCalls: Array<{ method: string; url: string; body?: string }> = [];
     const serverWasteLogs: Array<Record<string, unknown>> = FIXTURE_INITIAL_WASTE_LOGS.map(
@@ -608,7 +679,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     const storedWaste = readStorage<WasteLogEntry[]>(STORAGE_KEYS.WASTE_LOGS, []);
     expect(storedWaste[0]?.wasteLogId).toBe('wst_api_001');
 
-    // Test /settings PATCH /v1/items/{itemId} while preserving teamMembers
+    // Test /settings PATCH /v1/items/{itemId} cleanly without storing teamMembers PII
     renderAppRoute('/settings');
     const priceInput = await screen.findByLabelText(
       'Selling Price (RM)',
@@ -624,13 +695,15 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
       (c) => c.method === 'PATCH' && c.url.includes('/v1/items/itm_curry_puff'),
     );
     expect(patchItemCall).toBeDefined();
+    expect(JSON.parse(patchItemCall?.body ?? '{}')).toMatchObject({
+      sellingPriceMyr: 4,
+    });
     const persistedSettings = readStorage<SettingsPersistedState | null>(
       STORAGE_KEYS.SETTINGS,
       null,
     );
-    expect(persistedSettings?.teamMembers).toHaveLength(
-      getDefaultSettingsState().teamMembers.length,
-    );
+    expect(persistedSettings?.items.length).toBeGreaterThan(0);
+    expect('teamMembers' in (persistedSettings ?? {})).toBe(false);
   }, INTEGRATION_TEST_TIMEOUT_MS);
 
   // --- Section 6: Slice 5 (Public Pages live API + actual: null guard) ---
@@ -687,6 +760,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
   // --- Section 7: FastAPI OperatingHours.is24H <-> is24h Schema Parity ---
 
   it('normalizes FastAPI OperatingHours.is24H -> is24h for storage.ts validation and serializes is24H on POST/PATCH /v1/outlets', async () => {
+    setAuthSessionForTests('hq_ops');
     const user = userEvent.setup();
     const outletMutations: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
 
@@ -983,7 +1057,14 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
       }),
     );
 
-    // 1. /today must wait for /v1/outlets and fetch out_mamak_01 directly
+    // 1. /today as supervisor (using assignedOutlets, zero /v1/outlets or /v1/items calls) must fetch out_mamak_01 directly
+    setAuthSessionForTests('supervisor', {
+      chainId: 'chn_mamak_maju',
+      outletIds: ['out_mamak_01'],
+      assignedOutlets: [
+        { outletId: 'out_mamak_01', name: 'Mamak Maju Subang', state: 'Selangor' },
+      ],
+    });
     renderAppRoute('/today');
     const mamakQtyEl = await screen.findByTestId(
       'prep-qty-tsk_out_mamak_01_itm_roti_canai_08',
@@ -992,7 +1073,14 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
     );
     await waitFor(() => expect(mamakQtyEl).toHaveTextContent('40 pcs'), FIND_OPTS);
 
-    // 2. /forecasts must fetch out_mamak_01 + itm_roti_canai directly
+    // 2. /forecasts as hq_ops must wait for /v1/outlets + /v1/items and fetch out_mamak_01 + itm_roti_canai directly
+    setAuthSessionForTests('hq_ops', {
+      chainId: 'chn_mamak_maju',
+      outletIds: ['out_mamak_01'],
+      assignedOutlets: [
+        { outletId: 'out_mamak_01', name: 'Mamak Maju Subang', state: 'Selangor' },
+      ],
+    });
     renderAppRoute('/forecasts');
     await waitFor(
       () =>
@@ -1036,6 +1124,13 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
   }, INTEGRATION_TEST_TIMEOUT_MS);
 
   it('preserves per-task FIFO replay order on transient 503 while dropping permanent 4xx errors', async () => {
+    setAuthSessionForTests('supervisor', {
+      chainId: 'chn_mamak_maju',
+      outletIds: ['out_mamak_01'],
+      assignedOutlets: [
+        { outletId: 'out_mamak_01', name: 'Mamak Maju Subang', state: 'Selangor' },
+      ],
+    });
     const user = userEvent.setup();
     const patchCalls: Array<{ taskId: string; idempotencyKey: unknown }> = [];
 
@@ -1224,6 +1319,7 @@ describe('M4 API Client, Caller Context, Probe & Slice 1–5 Integration', () =>
   }, INTEGRATION_TEST_TIMEOUT_MS);
 
   it('preserves static_html offline fallback on /today, /forecasts, and /waste even with non-default onboarding chainId', async () => {
+    setAuthSessionForTests('hq_ops', { chainId: 'chn_mamak_maju' });
     writeStorage(STORAGE_KEYS.ONBOARDING_STATE, {
       ...getDefaultOnboardingState(),
       chainId: 'chn_mamak_maju',

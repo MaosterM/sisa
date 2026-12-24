@@ -3,12 +3,15 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Squares } from '@/components/public/Squares';
+import { setAuthSessionForTests } from '@/lib/auth';
 import { createSisaQueryClient } from '@/lib/queries';
 import { createSisaRouter } from '@/router';
 
 const authModuleSources = import.meta.glob<string>(
   [
     '../components/layout/AppLayout.tsx',
+    '../routes/LoginPage.tsx',
+    '../routes/UsersPage.tsx',
     '../routes/OnboardingPage.tsx',
     '../routes/TodayPage.tsx',
     '../routes/ForecastsPage.tsx',
@@ -74,6 +77,7 @@ describe('Motion Isolation & prefers-reduced-motion Guardrails', () => {
   });
 
   it('wraps authenticated /today route in [data-auth-shell] with zero public motion elements', async () => {
+    setAuthSessionForTests('supervisor');
     const queryClient = createSisaQueryClient();
     const router = createSisaRouter();
     router.update({
@@ -98,7 +102,7 @@ describe('Motion Isolation & prefers-reduced-motion Guardrails', () => {
 
   it('verifies AppLayout, authenticated routes, and new charts/tables never import from components/public', () => {
     const entries = Object.entries(authModuleSources);
-    expect(entries).toHaveLength(14);
+    expect(entries).toHaveLength(16);
 
     for (const [fileName, content] of entries) {
       expect(content, `${fileName} must not import from components/public`).not.toMatch(

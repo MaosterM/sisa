@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { setAuthSessionForTests } from '@/lib/auth';
 import { createSisaQueryClient } from '@/lib/queries';
 import { readStorage, resetAllSisaStorage, STORAGE_KEYS } from '@/lib/storage';
 import { createSisaRouter } from '@/router';
@@ -25,6 +26,7 @@ function renderTodayRoute() {
 describe('Route 5 — /today Tablet Prep List & Offline Persistence', () => {
   beforeEach(() => {
     resetAllSisaStorage();
+    setAuthSessionForTests('supervisor');
   });
 
   it('renders station tabs, MYT hour groups, counters, and >=48px tap-target classes across <main>', async () => {

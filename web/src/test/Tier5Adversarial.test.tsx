@@ -26,6 +26,7 @@ import {
   parseMytDate,
   suggestColumnMapping,
 } from '@/lib/csv';
+import { setAuthSessionForTests } from '@/lib/auth';
 import { createSisaQueryClient, useCreateWasteLogMutation } from '@/lib/queries';
 import {
   isSafeIdentifierKey,
@@ -66,6 +67,7 @@ function seedWrongShapePayloads() {
 describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
   beforeEach(() => {
     resetAllSisaStorage();
+    setAuthSessionForTests('hq_ops');
   });
 
   it('T5-01: recovers gracefully from valid-JSON wrong-shape payloads across all 5 sisa:* storage keys', async () => {
@@ -74,14 +76,22 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
       ['/forecasts', /HQ Forecast Explorer/i],
       ['/waste', /10-Second Waste Log/i],
       ['/model-lab', /Model Lab/i],
-      ['/settings', /Outlets, Menu Economics/i],
-      ['/onboarding', /Sign-In & POS/i],
+      ['/settings', /Outlets & Menu Economics/i],
+      ['/onboarding', /POS & 90-Day CSV Onboarding/i],
     ] as const) {
       seedWrongShapePayloads();
       const { unmount } = renderRoute(route);
       expect(await screen.findByRole('heading', { name: heading })).toBeInTheDocument();
       unmount();
     }
+
+    setAuthSessionForTests('ds_admin');
+    seedWrongShapePayloads();
+    const usersRender = renderRoute('/users');
+    expect(
+      await screen.findByRole('heading', { name: /Chain User Directory/i }),
+    ).toBeInTheDocument();
+    usersRender.unmount();
   });
 
   it('T5-02: parses mid-field unescaped quotes (12" Pizza), ISO-8601 milliseconds, comma quantities, and escapes XSS CSV cells', () => {
@@ -135,6 +145,7 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
     mState.versions[2] = { ...mState.versions[2], bias: -0.015 };
     writeStorage(STORAGE_KEYS.MODEL_CHAMPION, mState);
 
+    setAuthSessionForTests('ds_admin');
     renderRoute('/model-lab');
     await screen.findByRole('heading', { name: /Model Lab/i });
     expect(document.querySelector('main')?.textContent).not.toContain('+-');
@@ -322,9 +333,9 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
     ((badOutletHours.outlets as Array<Record<string, unknown>>)[0]).operatingHours = { openHour: '06' };
     expect(isValidStorageShape(STORAGE_KEYS.SETTINGS, badOutletHours)).toBe(false);
 
-    const badTeamMember = structuredClone(getDefaultSettingsState()) as unknown as Record<string, unknown>;
-    ((badTeamMember.teamMembers as Array<Record<string, unknown>>)[0]).role = 'super_root';
-    expect(isValidStorageShape(STORAGE_KEYS.SETTINGS, badTeamMember)).toBe(false);
+    const legacyTeamMembers = structuredClone(getDefaultSettingsState()) as unknown as Record<string, unknown>;
+    legacyTeamMembers.teamMembers = [];
+    expect(isValidStorageShape(STORAGE_KEYS.SETTINGS, legacyTeamMembers)).toBe(false);
 
     // Direct consumer defense in evaluateCsvDataQuality even with corrupted item.posAliases
     const malformedItems = [
@@ -372,9 +383,13 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
     };
     expect(isValidStorageShape(STORAGE_KEYS.ONBOARDING_STATE, badOnboardingWarnings)).toBe(false);
 
-    const badOnboardingEmail = structuredClone(getDefaultOnboardingState()) as unknown as Record<string, unknown>;
-    badOnboardingEmail.signedInEmail = 123;
-    expect(isValidStorageShape(STORAGE_KEYS.ONBOARDING_STATE, badOnboardingEmail)).toBe(false);
+    const badOnboardingMode = structuredClone(getDefaultOnboardingState()) as unknown as Record<string, unknown>;
+    badOnboardingMode.connectionMode = 'ftp';
+    expect(isValidStorageShape(STORAGE_KEYS.ONBOARDING_STATE, badOnboardingMode)).toBe(false);
+
+    const badOnboardingChain = structuredClone(getDefaultOnboardingState()) as unknown as Record<string, unknown>;
+    badOnboardingChain.chainId = '__proto__';
+    expect(isValidStorageShape(STORAGE_KEYS.ONBOARDING_STATE, badOnboardingChain)).toBe(false);
 
     const badUnmappedSkus = structuredClone(getDefaultOnboardingState()) as unknown as Record<string, unknown>;
     badUnmappedSkus.dataQualityReport = {
@@ -422,13 +437,13 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
     ((badModel.versions as Array<Record<string, unknown>>)[0]).algorithm = 'random_forest';
     expect(isValidStorageShape(STORAGE_KEYS.MODEL_CHAMPION, badModel)).toBe(false);
 
-    // Route-level recovery: /onboarding with bad errors/warnings/email + bad posAliases -> Save Profile & Load Sample CSV
+    // Route-level recovery: /onboarding with bad errors/warnings/chainId + bad posAliases -> Save Chain Profile & Load Sample CSV
     window.localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(nullAliasEl));
     window.localStorage.setItem(
       STORAGE_KEYS.ONBOARDING_STATE,
       JSON.stringify({
         ...badOnboardingErrors,
-        signedInEmail: 123,
+        chainId: '__proto__',
         dataQualityReport: {
           ...(badOnboardingErrors.dataQualityReport as Record<string, unknown>),
           warnings: 'bad-warnings',
@@ -436,9 +451,9 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
       }),
     );
     const onboardingRender = renderRoute('/onboarding');
-    expect(await screen.findByRole('heading', { name: /Sign-In & POS/i })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /Save Sign-In Profile/i }));
-    expect(await screen.findByText(/Profile saved for/i)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /POS & 90-Day CSV Onboarding/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Save Chain Profile/i }));
+    expect(await screen.findByText(/Chain profile saved for/i)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /Load 90-Day Sample CSV/i }));
     expect(await screen.findByText(/90 \/ 90 days/i)).toBeInTheDocument();
     onboardingRender.unmount();
@@ -578,7 +593,7 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
     expect(document.querySelector('main')?.textContent).not.toContain('NaN');
   });
 
-  it('T5-11: generates unique React keys in /settings for same-millisecond item, outlet, and member additions (LOW-R3-1)', async () => {
+  it('T5-11: generates unique React keys in /settings for same-millisecond item and outlet additions (LOW-R3-1)', async () => {
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const user = userEvent.setup();
@@ -586,7 +601,7 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
     try {
       renderRoute('/settings');
       expect(
-        await screen.findByRole('heading', { name: /Outlets, Menu Economics/i }),
+        await screen.findByRole('heading', { name: /Outlets & Menu Economics/i }),
       ).toBeInTheDocument();
 
       // Same-millisecond menu item additions
@@ -600,12 +615,6 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
       await user.click(addOutletBtn);
       await user.click(addOutletBtn);
 
-      // Same-millisecond team member additions
-      await user.click(screen.getByRole('tab', { name: /User Roles/i }));
-      const addMemberBtn = await screen.findByRole('button', { name: /Add Team Member/i });
-      await user.click(addMemberBtn);
-      await user.click(addMemberBtn);
-
       // Verify zero duplicate-key warnings from React
       const duplicateKeyErrors = errorSpy.mock.calls.filter((args) =>
         args.join(' ').toLowerCase().includes('same key'),
@@ -618,10 +627,8 @@ describe('Tier 5 Adversarial Edge Cases & White-Box Hardening', () => {
       const saved = readStorage(STORAGE_KEYS.SETTINGS, getDefaultSettingsState());
       const itemIds = saved.items.map((i) => i.itemId);
       const outletIds = saved.outlets.map((o) => o.outletId);
-      const userIds = saved.teamMembers.map((m) => m.userId);
       expect(new Set(itemIds).size).toBe(itemIds.length);
       expect(new Set(outletIds).size).toBe(outletIds.length);
-      expect(new Set(userIds).size).toBe(userIds.length);
     } finally {
       nowSpy.mockRestore();
       errorSpy.mockRestore();

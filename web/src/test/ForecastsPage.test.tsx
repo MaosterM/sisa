@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { setAuthSessionForTests } from '@/lib/auth';
 import { createSisaQueryClient } from '@/lib/queries';
 import { resetAllSisaStorage, writeStorage, STORAGE_KEYS } from '@/lib/storage';
 import { getDefaultTodayPrepState } from '@/data/fixtures';
@@ -25,6 +26,7 @@ function renderForecastsRoute() {
 describe('Route 6 — /forecasts Explorer & ForecastGrid', () => {
   beforeEach(() => {
     resetAllSisaStorage();
+    setAuthSessionForTests('hq_ops');
   });
 
   it('renders 168 hourly rows for 7d horizon, QuantileFanChart SVG, live Newsvendor card, and opaque sticky pinned grid without flushSync errors', async () => {

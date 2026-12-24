@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { setAuthSessionForTests } from '@/lib/auth';
 import { createSisaQueryClient } from '@/lib/queries';
 import { readStorage, resetAllSisaStorage, STORAGE_KEYS } from '@/lib/storage';
 import { createSisaRouter } from '@/router';
@@ -25,6 +26,7 @@ function renderWasteRoute() {
 describe('Route 7 — /waste 10-Second Entry, WasteBarChart & WasteGrid', () => {
   beforeEach(() => {
     resetAllSisaStorage();
+    setAuthSessionForTests('hq_ops');
   });
 
   it('displays weekly kg/MYR totals, renders WasteBarChart SVG without NaN, and logs a new waste entry cleanly', async () => {

@@ -253,7 +253,18 @@ function loadServiceWorker(options: {
     return responsePromise ? await responsePromise : undefined;
   }
 
-  return { caches, dispatchInstall, dispatchFetch };
+  async function dispatchMessage(data: unknown): Promise<void> {
+    const waiters: Promise<unknown>[] = [];
+    for (const cb of listeners.get('message') ?? []) {
+      cb({
+        data,
+        waitUntil: (p: Promise<unknown>) => waiters.push(p),
+      });
+    }
+    await Promise.all(waiters);
+  }
+
+  return { caches, dispatchInstall, dispatchFetch, dispatchMessage };
 }
 
 describe('Service Worker (public/sw.js) Vary: Origin & Offline Cache Matching', () => {
@@ -543,5 +554,22 @@ describe('Service Worker (public/sw.js) Vary: Origin & Offline Cache Matching', 
 
     expect(networkCalled).toBe(false);
     expect(caches.matchCalls).toHaveLength(0);
+  });
+
+  it('deletes sisa-shell-* caches on SISA_CLEAR_CACHES message without touching fonts', async () => {
+    const { caches, dispatchMessage } = loadServiceWorker({
+      fetchImpl: async () => new MockResponse('ok', { status: 200 }),
+    });
+
+    const shellCache = await caches.open('sisa-shell-abc123');
+    await shellCache.put('/today', new MockResponse('<html>today</html>'));
+    const fontCache = await caches.open('sisa-fonts-v1');
+    await fontCache.put('https://fonts.gstatic.com/s/test.woff2', new MockResponse('font'));
+
+    expect(await caches.keys()).toEqual(['sisa-shell-abc123', 'sisa-fonts-v1']);
+
+    await dispatchMessage({ type: 'SISA_CLEAR_CACHES' });
+
+    expect(await caches.keys()).toEqual(['sisa-fonts-v1']);
   });
 });

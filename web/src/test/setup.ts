@@ -1,9 +1,13 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
 import { afterEach, vi } from 'vitest';
+import { resetApiProbeCacheForTests } from '@/lib/api';
+import { resetAuthStateForTests } from '@/lib/auth';
 
 afterEach(() => {
   cleanup();
+  resetAuthStateForTests();
+  resetApiProbeCacheForTests();
 });
 
 class ResizeObserverMock implements ResizeObserver {
