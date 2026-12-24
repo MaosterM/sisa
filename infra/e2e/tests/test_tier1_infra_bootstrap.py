@@ -9,7 +9,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -124,7 +124,7 @@ def test_t1_f01_04_redis_connectivity_and_keyspace(
 ) -> None:
     """T1-F01-04: Verify Redis 7 PING, memory stats, and populated sisa:v1:* cache keys."""
     assert redis_client.ping() is True
-    mem_info = redis_client.info("memory")
+    mem_info = cast(dict[str, Any], redis_client.info("memory"))
     assert mem_info.get("used_memory", 0) > 0
 
     # Ensure Day-1 today cache is warm before inspecting Redis keyspace.
@@ -221,8 +221,12 @@ def test_t1_f02_02_fri_sat_vs_sat_sun_weekend_pattern(
 
     # Compute total P50 on Friday (weekday=4) vs Sunday (weekday=6) across the 7-day horizon.
     def _day_sum(points: list[Any], target_weekday: int) -> float:
-        return sum(
-            pt.p50 for pt in points if datetime.fromisoformat(pt.tsMyt).weekday() == target_weekday
+        return float(
+            sum(
+                pt.p50
+                for pt in points
+                if datetime.fromisoformat(pt.tsMyt).weekday() == target_weekday
+            )
         )
 
     kb_fri = _day_sum(kb_series.points, 4)
@@ -284,6 +288,7 @@ def test_t1_f02_03_ramadan_and_malaysian_holiday_feature_drivers(
 @pytest.mark.ml
 def test_t1_f02_04_strict_cutoff_ts_leakage_free_guarantee(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
     today_myt: str,
@@ -293,7 +298,8 @@ def test_t1_f02_04_strict_cutoff_ts_leakage_free_guarantee(
     lgbm = next(
         (v for v in models_data.versions if v.algorithm == "lgbm_quantile"), models_data.versions[0]
     )
-    bt_res = api_client.get_model_backtests(lgbm.modelVersionId)
+    # Backtests endpoint requires ds_admin role
+    bt_res = ds_client_a.get_model_backtests(lgbm.modelVersionId)
     assert bt_res.status_code == 200
     bt = ModelBacktestsResponseModel.model_validate(bt_res.json())
     assert all(0.01 <= f.lgbmWape <= 0.65 for f in bt.folds), "Unrealistic oracle WAPE detected"
@@ -600,6 +606,7 @@ def test_t1_f13_05_zero_api_or_ml_package_imports() -> None:
 @pytest.mark.smoke
 def test_t1_f14_01_full_5_slice_compose_end_to_end_smoke(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     public_client: SisaApiClient,
     ephemeral_chain_factory: Any,
     today_myt_date: Any,
@@ -634,9 +641,9 @@ def test_t1_f14_01_full_5_slice_compose_end_to_end_smoke(
     assert today_res.status_code == 200
     PrepTodayResponseModel.model_validate(today_res.json())
 
-    # Slice 3: Model Lab & backtests.
+    # Slice 3: Model Lab & backtests (ds_admin required for /backtests).
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
-    bt_res = api_client.get_model_backtests(models.championModelId)
+    bt_res = ds_client_a.get_model_backtests(models.championModelId)
     assert bt_res.status_code == 200
     ModelBacktestsResponseModel.model_validate(bt_res.json())
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Regex matching snake_case and mixed-case underscore keys (e.g., chain_id, user_ID, _id).
 _SNAKE_CASE_KEY_RE = re.compile(r"^[A-Za-z0-9]+(_+[A-Za-z0-9]*)+$|^_")
@@ -503,3 +503,97 @@ class PublicModelCardResponseModel(CamelCaseModel):
     versions: list[ModelVersionModel]
     folds: list[BacktestFoldResultModel]
     drift: list[DriftPointModel]
+
+
+# --- Phase 5 Security: Auth & Admin User Contracts ---
+
+CanonicalRole = Literal["hq_ops", "supervisor", "ds_admin"]
+
+
+class DemoAccountSummaryModel(CamelCaseModel):
+    """Non-production showcase login entry returned inside GET /v1/auth/config."""
+
+    email: str
+    role: CanonicalRole
+    chainId: str
+    label: str | None = None
+    userId: str | None = None
+    displayInitials: str | None = None
+    outletIds: list[str] | None = None
+
+
+class AuthConfigModel(CamelCaseModel):
+    """GET /v1/auth/config public auth & non-prod demo showcase configuration."""
+
+    demoLoginEnabled: bool
+    appEnv: str
+    demoAccounts: list[DemoAccountSummaryModel]
+
+
+class AuthUserSummaryModel(CamelCaseModel):
+    """PDPA-safe authenticated user summary (never contains fullName, email, or passwordHash)."""
+
+    userId: str
+    chainId: str
+    role: CanonicalRole
+    outletIds: list[str]
+    displayInitials: str
+
+
+class AuthTokenResponseModel(CamelCaseModel):
+    """POST /v1/auth/login and POST /v1/auth/refresh token response."""
+
+    accessToken: str
+    refreshToken: str
+    tokenType: Literal["Bearer"]
+    expiresIn: int = Field(gt=0)
+    csrfToken: str
+    user: AuthUserSummaryModel
+
+
+class AssignedOutletSummaryModel(CamelCaseModel):
+    """Outlet summary scoped to an authenticated user in GET /v1/auth/me."""
+
+    outletId: str
+    name: str
+    state: str
+
+
+class AuthMeResponseModel(CamelCaseModel):
+    """GET /v1/auth/me response with assignedOutlets (PDPA-safe: no fullName or email)."""
+
+    userId: str
+    chainId: str
+    role: CanonicalRole
+    outletIds: list[str]
+    displayInitials: str
+    assignedOutlets: list[AssignedOutletSummaryModel]
+
+
+class AdminUserModel(CamelCaseModel):
+    """ds_admin-only user record returned by /v1/users* (never includes passwordHash)."""
+
+    userId: str
+    chainId: str
+    email: str
+    fullName: str
+    displayInitials: str
+    role: CanonicalRole
+    outletIds: list[str]
+    isActive: bool
+    createdAt: str | None = None
+    updatedAt: str | None = None
+
+
+class UserListResponseModel(CamelCaseModel):
+    """GET /v1/users response supporting either JSON array or { items: [...] } wrapper."""
+
+    items: list[AdminUserModel]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_list_or_dict(cls, data: Any) -> Any:
+        # Normalize raw list responses while keeping extra="forbid" on dict payloads.
+        if isinstance(data, list):
+            return {"items": data}
+        return data

@@ -46,11 +46,20 @@ markers = [
     "waste: Waste log recording, summary rollups, outlets, and item economics",
     "public: Unauthenticated public showcase endpoints and healthz",
     "slow: Higher-volume or concurrency E2E tests",
+    "security: Phase 5 security, auth, webhook HMAC, RBAC, isolation, rate-limit, and PDPA E2E tests",
+    "auth: Phase 5 user authentication, JWT refresh rotation, logout, and CSRF tests",
+    "rbac: Phase 5 canonical role and supervisor outletIds scoping tests",
+    "ratelimit: Phase 5 Redis-backed ingestion rate-limit (429) tests",
+    "pdpa: Phase 5 PDPA staff name protection and ds_admin user management tests",
+    "prodguard: Phase 5 production secret guard and non-prod demo gate tests",
 ]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["conftest", "helpers"]

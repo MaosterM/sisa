@@ -118,6 +118,7 @@ def test_t1_f08_01_prep_today_schema_and_p95_latency(
 @pytest.mark.serving
 def test_t1_f08_02_patch_prep_task_checkoff_and_override(
     api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
@@ -131,7 +132,7 @@ def test_t1_f08_02_patch_prep_task_checkoff_and_override(
     ver_before = redis_client.get(f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}")
     idem_key = f"e2e_chk_{uuid.uuid4().hex[:8]}"
 
-    sup_client = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
+    sup_client = sup_client_a
     try:
         patch_res = sup_client.patch_prep_task(
             target.taskId,
@@ -235,6 +236,7 @@ def test_t1_f08_04_forecasts_grid_cursor_pagination(
 @pytest.mark.serving
 def test_t1_f08_05_redis_prep_state_hydration_after_cache_delete(
     api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
     today_myt: str,
@@ -244,7 +246,7 @@ def test_t1_f08_05_redis_prep_state_hydration_after_cache_delete(
         api_client.get_prep_today("out_bangsar_01", today_myt).json(),
     )
     target = today_data.tasks[0]
-    sup_client = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
+    sup_client = sup_client_a
     try:
         sup_client.patch_prep_task(
             target.taskId,
@@ -301,12 +303,16 @@ def test_t1_f09_01_models_list_bounded_and_finite_metrics(api_client: SisaApiCli
 
 @pytest.mark.tier1
 @pytest.mark.models
-def test_t1_f09_02_model_backtests_payload_structure(api_client: SisaApiClient) -> None:
+def test_t1_f09_02_model_backtests_payload_structure(
+    api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
+) -> None:
     """T1-F09-02: GET /v1/models/{id}/backtests returns 3-model folds, drift, and summary."""
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     lgbm = next(v for v in models.versions if v.algorithm == "lgbm_quantile")
 
-    res = api_client.get_model_backtests(lgbm.modelVersionId)
+    # Backtests endpoint requires ds_admin role
+    res = ds_client_a.get_model_backtests(lgbm.modelVersionId)
     assert res.status_code == 200, res.response.text
     bt = ModelBacktestsResponseModel.model_validate(res.json())
     assert bt.modelVersionId == lgbm.modelVersionId
@@ -319,12 +325,13 @@ def test_t1_f09_02_model_backtests_payload_structure(api_client: SisaApiClient) 
 @pytest.mark.models
 def test_t1_f09_03_promote_challenger_atomic_swap(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
     restore_champion_state: None,
 ) -> None:
     """T1-F09-03: Promoting a qualifying challenger atomically archives prior champion."""
-    ds_client = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds_client = ds_client_a
     cand_id, staged_id = _find_or_stage_qualifying_challenger(api_client, mongo_db)
     try:
         promo_res = ds_client.promote_model(cand_id, promoted_by="usr_ds_admin")
@@ -349,13 +356,14 @@ def test_t1_f09_03_promote_challenger_atomic_swap(
 @pytest.mark.models
 def test_t1_f09_04_promotion_updates_downstream_fc_ver_and_today(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
     today_myt: str,
     restore_champion_state: None,
 ) -> None:
     """T1-F09-04: Promoting a model updates modelVersionId on /v1/prep/today & /v1/forecasts."""
-    ds_client = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds_client = ds_client_a
     cand_id, staged_id = _find_or_stage_qualifying_challenger(api_client, mongo_db)
     try:
         promo_res = ds_client.promote_model(cand_id, promoted_by="usr_ds_admin")
@@ -380,13 +388,14 @@ def test_t1_f09_04_promotion_updates_downstream_fc_ver_and_today(
 @pytest.mark.models
 def test_t1_f09_05_repromote_active_champion_idempotency(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
     restore_champion_state: None,
 ) -> None:
     """T1-F09-05: Re-promoting the active champion handles cleanly without duplicate champion index error."""
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
-    ds_client = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds_client = ds_client_a
     res = ds_client.promote_model(models.championModelId, promoted_by="usr_ds_admin")
     assert res.status_code in (200, 409, 422)
     active_scope = models.versions[0].chainId

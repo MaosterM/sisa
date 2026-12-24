@@ -42,121 +42,154 @@ MYT = ZoneInfo("Asia/Kuala_Lumpur")
 @pytest.mark.tier4
 @pytest.mark.serving
 def test_t4_e2e_01_morning_kopitiam_supervisor_shift_bangsar_and_kota_bharu(
-    api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
+    ds_client_a: SisaApiClient,
+    client_factory: Any,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
     today_myt: str,
 ) -> None:
     """T4-E2E-01: Supervisor completes Bangsar morning prep, replays offline idempotency, switches to KB."""
-    sup = api_client.with_context(
-        chain_id=e2e_config.chain_id, role="supervisor", user_id="usr_sup_ali"
+    sup = sup_client_a
+    # Provision a dedicated Kota Bharu supervisor via ds_admin so usr_sup_ali remains scoped to Bangsar/SS2.
+    kb_email = f"kb_sup_{uuid.uuid4().hex[:8]}@kopikawan.my"
+    kb_pw = e2e_config.demo_password
+    kb_user_res = ds_client_a.create_user(
+        {
+            "email": kb_email,
+            "fullName": "KB Shift Supervisor",
+            "password": kb_pw,
+            "role": "supervisor",
+            "outletIds": ["out_kb_04"],
+        },
+    )
+    assert kb_user_res.status_code in (200, 201), kb_user_res.response.text
+    kb_user_id = kb_user_res.json()["userId"]
+    kb_sup = client_factory(
+        e2e_config.chain_id,
+        role="supervisor",
+        email=kb_email,
+        password=kb_pw,
     )
 
-    # 1. Warm & measure Bangsar /today load (< 300ms SLA).
-    sup.get_prep_today("out_bangsar_01", today_myt)
-    bg_call = sup.get_prep_today("out_bangsar_01", today_myt)
-    assert bg_call.status_code == 200
-    assert bg_call.elapsed_ms < 300.0
-    bg_prep = PrepTodayResponseModel.model_validate(bg_call.json())
-
-    pastry_task = next(t for t in bg_prep.tasks if t.station == "Pastry Counter")
-    kopi_task = next(t for t in bg_prep.tasks if t.station == "Kopi Bar")
-    nl_task = next((t for t in bg_prep.tasks if t.itemId == "itm_nasi_lemak"), bg_prep.tasks[-1])
-
-    kb_prep = PrepTodayResponseModel.model_validate(
-        sup.get_prep_today("out_kb_04", today_myt).json()
-    )
-    kb_task = kb_prep.tasks[0]
-
-    idem_nl = f"shift_nl_{uuid.uuid4().hex[:8]}"
     try:
-        # 2. Complete morning Pastry & Kopi tasks + override Nasi Lemak qty.
-        for tsk, qty in (
-            (pastry_task, pastry_task.recommendedPrepQty),
-            (kopi_task, kopi_task.recommendedPrepQty),
-        ):
-            r = sup.patch_prep_task(
-                tsk.taskId,
-                {
-                    "status": "completed",
-                    "actualPreppedQty": qty,
-                    "idempotencyKey": f"shift_{tsk.taskId}_{uuid.uuid4().hex[:6]}",
-                },
+        # 1. Warm & measure Bangsar /today load (< 300ms SLA).
+        sup.get_prep_today("out_bangsar_01", today_myt)
+        bg_call = sup.get_prep_today("out_bangsar_01", today_myt)
+        assert bg_call.status_code == 200
+        assert bg_call.elapsed_ms < 300.0
+        bg_prep = PrepTodayResponseModel.model_validate(bg_call.json())
+
+        pastry_task = next(t for t in bg_prep.tasks if t.station == "Pastry Counter")
+        kopi_task = next(t for t in bg_prep.tasks if t.station == "Kopi Bar")
+        nl_task = next(
+            (t for t in bg_prep.tasks if t.itemId == "itm_nasi_lemak"), bg_prep.tasks[-1]
+        )
+
+        kb_prep = PrepTodayResponseModel.model_validate(
+            kb_sup.get_prep_today("out_kb_04", today_myt).json()
+        )
+        kb_task = kb_prep.tasks[0]
+
+        idem_nl = f"shift_nl_{uuid.uuid4().hex[:8]}"
+        try:
+            # 2. Complete morning Pastry & Kopi tasks + override Nasi Lemak qty.
+            for tsk, qty in (
+                (pastry_task, pastry_task.recommendedPrepQty),
+                (kopi_task, kopi_task.recommendedPrepQty),
+            ):
+                r = sup.patch_prep_task(
+                    tsk.taskId,
+                    {
+                        "status": "completed",
+                        "actualPreppedQty": qty,
+                        "idempotencyKey": f"shift_{tsk.taskId}_{uuid.uuid4().hex[:6]}",
+                    },
+                    outlet_id="out_bangsar_01",
+                    business_date=today_myt,
+                )
+                assert r.status_code == 200
+
+            r_nl1 = sup.patch_prep_task(
+                nl_task.taskId,
+                {"status": "completed", "actualPreppedQty": 35, "idempotencyKey": idem_nl},
                 outlet_id="out_bangsar_01",
                 business_date=today_myt,
             )
-            assert r.status_code == 200
+            # Simulate offline tablet queue replay with identical idempotencyKey.
+            r_nl2 = sup.patch_prep_task(
+                nl_task.taskId,
+                {"status": "completed", "actualPreppedQty": 35, "idempotencyKey": idem_nl},
+                outlet_id="out_bangsar_01",
+                business_date=today_myt,
+            )
+            assert r_nl1.status_code == 200 and r_nl2.status_code == 200
+            assert PrepTaskModel.model_validate(r_nl2.json()).actualPreppedQty == 35
 
-        r_nl1 = sup.patch_prep_task(
-            nl_task.taskId,
-            {"status": "completed", "actualPreppedQty": 35, "idempotencyKey": idem_nl},
-            outlet_id="out_bangsar_01",
-            business_date=today_myt,
-        )
-        # Simulate offline tablet queue replay with identical idempotencyKey.
-        r_nl2 = sup.patch_prep_task(
-            nl_task.taskId,
-            {"status": "completed", "actualPreppedQty": 35, "idempotencyKey": idem_nl},
-            outlet_id="out_bangsar_01",
-            business_date=today_myt,
-        )
-        assert r_nl1.status_code == 200 and r_nl2.status_code == 200
-        assert PrepTaskModel.model_validate(r_nl2.json()).actualPreppedQty == 35
+            # 3. Switch to Kota Bharu Kelantan (FRI_SAT) and confirm independent prep_state.
+            r_kb = kb_sup.patch_prep_task(
+                kb_task.taskId,
+                {
+                    "status": "completed",
+                    "actualPreppedQty": 20,
+                    "idempotencyKey": f"shift_kb_{uuid.uuid4().hex[:6]}",
+                },
+                outlet_id="out_kb_04",
+                business_date=today_myt,
+            )
+            assert r_kb.status_code == 200
 
-        # 3. Switch to Kota Bharu Kelantan (FRI_SAT) and confirm independent prep_state.
-        r_kb = sup.patch_prep_task(
-            kb_task.taskId,
-            {
-                "status": "completed",
-                "actualPreppedQty": 20,
-                "idempotencyKey": f"shift_kb_{uuid.uuid4().hex[:6]}",
-            },
-            outlet_id="out_kb_04",
-            business_date=today_myt,
-        )
-        assert r_kb.status_code == 200
-
-        bg_after = PrepTodayResponseModel.model_validate(
-            sup.get_prep_today("out_bangsar_01", today_myt).json()
-        )
-        kb_after = PrepTodayResponseModel.model_validate(
-            sup.get_prep_today("out_kb_04", today_myt).json()
-        )
-        assert next(t for t in bg_after.tasks if t.taskId == nl_task.taskId).actualPreppedQty == 35
-        assert next(t for t in kb_after.tasks if t.taskId == kb_task.taskId).actualPreppedQty == 20
+            bg_after = PrepTodayResponseModel.model_validate(
+                sup.get_prep_today("out_bangsar_01", today_myt).json()
+            )
+            kb_after = PrepTodayResponseModel.model_validate(
+                kb_sup.get_prep_today("out_kb_04", today_myt).json()
+            )
+            assert (
+                next(t for t in bg_after.tasks if t.taskId == nl_task.taskId).actualPreppedQty == 35
+            )
+            assert (
+                next(t for t in kb_after.tasks if t.taskId == kb_task.taskId).actualPreppedQty == 20
+            )
+        finally:
+            for oid, tsk, actor in (
+                ("out_bangsar_01", pastry_task, sup),
+                ("out_bangsar_01", kopi_task, sup),
+                ("out_bangsar_01", nl_task, sup),
+                ("out_kb_04", kb_task, kb_sup),
+            ):
+                # Remove ephemeral prep_tasks/prep_state directly when baseline had no actualPreppedQty.
+                if tsk.status == "pending" and tsk.actualPreppedQty is None:
+                    mongo_db["prep_tasks"].delete_many(
+                        {
+                            "chain_id": e2e_config.chain_id,
+                            "outlet_id": oid,
+                            "business_date": today_myt,
+                            "task_id": tsk.taskId,
+                        },
+                    )
+                    redis_client.hdel(
+                        f"sisa:v1:prep_state:{e2e_config.chain_id}:{oid}:{today_myt}",
+                        tsk.taskId,
+                    )
+                else:
+                    actor.patch_prep_task(
+                        tsk.taskId,
+                        {
+                            "status": tsk.status,
+                            "actualPreppedQty": tsk.actualPreppedQty,
+                            "idempotencyKey": f"rst_{uuid.uuid4().hex[:8]}",
+                        },
+                        outlet_id=oid,
+                        business_date=today_myt,
+                    )
     finally:
-        for oid, tsk in (
-            ("out_bangsar_01", pastry_task),
-            ("out_bangsar_01", kopi_task),
-            ("out_bangsar_01", nl_task),
-            ("out_kb_04", kb_task),
-        ):
-            # Remove ephemeral prep_tasks/prep_state directly when baseline had no actualPreppedQty.
-            if tsk.status == "pending" and tsk.actualPreppedQty is None:
-                mongo_db["prep_tasks"].delete_many(
-                    {
-                        "chain_id": e2e_config.chain_id,
-                        "outlet_id": oid,
-                        "business_date": today_myt,
-                        "task_id": tsk.taskId,
-                    },
-                )
-                redis_client.hdel(
-                    f"sisa:v1:prep_state:{e2e_config.chain_id}:{oid}:{today_myt}",
-                    tsk.taskId,
-                )
-            else:
-                sup.patch_prep_task(
-                    tsk.taskId,
-                    {
-                        "status": tsk.status,
-                        "actualPreppedQty": tsk.actualPreppedQty,
-                        "idempotencyKey": f"rst_{uuid.uuid4().hex[:8]}",
-                    },
-                    outlet_id=oid,
-                    business_date=today_myt,
-                )
+        kb_sup.close()
+        mongo_db["refresh_tokens"].delete_many(
+            {"chain_id": e2e_config.chain_id, "user_id": kb_user_id}
+        )
+        mongo_db["users"].delete_many({"chain_id": e2e_config.chain_id, "user_id": kb_user_id})
 
 
 @pytest.mark.tier4
@@ -164,6 +197,7 @@ def test_t4_e2e_01_morning_kopitiam_supervisor_shift_bangsar_and_kota_bharu(
 @pytest.mark.waste
 def test_t4_e2e_02_ramadan_buka_puasa_surge_and_economics_recalibration(
     api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
@@ -196,8 +230,8 @@ def test_t4_e2e_02_ramadan_buka_puasa_surge_and_economics_recalibration(
     )
 
     # 2. Checkoff morning Nasi Lemak task before HQ Ops edits item economics.
-    sup = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
-    hq = api_client.with_context(chain_id=e2e_config.chain_id, role="hq_ops")
+    sup = sup_client_a
+    hq = api_client
     prep0 = PrepTodayResponseModel.model_validate(
         sup.get_prep_today("out_bangsar_01", today_myt).json()
     )
@@ -435,6 +469,7 @@ def test_t4_e2e_03_hq_ops_onboard_24h_mamak_csv_overlap_and_webhook_void(
 @pytest.mark.public
 def test_t4_e2e_04_ds_admin_backtest_audit_gate_guard_and_mlflow_promotion(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     public_client: SisaApiClient,
     mlflow_client: httpx.Client,
     mongo_db: Database[dict[str, Any]],
@@ -444,7 +479,7 @@ def test_t4_e2e_04_ds_admin_backtest_audit_gate_guard_and_mlflow_promotion(
     restore_champion_state: None,
 ) -> None:
     """T4-E2E-04: DS Admin audits 3-stage backtests & MLflow, confirms gate guard (422), and promotes."""
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     models = ModelListResponseModel.model_validate(ds.get_models().json())
     assert {"seasonal_naive", "ets", "lgbm_quantile"}.issubset(
         {v.algorithm for v in models.versions}
@@ -504,9 +539,10 @@ def test_t4_e2e_04_ds_admin_backtest_audit_gate_guard_and_mlflow_promotion(
         promo_res = ds.promote_model(cand_id, promoted_by="usr_ds_admin")
         assert promo_res.status_code == 200
         assert ModelListResponseModel.model_validate(promo_res.json()).championModelId == cand_id
+        # GET /v1/prep/today requires hq_ops or supervisor role
         assert (
             PrepTodayResponseModel.model_validate(
-                ds.get_prep_today("out_bangsar_01", today_myt).json()
+                api_client.get_prep_today("out_bangsar_01", today_myt).json()
             ).modelVersionId
             == cand_id
         )
@@ -553,14 +589,14 @@ def test_t4_e2e_04_ds_admin_backtest_audit_gate_guard_and_mlflow_promotion(
 @pytest.mark.waste
 @pytest.mark.tenancy
 def test_t4_e2e_05_closing_waste_audit_summary_rollup_and_isolation(
-    api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     api_client_b: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
 ) -> None:
     """T4-E2E-05: Log 3 closing waste events + replay dedup, verify summary deltas, prove zero Chain B leak."""
-    sup = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
+    sup = sup_client_a
     sum0 = WasteSummaryResponseModel.model_validate(
         sup.get_waste_summary(outlet_id="out_bangsar_01", days=7).json(),
     )

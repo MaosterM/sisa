@@ -9,15 +9,28 @@ from helpers.csv_factory import (
     build_reordered_alias_csv,
     build_zero_sales_csv,
 )
-from helpers.http_client import ApiCallResult, SisaApiClient
+from helpers.http_client import (
+    ApiCallResult,
+    SisaApiClient,
+    decode_jwt_claims_unverified,
+    sign_webhook_body,
+)
 from helpers.newsvendor_oracle import (
     NewsvendorMetrics,
     compute_newsvendor_metrics,
     interpolate_newsvendor_qty,
 )
 from helpers.schemas import (
+    AdminUserModel,
+    AssignedOutletSummaryModel,
+    AuthConfigModel,
+    AuthMeResponseModel,
+    AuthTokenResponseModel,
+    AuthUserSummaryModel,
     BacktestFoldResultModel,
+    CanonicalRole,
     DataQualityReportModel,
+    DemoAccountSummaryModel,
     DriftPointModel,
     ErrorEnvelopeModel,
     ForecastGridResponseModel,
@@ -33,6 +46,7 @@ from helpers.schemas import (
     PrepTaskModel,
     PrepTodayResponseModel,
     PublicModelCardResponseModel,
+    UserListResponseModel,
     WasteLogEntryModel,
     WasteLogPageModel,
     WasteSummaryResponseModel,
@@ -40,9 +54,17 @@ from helpers.schemas import (
 )
 
 __all__ = [
+    "AdminUserModel",
     "ApiCallResult",
+    "AssignedOutletSummaryModel",
+    "AuthConfigModel",
+    "AuthMeResponseModel",
+    "AuthTokenResponseModel",
+    "AuthUserSummaryModel",
     "BacktestFoldResultModel",
+    "CanonicalRole",
     "DataQualityReportModel",
+    "DemoAccountSummaryModel",
     "DriftPointModel",
     "ErrorEnvelopeModel",
     "ForecastGridResponseModel",
@@ -60,6 +82,7 @@ __all__ = [
     "PrepTodayResponseModel",
     "PublicModelCardResponseModel",
     "SisaApiClient",
+    "UserListResponseModel",
     "WasteLogEntryModel",
     "WasteLogPageModel",
     "WasteSummaryResponseModel",
@@ -72,5 +95,7 @@ __all__ = [
     "build_reordered_alias_csv",
     "build_zero_sales_csv",
     "compute_newsvendor_metrics",
+    "decode_jwt_claims_unverified",
     "interpolate_newsvendor_qty",
+    "sign_webhook_body",
 ]

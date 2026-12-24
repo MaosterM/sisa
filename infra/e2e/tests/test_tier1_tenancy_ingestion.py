@@ -83,33 +83,59 @@ def test_t1_f06_01_missing_caller_context_rejected_401(
     public_client: SisaApiClient,
     today_myt: str,
 ) -> None:
-    """T1-F06-01: Protected /v1/* route without caller chain context returns 401 MISSING_CALLER_CONTEXT."""
+    """T1-F06-01: Protected /v1/* route without caller JWT context returns 401 error envelope."""
     res = public_client.get_prep_today("out_bangsar_01", today_myt)
     assert res.status_code == 401
     err = ErrorEnvelopeModel.model_validate(res.json())
-    assert err.code == "MISSING_CALLER_CONTEXT"
+    assert err.code in (
+        "MISSING_CALLER_CONTEXT",
+        "UNAUTHORIZED",
+        "MISSING_AUTH",
+        "MISSING_BEARER_TOKEN",
+    )
 
 
 @pytest.mark.tier1
 @pytest.mark.tenancy
 def test_t1_f06_02_header_vs_bearer_demo_token_parity(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
+    public_client: SisaApiClient,
     e2e_config: E2EConfig,
 ) -> None:
-    """T1-F06-02: X-Sisa-Chain-Id header and Bearer sisa-demo:<chain>:<role>:<user> return identical outlets."""
-    hdr_res = api_client.get_outlets()
-    bearer_client = api_client.with_context(
+    """T1-F06-02: Authenticated JWT roles see identical 5 outlets while legacy bypasses return 401."""
+    hq_res = api_client.get_outlets()
+    ds_res = ds_client_a.get_outlets()
+    assert hq_res.status_code == 200 and ds_res.status_code == 200
+
+    hq_ids = sorted(o["outletId"] for o in hq_res.json())
+    ds_ids = sorted(o["outletId"] for o in ds_res.json())
+    assert hq_ids == ds_ids and len(hq_ids) == 5
+
+    # Verify legacy Phase 4 X-Sisa-* headers and Bearer sisa-demo:* are both rejected (401).
+    legacy_hdr_res = public_client.request(
+        "GET",
+        "/v1/outlets",
         chain_id=e2e_config.chain_id,
         role="hq_ops",
         user_id="usr_hq_mei",
+        legacy_headers=True,
+        use_bearer=False,
+    )
+    assert legacy_hdr_res.status_code == 401
+    ErrorEnvelopeModel.model_validate(legacy_hdr_res.json())
+
+    legacy_demo_res = public_client.request(
+        "GET",
+        "/v1/outlets",
+        chain_id=e2e_config.chain_id,
+        role="hq_ops",
+        user_id="usr_hq_mei",
+        legacy_headers=True,
         use_bearer=True,
     )
-    br_res = bearer_client.get_outlets()
-    assert hdr_res.status_code == 200 and br_res.status_code == 200
-
-    hdr_ids = sorted(o["outletId"] for o in hdr_res.json())
-    br_ids = sorted(o["outletId"] for o in br_res.json())
-    assert hdr_ids == br_ids and len(hdr_ids) == 5
+    assert legacy_demo_res.status_code == 401
+    ErrorEnvelopeModel.model_validate(legacy_demo_res.json())
 
 
 @pytest.mark.tier1

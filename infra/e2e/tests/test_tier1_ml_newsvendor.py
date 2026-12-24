@@ -68,12 +68,16 @@ def test_t1_f04_02_quantile_monotonicity_and_non_negativity(
 
 @pytest.mark.tier1
 @pytest.mark.ml
-def test_t1_f04_03_rolling_origin_backtest_metrics(api_client: SisaApiClient) -> None:
+def test_t1_f04_03_rolling_origin_backtest_metrics(
+    api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
+) -> None:
     """T1-F04-03: 4-8 rolling-origin folds with finite 3-model metrics and aligned drift points."""
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     lgbm = next(v for v in models.versions if v.algorithm == "lgbm_quantile")
 
-    bt_res = api_client.get_model_backtests(lgbm.modelVersionId)
+    # Backtests endpoint requires ds_admin role
+    bt_res = ds_client_a.get_model_backtests(lgbm.modelVersionId)
     assert bt_res.status_code == 200, bt_res.response.text
     bt_json = bt_res.json()
     assert_no_snake_case_keys(bt_json)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -33,12 +33,13 @@ from helpers.schemas import (
 MYT = ZoneInfo("Asia/Kuala_Lumpur")
 
 
+# --- Tenant-Scoped Challenger Staging Helper ---
 def _stage_qualifying_challenger(
-    api_client: SisaApiClient,
+    ds_client: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
 ) -> tuple[str, str | None]:
-    """Find an existing qualifying challenger or stage a temporary qualifying candidate."""
-    models = ModelListResponseModel.model_validate(api_client.get_models().json())
+    """Find an existing qualifying challenger or stage a tenant-scoped candidate."""
+    models = ModelListResponseModel.model_validate(ds_client.get_models().json())
     champ = next(v for v in models.versions if v.modelVersionId == models.championModelId)
     for cand in models.versions:
         if cand.modelVersionId == champ.modelVersionId:
@@ -51,12 +52,30 @@ def _stage_qualifying_challenger(
         ):
             return cand.modelVersionId, None
 
+    # Clone __global__ docs into ds_client.chain_id first so staged challenger never enters __global__
+    if champ.chainId == "__global__" or (
+        mongo_db["model_versions"].count_documents({"chain_id": ds_client.chain_id}) == 0
+    ):
+        global_docs = list(mongo_db["model_versions"].find({"chain_id": "__global__"}))
+        if global_docs:
+            clone_docs = [
+                {
+                    **{k: v for k, v in gdoc.items() if k != "_id"},
+                    "chain_id": ds_client.chain_id,  # Scope cloned baseline models to tenant chain
+                }
+                for gdoc in global_docs
+            ]
+            mongo_db["model_versions"].insert_many(clone_docs, ordered=False)
+
     staged_id = f"lgbm_t3_cand_{uuid.uuid4().hex[:8]}"
-    orig = mongo_db["model_versions"].find_one({"model_version_id": champ.modelVersionId})
+    orig = mongo_db["model_versions"].find_one(
+        {"chain_id": ds_client.chain_id, "model_version_id": champ.modelVersionId},
+    )
     assert orig is not None
     doc = {k: v for k, v in orig.items() if k != "_id"}
     doc.update(
         {
+            "chain_id": ds_client.chain_id,  # Scope staged candidate strictly to caller's chain
             "model_version_id": staged_id,
             "name": f"Tier3 Challenger {staged_id[-4:]}",
             "algorithm": "lgbm_quantile",
@@ -189,6 +208,7 @@ def test_t3_e2e_01_csv_ingest_to_sales_ts_and_forecasts_prep(
 @pytest.mark.serving
 def test_t3_e2e_02_item_economics_newsvendor_reprojection_preserves_checkoffs(
     api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
     restore_item_state: Any,
@@ -196,7 +216,7 @@ def test_t3_e2e_02_item_economics_newsvendor_reprojection_preserves_checkoffs(
 ) -> None:
     """T3-E2E-02: PATCH /v1/items updates CR, bumps settings_ver & fc_ver, and keeps checkoffs intact."""
     restore_item_state("itm_curry_puff")
-    sup = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
+    sup = sup_client_a
 
     prep_before = PrepTodayResponseModel.model_validate(
         api_client.get_prep_today("out_bangsar_01", today_myt).json(),
@@ -217,7 +237,9 @@ def test_t3_e2e_02_item_economics_newsvendor_reprojection_preserves_checkoffs(
             business_date=today_myt,
         )
 
-        s_ver_before = int(redis_client.get(f"sisa:v1:settings_ver:{e2e_config.chain_id}") or 0)
+        s_ver_before = int(
+            cast(str | None, redis_client.get(f"sisa:v1:settings_ver:{e2e_config.chain_id}")) or 0
+        )
         fc_ver_before = redis_client.get(f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}")
 
         patch_res = api_client.patch_item(
@@ -226,7 +248,9 @@ def test_t3_e2e_02_item_economics_newsvendor_reprojection_preserves_checkoffs(
         )
         assert patch_res.status_code == 200, patch_res.response.text
 
-        s_ver_after = int(redis_client.get(f"sisa:v1:settings_ver:{e2e_config.chain_id}") or 0)
+        s_ver_after = int(
+            cast(str | None, redis_client.get(f"sisa:v1:settings_ver:{e2e_config.chain_id}")) or 0
+        )
         fc_ver_after = redis_client.get(f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}")
         assert s_ver_after > s_ver_before
         assert fc_ver_after != fc_ver_before
@@ -266,6 +290,7 @@ def test_t3_e2e_02_item_economics_newsvendor_reprojection_preserves_checkoffs(
 @pytest.mark.public
 def test_t3_e2e_03_model_promotion_propagates_to_today_forecasts_and_public_card(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     public_client: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
@@ -274,8 +299,9 @@ def test_t3_e2e_03_model_promotion_propagates_to_today_forecasts_and_public_card
     restore_champion_state: None,
 ) -> None:
     """T3-E2E-03: Model promotion updates fc_ver, /prep/today, /forecasts, and /public/* consistently."""
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
-    cand_id, staged_id = _stage_qualifying_challenger(api_client, mongo_db)
+    ds = ds_client_a
+    # Stage candidate strictly under ds_client_a's tenant chain
+    cand_id, staged_id = _stage_qualifying_challenger(ds, mongo_db)
     ver_before = redis_client.get(f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}")
     try:
         promo = ds.promote_model(cand_id, promoted_by="usr_ds_admin")
@@ -318,21 +344,23 @@ def test_t3_e2e_03_model_promotion_propagates_to_today_forecasts_and_public_card
                 break
             time.sleep(0.2)
         if staged_id:
-            mongo_db["model_versions"].delete_many({"model_version_id": staged_id})
+            mongo_db["model_versions"].delete_many(
+                {"chain_id": ds.chain_id, "model_version_id": staged_id}
+            )
 
 
 @pytest.mark.tier3
 @pytest.mark.serving
 @pytest.mark.waste
 def test_t3_e2e_04_prep_checkoff_and_waste_log_summary_invalidation(
-    api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
     today_myt: str,
 ) -> None:
     """T3-E2E-04: Prep checkoff + waste log invalidates summary cache and updates kg/MYR totals."""
-    sup = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
+    sup = sup_client_a
     prep = PrepTodayResponseModel.model_validate(
         sup.get_prep_today("out_bangsar_01", today_myt).json(),
     )
@@ -623,7 +651,7 @@ def test_t3_e2e_07_pos_webhook_voids_on_cutoff_4_outlet_and_sales_ts(
 @pytest.mark.serving
 @pytest.mark.waste
 def test_t3_e2e_08_fallback_tier1_with_prep_checkoffs_and_waste_logs(
-    api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
@@ -631,7 +659,7 @@ def test_t3_e2e_08_fallback_tier1_with_prep_checkoffs_and_waste_logs(
 ) -> None:
     """T3-E2E-08: Under FALLBACK_PRIOR_HORIZON (T+2d), supervisor checkoffs & waste logs succeed."""
     target_date = (today_myt_date + timedelta(days=2)).isoformat()
-    sup = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
+    sup = sup_client_a
 
     prep = PrepTodayResponseModel.model_validate(
         sup.get_prep_today("out_bangsar_01", target_date).json(),

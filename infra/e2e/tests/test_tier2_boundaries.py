@@ -155,12 +155,13 @@ def test_t2_f01_03_large_csv_payload_boundary(
 @pytest.mark.infra
 @pytest.mark.slow
 def test_t2_f01_04_concurrent_prep_today_stampede_20_threads(
-    api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
     today_myt: str,
 ) -> None:
     """T2-F01-04: 20 concurrent cold-cache GET /v1/prep/today requests all succeed identically."""
+    sup_token = sup_client_a.ensure_authenticated()
     ver = redis_client.get(f"sisa:v1:fc_ver:{e2e_config.chain_id}:{today_myt}")
     if ver:
         redis_client.delete(
@@ -168,11 +169,7 @@ def test_t2_f01_04_concurrent_prep_today_stampede_20_threads(
         )
 
     def _fetch() -> tuple[int, str, int]:
-        with SisaApiClient(
-            e2e_config.api_url,
-            chain_id=e2e_config.chain_id,
-            role="supervisor",
-        ) as cli:
+        with SisaApiClient(e2e_config.api_url, access_token=sup_token) as cli:
             r = cli.get_prep_today("out_bangsar_01", today_myt)
             body = r.json() if r.status_code == 200 else {}
             return r.status_code, body.get("modelVersionId", ""), len(body.get("tasks", []))
@@ -501,6 +498,7 @@ def test_t2_f03_05_seeded_catalog_counts_and_sku_uniqueness(
 @pytest.mark.models
 def test_t2_f04_01_promotion_gate_fail_wape_regression(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
 ) -> None:
@@ -530,7 +528,7 @@ def test_t2_f04_01_promotion_gate_fail_wape_regression(
         },
     )
     mongo_db["model_versions"].insert_one(bad_doc)
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     try:
         res = ds.promote_model(bad_id, promoted_by="usr_ds_admin")
         assert res.status_code == 422, res.response.text
@@ -543,6 +541,7 @@ def test_t2_f04_01_promotion_gate_fail_wape_regression(
 @pytest.mark.models
 def test_t2_f04_02_promotion_gate_fail_insufficient_pinball_gain(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
 ) -> None:
@@ -572,7 +571,7 @@ def test_t2_f04_02_promotion_gate_fail_insufficient_pinball_gain(
         },
     )
     mongo_db["model_versions"].insert_one(bad_doc)
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     try:
         res = ds.promote_model(bad_id, promoted_by="usr_ds_admin")
         assert res.status_code == 422, res.response.text
@@ -586,6 +585,7 @@ def test_t2_f04_02_promotion_gate_fail_insufficient_pinball_gain(
 @pytest.mark.models
 def test_t2_f04_03_promotion_gate_fail_bias_and_coverage_bounds(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
 ) -> None:
@@ -615,7 +615,7 @@ def test_t2_f04_03_promotion_gate_fail_bias_and_coverage_bounds(
         },
     )
     mongo_db["model_versions"].insert_one(bad_doc)
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     try:
         res = ds.promote_model(bad_id, promoted_by="usr_ds_admin")
         assert res.status_code == 422, res.response.text
@@ -628,11 +628,10 @@ def test_t2_f04_03_promotion_gate_fail_bias_and_coverage_bounds(
 @pytest.mark.tier2
 @pytest.mark.models
 def test_t2_f04_04_unknown_model_version_id_returns_404(
-    api_client: SisaApiClient,
-    e2e_config: E2EConfig,
+    ds_client_a: SisaApiClient,
 ) -> None:
     """T2-F04-04: Unknown modelVersionId returns 404 with structured error envelope."""
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     bt = ds.get_model_backtests("nonexistent_model_999")
     assert bt.status_code == 404
     ErrorEnvelopeModel.model_validate(bt.json())
@@ -800,11 +799,12 @@ def test_t2_f06_01_malformed_bearer_token_rejected_401(public_client: SisaApiCli
 @pytest.mark.tier2
 @pytest.mark.tenancy
 def test_t2_f06_02_conflicting_header_and_bearer_no_cross_chain_leak(
+    api_client: SisaApiClient,
     public_client: SisaApiClient,
     e2e_config: E2EConfig,
 ) -> None:
     """T2-F06-02: Conflicting X-Sisa-Chain-Id and Bearer token never leaks another chain's outlets."""
-    res = public_client.request(
+    legacy_res = public_client.request(
         "GET",
         "/v1/outlets",
         include_auth=False,
@@ -813,22 +813,35 @@ def test_t2_f06_02_conflicting_header_and_bearer_no_cross_chain_leak(
             "Authorization": f"Bearer sisa-demo:{e2e_config.chain_id}:hq_ops:usr_test",
         },
     )
-    assert res.status_code in (200, 400, 401)
-    if res.status_code == 200:
-        chain_ids = {o["chainId"] for o in res.json()}
-        assert len(chain_ids) <= 1
+    assert legacy_res.status_code == 401
+
+    # Also verify a real Chain A JWT ignores spoofed X-Sisa-Chain-Id: chn_mamak_maju.
+    jwt_res = api_client.request(
+        "GET",
+        "/v1/outlets",
+        extra_headers={"X-Sisa-Chain-Id": e2e_config.chain_b_id},
+    )
+    assert jwt_res.status_code == 200
+    chain_ids = {o["chainId"] for o in jwt_res.json()}
+    assert chain_ids == {e2e_config.chain_id}
 
 
 @pytest.mark.tier2
 @pytest.mark.tenancy
 def test_t2_f06_03_unknown_chain_id_returns_empty_not_default_seed(
     api_client: SisaApiClient,
+    mongo_db: Database[dict[str, Any]],
+    redis_client: redis.Redis,
 ) -> None:
     """T2-F06-03: Unknown chain_id returns empty [] / items: [] and never falls back to chn_kopi_kawan."""
-    ghost = api_client.with_context(chain_id="chn_nonexistent_999", role="hq_ops")
-    assert ghost.get_outlets().json() == []
-    assert ghost.get_items(limit=50).json()["items"] == []
-    assert ghost.get_waste_logs(limit=50).json()["items"] == []
+    unknown_chain = "chn_nonexistent_999"
+    try:
+        ghost = api_client.with_context(chain_id=unknown_chain, role="hq_ops")
+        assert ghost.get_outlets().json() == []
+        assert ghost.get_items(limit=50).json()["items"] == []
+        assert ghost.get_waste_logs(limit=50).json()["items"] == []
+    finally:
+        purge_chain_state(mongo_db, redis_client, unknown_chain)
 
 
 @pytest.mark.tier2
@@ -836,6 +849,7 @@ def test_t2_f06_03_unknown_chain_id_returns_empty_not_default_seed(
 def test_t2_f06_04_cross_chain_patch_write_protection(
     api_client: SisaApiClient,
     api_client_b: SisaApiClient,
+    sup_client_b: SisaApiClient,
     today_myt: str,
 ) -> None:
     """T2-F06-04: Chain B PATCH on Chain A's item or prep task returns 404 without mutating Chain A."""
@@ -847,7 +861,8 @@ def test_t2_f06_04_cross_chain_patch_write_protection(
     b_item_res = api_client_b.patch_item("itm_curry_puff", {"sellingPriceMyr": 99.99})
     assert b_item_res.status_code == 404
 
-    b_task_res = api_client_b.patch_prep_task(
+    # Use Chain B supervisor (PATCH /v1/prep/tasks/{id} requires supervisor) to verify 404-before-403
+    b_task_res = sup_client_b.patch_prep_task(
         "tsk_out_bangsar_01_itm_curry_puff_08",
         {"status": "completed", "actualPreppedQty": 99},
         outlet_id="out_bangsar_01",
@@ -1212,6 +1227,7 @@ def test_t2_f08_04_fallback_tier2_shifted_day_on_ephemeral_chain(
 @pytest.mark.serving
 def test_t2_f08_05_patch_prep_task_negative_qty_and_idempotency(
     api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
     today_myt: str,
@@ -1221,7 +1237,7 @@ def test_t2_f08_05_patch_prep_task_negative_qty_and_idempotency(
         api_client.get_prep_today("out_bangsar_01", today_myt).json(),
     )
     target = prep.tasks[0]
-    sup = api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor")
+    sup = sup_client_a
 
     bad = sup.patch_prep_task(
         target.taskId,
@@ -1277,11 +1293,13 @@ def test_t2_f08_05_patch_prep_task_negative_qty_and_idempotency(
 @pytest.mark.models
 def test_t2_f09_01_concurrent_promotion_race_single_champion(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
     restore_champion_state: None,
 ) -> None:
     """T2-F09-01: Two simultaneous promote calls produce zero 500s and preserve 1 champion."""
+    ds_token = ds_client_a.ensure_authenticated()
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
     champ = next(v for v in models.versions if v.modelVersionId == models.championModelId)
     tmpl = next((v for v in models.versions if v.algorithm == "lgbm_quantile"), champ)
@@ -1310,9 +1328,7 @@ def test_t2_f09_01_concurrent_promotion_race_single_champion(
     mongo_db["model_versions"].insert_one(doc)
 
     def _promote() -> int:
-        with SisaApiClient(
-            e2e_config.api_url, chain_id=e2e_config.chain_id, role="ds_admin"
-        ) as cli:
+        with SisaApiClient(e2e_config.api_url, access_token=ds_token) as cli:
             return cli.promote_model(cand_id, promoted_by="usr_ds_race").status_code
 
     try:
@@ -1333,8 +1349,8 @@ def test_t2_f09_01_concurrent_promotion_race_single_champion(
 @pytest.mark.models
 def test_t2_f09_02_prior_champion_transitions_to_archived(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
-    e2e_config: E2EConfig,
     restore_champion_state: None,
 ) -> None:
     """T2-F09-02: Promoting a challenger moves prior champion status to 'archived' (not deleted)."""
@@ -1366,7 +1382,7 @@ def test_t2_f09_02_prior_champion_transitions_to_archived(
         },
     )
     mongo_db["model_versions"].insert_one(doc)
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     try:
         res = ds.promote_model(cand_id, promoted_by="usr_ds_admin")
         assert res.status_code == 200
@@ -1381,23 +1397,27 @@ def test_t2_f09_02_prior_champion_transitions_to_archived(
 @pytest.mark.models
 def test_t2_f09_03_promote_empty_body_handled_cleanly(
     api_client: SisaApiClient,
-    e2e_config: E2EConfig,
+    ds_client_a: SisaApiClient,
     restore_champion_state: None,
 ) -> None:
     """T2-F09-03: Empty JSON body {} on promote defaults or returns 4xx cleanly without 500."""
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     res = ds.promote_model(models.championModelId, body={})
     assert res.status_code in (200, 409, 422)
 
 
 @pytest.mark.tier2
 @pytest.mark.models
-def test_t2_f09_04_backtest_folds_sorted_ascending(api_client: SisaApiClient) -> None:
+def test_t2_f09_04_backtest_folds_sorted_ascending(
+    api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
+) -> None:
     """T2-F09-04: Backtest folds are strictly sorted ascending by fold index and foldOriginDate."""
     models = ModelListResponseModel.model_validate(api_client.get_models().json())
+    # Backtests endpoint requires ds_admin role
     bt = ModelBacktestsResponseModel.model_validate(
-        api_client.get_model_backtests(models.championModelId).json(),
+        ds_client_a.get_model_backtests(models.championModelId).json(),
     )
     fold_nums = [f.fold for f in bt.folds]
     fold_dates = [f.foldOriginDate for f in bt.folds]
@@ -1409,6 +1429,7 @@ def test_t2_f09_04_backtest_folds_sorted_ascending(api_client: SisaApiClient) ->
 @pytest.mark.models
 def test_t2_f09_05_promotion_bumps_redis_fc_ver(
     api_client: SisaApiClient,
+    ds_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     redis_client: redis.Redis,
     e2e_config: E2EConfig,
@@ -1446,7 +1467,7 @@ def test_t2_f09_05_promotion_bumps_redis_fc_ver(
         },
     )
     mongo_db["model_versions"].insert_one(doc)
-    ds = api_client.with_context(chain_id=e2e_config.chain_id, role="ds_admin")
+    ds = ds_client_a
     try:
         res = ds.promote_model(cand_id, promoted_by="usr_ds_admin")
         assert res.status_code == 200
@@ -1779,7 +1800,7 @@ def test_t2_f13_04_api_and_mongo_timeout_fail_fast() -> None:
     ):
         bad_http.get("/healthz")
 
-    bad_mongo = MongoClient(
+    bad_mongo: MongoClient[dict[str, Any]] = MongoClient(
         "mongodb://127.0.0.1:59998/sisa",
         serverSelectionTimeoutMS=300,
         connectTimeoutMS=300,
@@ -1950,11 +1971,13 @@ def test_t2_f14_04_inactive_item_excluded_from_today_preserving_waste_history(
 @pytest.mark.slow
 def test_t2_f14_05_high_concurrency_mixed_workload_zero_5xx(
     api_client: SisaApiClient,
+    sup_client_a: SisaApiClient,
     mongo_db: Database[dict[str, Any]],
     e2e_config: E2EConfig,
     today_myt: str,
 ) -> None:
     """T2-F14-05: Concurrent /today reads + PATCH /prep/tasks + POST /waste-logs produce 0 HTTP 5xx."""
+    sup_token = sup_client_a.ensure_authenticated()
     prep = PrepTodayResponseModel.model_validate(
         api_client.get_prep_today("out_bangsar_01", today_myt).json(),
     )
@@ -1962,9 +1985,7 @@ def test_t2_f14_05_high_concurrency_mixed_workload_zero_5xx(
     created_waste_ids: list[str] = []
 
     def _worker(idx: int) -> int:
-        with SisaApiClient(
-            e2e_config.api_url, chain_id=e2e_config.chain_id, role="supervisor"
-        ) as cli:
+        with SisaApiClient(e2e_config.api_url, access_token=sup_token) as cli:
             mod = idx % 3
             if mod == 0:
                 return cli.get_prep_today("out_bangsar_01", today_myt).status_code
@@ -2001,7 +2022,7 @@ def test_t2_f14_05_high_concurrency_mixed_workload_zero_5xx(
             mongo_db["waste_logs"].delete_many(
                 {"chain_id": e2e_config.chain_id, "waste_log_id": {"$in": created_waste_ids}},
             )
-        api_client.with_context(chain_id=e2e_config.chain_id, role="supervisor").patch_prep_task(
+        sup_client_a.patch_prep_task(
             target.taskId,
             {
                 "status": target.status,
