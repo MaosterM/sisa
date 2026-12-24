@@ -19,12 +19,14 @@ class SisaApiError(Exception):
         code: str,
         detail: str,
         extra: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.code = code
         self.detail = detail
         self.extra = extra or {}
+        self.headers = headers
 
 
 class MissingCallerContextError(SisaApiError):
@@ -48,6 +50,45 @@ class InvalidCallerContextError(SisaApiError):
         status_code: int = status.HTTP_401_UNAUTHORIZED,
     ) -> None:
         super().__init__(status_code=status_code, code=code, detail=detail)
+
+
+class ForbiddenError(SisaApiError):
+    """Raised when an authenticated caller lacks role or outlet permission."""
+
+    def __init__(
+        self,
+        detail: str = "Forbidden",
+        code: str = "FORBIDDEN",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code=code,
+            detail=detail,
+            extra=extra,
+        )
+
+
+class RateLimitError(SisaApiError):
+    """Raised when Redis ingestion rate limits are exceeded (HTTP 429)."""
+
+    def __init__(
+        self,
+        detail: str = "Rate limit exceeded",
+        code: str = "RATE_LIMIT_EXCEEDED",
+        retry_after: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        headers = (
+            {"Retry-After": str(max(1, int(retry_after)))} if retry_after is not None else None
+        )
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code=code,
+            detail=detail,
+            extra=extra,
+            headers=headers,
+        )
 
 
 class NotFoundError(SisaApiError):
@@ -90,7 +131,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         body: dict[str, Any] = {"detail": exc.detail, "code": exc.code}
         if exc.extra:
             body.update(exc.extra)
-        return JSONResponse(status_code=exc.status_code, content=body)
+        return JSONResponse(status_code=exc.status_code, content=body, headers=exc.headers)
 
     @app.exception_handler(HTTPException)
     async def handle_http_exception(_request: Request, exc: HTTPException) -> JSONResponse:

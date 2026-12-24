@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-# --- Operational Timezone Constants ---
+from app.core.errors import UnprocessableError
+
+# --- Operational Timezone & Date Constants ---
 SISA_TIMEZONE = "Asia/Kuala_Lumpur"
 MYT_TZ = ZoneInfo(SISA_TIMEZONE)
 UTC_TZ = ZoneInfo("UTC")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 # --- Timezone Conversion & Business-Date Helpers ---
@@ -72,3 +76,22 @@ def myt_day_bounds_utc(business_date: date) -> tuple[datetime, datetime]:
     start_myt = datetime.combine(business_date, time(0, 0), tzinfo=MYT_TZ)
     end_myt = start_myt + timedelta(days=1)
     return start_myt.astimezone(UTC_TZ), end_myt.astimezone(UTC_TZ)
+
+
+# --- Strict ISO Calendar Date Validator ---
+def validate_iso_date_str(raw_value: str, field_name: str = "date") -> str:
+    """Validate strict YYYY-MM-DD calendar date string, raising 422 INVALID_DATE on bad input."""
+    cleaned = raw_value.strip()
+    if not _ISO_DATE_RE.match(cleaned):
+        raise UnprocessableError(
+            detail=f"Invalid {field_name}: expected YYYY-MM-DD",
+            code="INVALID_DATE",
+        )
+    try:
+        parsed = date.fromisoformat(cleaned)  # Reject impossible calendar dates like 2026-99-99
+    except ValueError as exc:
+        raise UnprocessableError(
+            detail=f"Invalid {field_name}: expected valid calendar date YYYY-MM-DD",
+            code="INVALID_DATE",
+        ) from exc
+    return parsed.isoformat()
