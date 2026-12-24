@@ -4,11 +4,11 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
-from tests.conftest import LIVE_MONGO_AVAILABLE, LIVE_REDIS_AVAILABLE
 
 from app.db.indexes import COLLECTION_SPECS, SALES_TIMESERIES_CONFIG
 from app.main import SISA_TIMEZONE, app
 from app.worker.arq_app import WorkerSettings, health_ping
+from tests.conftest import LIVE_MONGO_AVAILABLE, LIVE_REDIS_AVAILABLE
 
 
 # --- /healthz Endpoint Tests ---
@@ -61,7 +61,7 @@ def test_ml_package_imports_from_api() -> None:
 
 # --- MongoDB Index Definition Tests ---
 def test_mongodb_collection_and_index_specs() -> None:
-    """Verify all 11 collections, sales time-series config, and partialFilterExpression fixes."""
+    """Verify all 14 collections, 35 indexes, sales time-series config, and security indexes."""
     spec_by_name = {spec.name: spec for spec in COLLECTION_SPECS}
     expected_collections = {
         "sales",
@@ -75,8 +75,12 @@ def test_mongodb_collection_and_index_specs() -> None:
         "ingestion_csv_ranges",
         "job_runs",
         "job_dlq",
+        "users",
+        "refresh_tokens",
+        "webhook_credentials",
     }
     assert set(spec_by_name.keys()) == expected_collections
+    assert sum(len(spec.indexes) for spec in COLLECTION_SPECS) == 35
 
     assert spec_by_name["sales"].timeseries == SALES_TIMESERIES_CONFIG
     assert SALES_TIMESERIES_CONFIG == {
@@ -106,6 +110,36 @@ def test_mongodb_collection_and_index_specs() -> None:
     assert len(champion_indexes) == 1
     assert champion_indexes[0].get("unique") is True
     assert champion_indexes[0].get("partialFilterExpression") == {"status": "champion"}
+
+    users_idx = {idx.document["name"]: idx.document for idx in spec_by_name["users"].indexes}
+    assert set(users_idx.keys()) == {
+        "uq_users_chain_user",
+        "uq_users_chain_email",
+        "uq_users_email",
+        "idx_users_chain_role_active",
+    }
+    assert users_idx["uq_users_chain_user"].get("unique") is True
+    assert users_idx["uq_users_chain_email"].get("unique") is True
+    assert users_idx["uq_users_email"].get("unique") is True
+
+    rt_idx = {idx.document["name"]: idx.document for idx in spec_by_name["refresh_tokens"].indexes}
+    assert set(rt_idx.keys()) == {
+        "uq_refresh_tokens_chain_hash",
+        "idx_refresh_tokens_chain_family_revoked",
+        "ttl_refresh_tokens_expires_at",
+    }
+    assert rt_idx["uq_refresh_tokens_chain_hash"].get("unique") is True
+    assert rt_idx["ttl_refresh_tokens_expires_at"].get("expireAfterSeconds") == 0
+
+    wh_idx = {
+        idx.document["name"]: idx.document for idx in spec_by_name["webhook_credentials"].indexes
+    }
+    assert set(wh_idx.keys()) == {
+        "uq_webhook_credentials_chain_key",
+        "uq_webhook_credentials_key",
+    }
+    assert wh_idx["uq_webhook_credentials_chain_key"].get("unique") is True
+    assert wh_idx["uq_webhook_credentials_key"].get("unique") is True
 
 
 # --- ARQ Worker Entrypoint Test ---

@@ -5,10 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 from httpx import AsyncClient
-from tests.conftest import chain_headers
 
 from app.db.redis import fc_ver_key, settings_ver_key, waste_sum_key
 from app.services.forecast_helpers import encode_cursor
+from tests.conftest import jwt_headers
 
 
 # --- Slice 4A: Waste Logs & Dynamic Savings Summary Tests ---
@@ -18,7 +18,7 @@ async def test_waste_logs_server_myr_idempotency_and_summary(
     """Verify server-computed myrLoss, idempotency, cursor pagination, and cache invalidation."""
     rds = test_env["redis"]
     today_str = test_env["today_str"]
-    hdrs = chain_headers("chn_kopi_kawan")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="hq_ops")
 
     # Warm waste summary cache first
     sum_before = await api_client.get(
@@ -113,7 +113,7 @@ async def test_outlets_and_item_patch_newsvendor_reprojection(
     """Verify outlet CRUD, Newsvendor ROUND_HALF_UP edge cases, and forecast re-projection."""
     rds = test_env["redis"]
     today_str = test_env["today_str"]
-    hdrs = chain_headers("chn_kopi_kawan")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="hq_ops")
 
     # Create Kelantan FRI_SAT / Group A outlet
     new_outlet = await api_client.post(

@@ -7,18 +7,18 @@ from datetime import timedelta
 from typing import Any
 
 from httpx import AsyncClient
-from tests.conftest import chain_headers
 
 from app.core.time import today_myt_date
 from app.db.redis import fc_ver_key
 from app.services.ml_pipeline import _derive_drivers
 from sisa_features.schema import FEATURE_COLUMNS
+from tests.conftest import jwt_headers
 
 
 # --- Slice 3: Model Registry, Backtests & Promotion Tests ---
 async def test_list_models_and_backtests(api_client: AsyncClient) -> None:
     """Verify /v1/models and /v1/models/{id}/backtests expose seeded ML artifacts."""
-    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+    hdrs = jwt_headers(chain_id="chn_kopi_kawan", role="ds_admin")
     models_resp = await api_client.get("/v1/models", headers=hdrs)
     assert models_resp.status_code == 200
     payload = models_resp.json()
@@ -43,7 +43,7 @@ async def test_promote_gates_reject_422_and_accept_passing_lgbm(
     db = test_env["db"]
     rds = test_env["redis"]
     today_str = test_env["today_str"]
-    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="ds_admin")
 
     # Configure failing ETS challenger violating pinball, wape, bias, coverage_80, and slice_guard
     await db["model_versions"].update_one(
@@ -120,7 +120,7 @@ async def test_promote_gates_reject_422_and_accept_passing_lgbm(
 
 async def test_trigger_chain_backtest_runs_live_sisa_ml(api_client: AsyncClient) -> None:
     """Verify POST /v1/models/backtest executes genuine sisa_ml backtesting on chain sales."""
-    hdrs = chain_headers("chn_mamak_maju", role="ds_admin")
+    hdrs = jwt_headers(chain_id="chn_mamak_maju", role="ds_admin")
     resp = await api_client.post("/v1/models/backtest", headers=hdrs, json={"nFolds": 2})
     assert resp.status_code == 200
     body = resp.json()
@@ -134,7 +134,8 @@ async def test_promote_invalidates_tomorrow_forecasts_and_prep_today_caches(
     """Verify promote_model bumps fc_ver across today+1..today+6 so tomorrow caches invalidate."""
     db = test_env["db"]
     rds = test_env["redis"]
-    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="ds_admin")
+    hq_hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="hq_ops")
     tomorrow_str = (today_myt_date() + timedelta(days=1)).isoformat()
 
     # Warm Redis caches for tomorrow before promotion
@@ -147,7 +148,7 @@ async def test_promote_invalidates_tomorrow_forecasts_and_prep_today_caches(
 
     prep_before = await api_client.get(
         f"/v1/prep/today?outletId=out_bangsar_01&businessDate={tomorrow_str}",
-        headers=hdrs,
+        headers=hq_hdrs,
     )
     assert prep_before.status_code == 200
     assert prep_before.json()["modelVersionId"] == "seasonal_naive_v1.0.0"
@@ -193,7 +194,7 @@ async def test_promote_invalidates_tomorrow_forecasts_and_prep_today_caches(
 
     prep_after = await api_client.get(
         f"/v1/prep/today?outletId=out_bangsar_01&businessDate={tomorrow_str}",
-        headers=hdrs,
+        headers=hq_hdrs,
     )
     assert prep_after.status_code == 200
     assert prep_after.json()["modelVersionId"] == "lgbm_q_v2.5.0"
@@ -251,7 +252,7 @@ async def test_concurrent_global_scope_promote_no_500_and_single_champion(
 ) -> None:
     """Verify concurrent POST /v1/models/{id}/promote on __global__ scope returns no 500s."""
     db = test_env["db"]
-    hdrs = chain_headers("chn_kopi_kawan", role="ds_admin")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="ds_admin")
 
     # Confirm tenant starts in __global__ scope with no chain-specific model_versions rows
     assert await db["model_versions"].count_documents({"chain_id": "chn_kopi_kawan"}) == 0
@@ -314,7 +315,7 @@ async def test_concurrent_global_scope_promote_no_500_and_single_champion(
     cand_doc["model_version_id"] = "lgbm_q_v2.6.0"
     await db["model_versions"].insert_one(cand_doc)
 
-    mamak_hdrs = chain_headers("chn_mamak_maju", role="ds_admin")
+    mamak_hdrs = jwt_headers(test_env["settings"], chain_id="chn_mamak_maju", role="ds_admin")
     assert await db["model_versions"].count_documents({"chain_id": "chn_mamak_maju"}) == 0
     race_responses = await asyncio.gather(
         api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=mamak_hdrs),
@@ -333,7 +334,9 @@ async def test_concurrent_global_scope_promote_no_500_and_single_champion(
     assert len(mamak_champs) == 1
 
     # Verify concurrent GET /v1/models + GET /backtests never observe half-cloned tenant docs
-    fresh_hdrs = chain_headers("chn_concurrent_read_test", role="ds_admin")
+    fresh_hdrs = jwt_headers(
+        test_env["settings"], chain_id="chn_concurrent_read_test", role="ds_admin"
+    )
     assert await db["model_versions"].count_documents({"chain_id": "chn_concurrent_read_test"}) == 0
     mixed_responses = await asyncio.gather(
         api_client.post("/v1/models/lgbm_q_v2.5.0/promote", headers=fresh_hdrs),

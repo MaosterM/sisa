@@ -5,10 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 from httpx import AsyncClient
-from tests.conftest import chain_headers
 
 from app.db.redis import fc_ver_key, prep_state_key
 from app.services.forecast_helpers import encode_cursor
+from tests.conftest import jwt_headers
 
 
 # --- Slice 2A: Today Prep, Checkoff Overlay & Idempotency Tests ---
@@ -16,7 +16,13 @@ async def test_today_prep_cache_and_unconditional_overlay(
     api_client: AsyncClient, test_env: dict[str, Any]
 ) -> None:
     """Verify GET /v1/prep/today warms Redis and PATCH overlays prep_state without fc_ver bump."""
-    hdrs = chain_headers("chn_kopi_kawan", role="supervisor", user_id="usr_sup_ali")
+    hdrs = jwt_headers(
+        test_env["settings"],
+        chain_id="chn_kopi_kawan",
+        role="supervisor",
+        user_id="usr_sup_ali",
+        outlet_ids=["out_bangsar_01", "out_ss2_05"],
+    )
     rds = test_env["redis"]
     today_str = test_env["today_str"]
 
@@ -93,7 +99,7 @@ async def test_today_prep_3_tier_fallback_and_forecasts_grid(
     """Verify FALLBACK_PRIOR_HORIZON and FALLBACK_SHIFTED_DAY plus paginated forecasts grid."""
     db = test_env["db"]
     rds = test_env["redis"]
-    hdrs = chain_headers("chn_kopi_kawan")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="hq_ops")
     today_str = test_env["today_str"]
 
     # First verify GET /v1/forecasts for days=1 and days=7

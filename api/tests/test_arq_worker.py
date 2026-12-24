@@ -178,3 +178,100 @@ async def test_infer_chain_forecasts_prewarms_override_cr_before_fc_ver_and_bump
     assert bangsar_raw is not None and gtown_raw is not None
     assert json.loads(bangsar_raw)["criticalRatio"] == 0.0313
     assert json.loads(gtown_raw)["criticalRatio"] != 0.0313
+
+
+# --- Tier 5 Adversarial DLQ Redaction Tests ---
+async def test_t5_04_record_dlq_failure_redacts_full_traceback_before_tail_slicing(
+    test_env: dict[str, Any],
+) -> None:
+    """GAP-T5-04: Secrets straddling the -4000 traceback slice boundary must be redacted."""
+    import traceback
+
+    from app.core.logging import REDACTED, redact_text
+    from app.worker.arq_app import record_dlq_failure
+
+    db = test_env["db"]
+    rds = test_env["redis"]
+    sample_jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiJ1c3JfZGxxX3Q1In0."
+        "BoundarySignatureToken12345"
+    )
+
+    def _raise_with_pad(msg: str) -> BaseException:
+        try:
+            raise RuntimeError(msg)
+        except RuntimeError as exc:
+            return exc
+
+    # Measure base traceback tail from 'ord=' so padding aligns -4000 mid-key ('password=')
+    base_msg = f"password=BoundarySecretLeak999 Bearer {sample_jwt} "
+    probe_exc = _raise_with_pad(base_msg)
+    probe_tb = "".join(
+        traceback.format_exception(type(probe_exc), probe_exc, probe_exc.__traceback__)
+    )
+    tail_from_ord = len(probe_tb) - probe_tb.index("ord=BoundarySecretLeak999")
+    pad_len = max(0, 4000 - tail_from_ord)
+    boundary_exc = _raise_with_pad(base_msg + ("Z" * pad_len))
+
+    full_tb = "".join(
+        traceback.format_exception(type(boundary_exc), boundary_exc, boundary_exc.__traceback__)
+    )
+    # Confirm pre-fix bug: slicing [-4000:] first cuts 'password=' -> 'ord=' and leaks secret
+    assert full_tb[-4000:].startswith("ord=BoundarySecretLeak999")
+    assert "BoundarySecretLeak999" in redact_text(full_tb[-4000:])
+
+    await record_dlq_failure(
+        db=db,
+        rds=rds,
+        task_id="tsk_t5_04_boundary",
+        chain_id="chn_kopi_kawan",
+        business_date=test_env["today_str"],
+        stage="infer_chain_forecasts",
+        exc=boundary_exc,
+        attempt_count=1,
+    )
+
+    dlq_doc = await db["job_dlq"].find_one({"task_id": "tsk_t5_04_boundary"})
+    assert dlq_doc is not None
+    tb_stored = str(dlq_doc["traceback"])
+    assert len(tb_stored) <= 4000
+    assert "BoundarySecretLeak999" not in tb_stored
+    assert "BoundarySignatureToken12345" not in tb_stored
+    assert sample_jwt not in tb_stored
+    assert REDACTED in tb_stored
+
+    # Also verify a Bearer JWT directly straddling -4000 leaks post-slice but is scrubbed by DLQ
+    jwt_base_msg = f"Bearer {sample_jwt} "
+    jwt_probe_exc = _raise_with_pad(jwt_base_msg)
+    jwt_probe_tb = "".join(
+        traceback.format_exception(type(jwt_probe_exc), jwt_probe_exc, jwt_probe_exc.__traceback__)
+    )
+    jwt_tail = len(jwt_probe_tb) - jwt_probe_tb.index("GciOiJIUzI1Ni")
+    jwt_boundary_exc = _raise_with_pad(jwt_base_msg + ("Z" * max(0, 4000 - jwt_tail)))
+    jwt_full_tb = "".join(
+        traceback.format_exception(
+            type(jwt_boundary_exc), jwt_boundary_exc, jwt_boundary_exc.__traceback__
+        )
+    )
+    assert jwt_full_tb[-4000:].startswith("GciOiJIUzI1Ni")
+    assert "BoundarySignatureToken12345" in redact_text(jwt_full_tb[-4000:])
+
+    await record_dlq_failure(
+        db=db,
+        rds=rds,
+        task_id="tsk_t5_04_jwt_boundary",
+        chain_id="chn_kopi_kawan",
+        business_date=test_env["today_str"],
+        stage="infer_chain_forecasts",
+        exc=jwt_boundary_exc,
+        attempt_count=1,
+    )
+
+    jwt_dlq_doc = await db["job_dlq"].find_one({"task_id": "tsk_t5_04_jwt_boundary"})
+    assert jwt_dlq_doc is not None
+    jwt_tb_stored = str(jwt_dlq_doc["traceback"])
+    assert len(jwt_tb_stored) <= 4000
+    assert "BoundarySignatureToken12345" not in jwt_tb_stored
+    assert sample_jwt not in jwt_tb_stored
+    assert REDACTED in jwt_tb_stored

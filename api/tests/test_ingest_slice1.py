@@ -7,9 +7,9 @@ from datetime import timedelta
 from typing import Any
 
 from httpx import AsyncClient
-from tests.conftest import chain_headers
 
 from app.core.time import today_myt_date
+from tests.conftest import jwt_headers, post_signed_webhook
 
 
 # --- Slice 1A: CSV Onboarding & Delta Reconciliation Tests ---
@@ -18,7 +18,7 @@ async def test_csv_ingest_valid_and_naive_myt_and_dedup(
 ) -> None:
     """Ingest valid CSV with naive timestamps & aliases, then verify exact & delta dedup."""
     db = test_env["db"]
-    hdrs = chain_headers("chn_kopi_kawan")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="hq_ops")
     # Use dates older than conftest seed_bundle's 40-day sales window so baseline sales start empty.
     d0 = (today_myt_date() - timedelta(days=50)).isoformat()
     d_slash = (today_myt_date() - timedelta(days=48)).strftime("%d/%m/%Y")
@@ -116,7 +116,7 @@ async def test_csv_ingest_invalid_and_24h_cutoff_shift(
     bad_csv = "timestamp,outlet,sku,units_sold,price\nbad_date,BGS-01,PST-KRP-01,-1,RM xx\n"
     bad_resp = await api_client.post(
         "/v1/ingest/csv",
-        headers=chain_headers("chn_kopi_kawan"),
+        headers=jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="hq_ops"),
         files={"file": ("bad.csv", bad_csv.encode("utf-8"), "text/csv")},
         data={"columnMapping": json.dumps({"timestamp": "timestamp", "outlet": "outlet"})},
     )
@@ -135,7 +135,7 @@ async def test_csv_ingest_invalid_and_24h_cutoff_shift(
     )
     mamak_resp = await api_client.post(
         "/v1/ingest/csv",
-        headers=chain_headers("chn_mamak_maju"),
+        headers=jwt_headers(test_env["settings"], chain_id="chn_mamak_maju", role="hq_ops"),
         files={"file": ("mamak.csv", mamak_csv.encode("utf-8"), "text/csv")},
     )
     assert mamak_resp.status_code == 200
@@ -164,7 +164,6 @@ async def test_pos_webhook_all_vendors_dedup_void_and_batch_limit(
 ) -> None:
     """Verify StoreHub, FeedMe, Qashier, Loyverse adapters, voids, dedup, and 500-event cap."""
     db = test_env["db"]
-    hdrs = chain_headers("chn_kopi_kawan")
     t_str = f"{test_env['today_str']}T10:15:00+08:00"
 
     # 1. StoreHub sale + void
@@ -193,7 +192,7 @@ async def test_pos_webhook_all_vendors_dedup_void_and_batch_limit(
             },
         ],
     }
-    r1 = await api_client.post("/v1/ingest/pos-webhook", headers=hdrs, json=sh_payload)
+    r1 = await post_signed_webhook(api_client, sh_payload, chain_id="chn_kopi_kawan")
     assert r1.status_code == 200
     assert r1.json() == {
         "acceptedCount": 2,
@@ -203,7 +202,7 @@ async def test_pos_webhook_all_vendors_dedup_void_and_batch_limit(
     }
 
     # Replay exact StoreHub payload -> 100% deduplicated
-    r1_dup = await api_client.post("/v1/ingest/pos-webhook", headers=hdrs, json=sh_payload)
+    r1_dup = await post_signed_webhook(api_client, sh_payload, chain_id="chn_kopi_kawan")
     assert r1_dup.status_code == 200
     assert r1_dup.json()["deduplicatedCount"] == 2
     assert r1_dup.json()["acceptedCount"] == 0
@@ -255,18 +254,20 @@ async def test_pos_webhook_all_vendors_dedup_void_and_batch_limit(
             },
         ),
     ):
-        resp = await api_client.post(
-            "/v1/ingest/pos-webhook/chn_kopi_kawan",
-            json={"provider": provider, "events": [event]},
+        resp = await post_signed_webhook(
+            api_client,
+            {"provider": provider, "events": [event]},
+            chain_id="chn_kopi_kawan",
+            path="/v1/ingest/pos-webhook/chn_kopi_kawan",
         )
         assert resp.status_code == 200
         assert resp.json()["acceptedCount"] == 1
 
     # 3. Batch size > 500 rejected with 422
-    too_many = await api_client.post(
-        "/v1/ingest/pos-webhook",
-        headers=hdrs,
-        json={"provider": "storehub", "events": [{}] * 501},
+    too_many = await post_signed_webhook(
+        api_client,
+        {"provider": "storehub", "events": [{}] * 501},
+        chain_id="chn_kopi_kawan",
     )
     assert too_many.status_code == 422
     assert too_many.json()["code"] == "BATCH_TOO_LARGE"
@@ -277,14 +278,13 @@ async def test_csv_overlap_reconciles_intra_hour_pos_webhook_in_final_hour(
 ) -> None:
     """Reconcile an intra-hour POS webhook sale (HH:30:00) inside the final CSV hour."""
     db = test_env["db"]
-    hdrs = chain_headers("chn_kopi_kawan")
+    hdrs = jwt_headers(test_env["settings"], chain_id="chn_kopi_kawan", role="hq_ops")
     d_pos = (today_myt_date() + timedelta(days=10)).isoformat()
 
     # POS webhook sale at 14:30 MYT (intra-hour in final CSV hour 14:00)
-    wh_resp = await api_client.post(
-        "/v1/ingest/pos-webhook",
-        headers=hdrs,
-        json={
+    wh_resp = await post_signed_webhook(
+        api_client,
+        {
             "provider": "storehub",
             "events": [
                 {
@@ -298,6 +298,7 @@ async def test_csv_overlap_reconciles_intra_hour_pos_webhook_in_final_hour(
                 }
             ],
         },
+        chain_id="chn_kopi_kawan",
     )
     assert wh_resp.status_code == 200
     assert wh_resp.json()["acceptedCount"] == 1

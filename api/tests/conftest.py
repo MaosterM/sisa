@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
+import fnmatch
+import hashlib
+import hmac
+import json
+import math
 import os
 import shutil
 import socket
+import time as pytime
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
@@ -17,12 +24,13 @@ import polars as pl
 import pytest
 import redis.asyncio as aioredis
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-from pymongo import AsyncMongoClient
+from httpx import ASGITransport, AsyncClient, Response
+from pymongo import AsyncMongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from app.config import Settings
-from app.core.time import MYT_TZ, UTC_TZ, today_myt_date
+from app.core.security import create_access_token, encrypt_webhook_secret, hash_password
+from app.core.time import MYT_TZ, UTC_TZ, now_utc, today_myt_date
 from app.db.indexes import ensure_collections_and_indexes
 from app.db.mongo import round_half_up_float, to_decimal128
 from app.main import create_app
@@ -87,6 +95,8 @@ class _InMemoryCursor:
         return self
 
     async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        # Yield once to match async MongoDB network I/O interleaving in concurrency tests
+        await asyncio.sleep(0)
         if length is None:
             return [copy.deepcopy(d) for d in self._docs]
         return [copy.deepcopy(d) for d in self._docs[:length]]
@@ -98,6 +108,22 @@ class _WriteResult:
     modified_count: int = 0
 
 
+# --- Constrained In-Memory Collections ---
+_CONSTRAINED_COLLECTIONS: frozenset[str] = frozenset(
+    {
+        "outlets",
+        "items",
+        "ingestion_dedup",
+        "waste_logs",
+        "prep_tasks",
+        "model_versions",
+        "users",
+        "refresh_tokens",
+        "webhook_credentials",
+    }
+)
+
+
 class _InMemoryCollection:
     """Minimal async pymongo Collection double enforcing key Sisa indexes."""
 
@@ -106,6 +132,8 @@ class _InMemoryCollection:
         self.timeseries = timeseries
         self.docs: list[dict[str, Any]] = []
         self.indexes: list[Any] = []
+        # Map (constraint_name, key_tuple) -> id(doc) for O(1) duplicate-key checks
+        self._unique_index: dict[tuple[str, tuple[Any, ...]], int] = {}
 
     async def create_indexes(self, indexes: list[Any]) -> list[str]:
         self.indexes = list(indexes)
@@ -119,6 +147,12 @@ class _InMemoryCollection:
                 return None
             cur = cur[part]
         return cur
+
+    @staticmethod
+    def _freeze_key_part(value: Any) -> Any:
+        if isinstance(value, str | int | float | bool | bytes | type(None)):
+            return value
+        return repr(value)
 
     @classmethod
     def _matches(cls, doc: dict[str, Any], query: dict[str, Any]) -> bool:
@@ -141,64 +175,111 @@ class _InMemoryCollection:
                 return False
         return True
 
+    # --- O(1) Unique Constraint Tracking ---
+    def _constraint_entries(self, doc: dict[str, Any]) -> list[tuple[str, tuple[Any, ...]]]:
+        """Extract unique index keys enforced by this collection in O(1)."""
+        p = self._freeze_key_part
+        if self.name == "outlets":
+            return [("uq_outlets_chain_outlet", (p(doc.get("chain_id")), p(doc.get("outlet_id"))))]
+        if self.name == "items":
+            return [
+                ("uq_items_chain_item", (p(doc.get("chain_id")), p(doc.get("item_id")))),
+                ("uq_items_chain_sku", (p(doc.get("chain_id")), p(doc.get("sku_code")))),
+            ]
+        if self.name == "ingestion_dedup":
+            return [
+                (
+                    "uq_ingestion_dedup_key",
+                    (p(doc.get("chain_id")), p(doc.get("outlet_id")), p(doc.get("key"))),
+                )
+            ]
+        if self.name == "waste_logs":
+            idem = doc.get("idempotency_key")
+            if isinstance(idem, str):
+                return [("uq_waste_logs_idempotency_key", (p(doc.get("chain_id")), idem))]
+            return []
+        if self.name == "prep_tasks":
+            idem = doc.get("idempotency_key")
+            if isinstance(idem, str):
+                return [
+                    (
+                        "uq_prep_tasks_idempotency_key",
+                        (
+                            p(doc.get("chain_id")),
+                            p(doc.get("outlet_id")),
+                            p(doc.get("business_date")),
+                            idem,
+                        ),
+                    )
+                ]
+            return []
+        if self.name == "model_versions":
+            entries: list[tuple[str, tuple[Any, ...]]] = [
+                (
+                    "uq_model_versions_chain_version",
+                    (p(doc.get("chain_id")), p(doc.get("model_version_id"))),
+                )
+            ]
+            if doc.get("status") == "champion":
+                entries.append(
+                    ("uq_model_versions_single_champion", (p(doc.get("chain_id")), "champion"))
+                )
+            return entries
+        if self.name == "users":
+            return [
+                ("uq_users_chain_user", (p(doc.get("chain_id")), p(doc.get("user_id")))),
+                ("uq_users_email", (p(doc.get("email")),)),
+            ]
+        if self.name == "refresh_tokens":
+            return [
+                (
+                    "uq_refresh_tokens_chain_hash",
+                    (p(doc.get("chain_id")), p(doc.get("token_hash"))),
+                )
+            ]
+        if self.name == "webhook_credentials":
+            return [
+                (
+                    "uq_webhook_credentials_chain_key",
+                    (p(doc.get("chain_id")), p(doc.get("key_id"))),
+                ),
+                ("uq_webhook_credentials_key", (p(doc.get("key_id")),)),
+            ]
+        return []
+
+    def _index_doc(self, doc: dict[str, Any]) -> None:
+        if self.name not in _CONSTRAINED_COLLECTIONS:
+            return
+        doc_id = id(doc)
+        for entry in self._constraint_entries(doc):
+            self._unique_index[entry] = doc_id
+
+    def _unindex_doc(self, doc: dict[str, Any]) -> None:
+        if self.name not in _CONSTRAINED_COLLECTIONS:
+            return
+        doc_id = id(doc)
+        for entry in self._constraint_entries(doc):
+            if self._unique_index.get(entry) == doc_id:
+                self._unique_index.pop(entry, None)
+
+    def _rebuild_unique_index(self) -> None:
+        if self.name not in _CONSTRAINED_COLLECTIONS:
+            return
+        self._unique_index.clear()
+        for doc in self.docs:
+            self._index_doc(doc)
+
     def _check_constraints(
         self, candidate: dict[str, Any], exclude: dict[str, Any] | None = None
     ) -> None:
-        for other in self.docs:
-            if other is exclude:
-                continue
-            if (
-                self.name == "outlets"
-                and other.get("chain_id") == candidate.get("chain_id")
-                and other.get("outlet_id") == candidate.get("outlet_id")
-            ):
-                raise DuplicateKeyError("uq_outlets_chain_outlet")
-            if (
-                self.name == "items"
-                and other.get("chain_id") == candidate.get("chain_id")
-                and (
-                    other.get("item_id") == candidate.get("item_id")
-                    or other.get("sku_code") == candidate.get("sku_code")
-                )
-            ):
-                raise DuplicateKeyError("uq_items_chain_item_or_sku")
-            if (
-                self.name == "ingestion_dedup"
-                and other.get("chain_id") == candidate.get("chain_id")
-                and other.get("outlet_id") == candidate.get("outlet_id")
-                and other.get("key") == candidate.get("key")
-            ):
-                raise DuplicateKeyError("uq_ingestion_dedup_key")
-            if (
-                self.name == "waste_logs"
-                and isinstance(candidate.get("idempotency_key"), str)
-                and other.get("chain_id") == candidate.get("chain_id")
-                and other.get("idempotency_key") == candidate.get("idempotency_key")
-            ):
-                raise DuplicateKeyError("uq_waste_logs_idempotency_key")
-            if (
-                self.name == "prep_tasks"
-                and isinstance(candidate.get("idempotency_key"), str)
-                and other.get("chain_id") == candidate.get("chain_id")
-                and other.get("outlet_id") == candidate.get("outlet_id")
-                and other.get("business_date") == candidate.get("business_date")
-                and other.get("idempotency_key") == candidate.get("idempotency_key")
-            ):
-                raise DuplicateKeyError("uq_prep_tasks_idempotency_key")
-            if (
-                self.name == "model_versions"
-                and candidate.get("status") == "champion"
-                and other.get("chain_id") == candidate.get("chain_id")
-                and other.get("status") == "champion"
-                and other.get("model_version_id") != candidate.get("model_version_id")
-            ):
-                raise DuplicateKeyError("uq_model_versions_single_champion")
-            if (
-                self.name == "model_versions"
-                and other.get("chain_id") == candidate.get("chain_id")
-                and other.get("model_version_id") == candidate.get("model_version_id")
-            ):
-                raise DuplicateKeyError("uq_model_versions_chain_version")
+        # Fast O(1) skip for unconstrained collections (e.g. 33k-row sales)
+        if self.name not in _CONSTRAINED_COLLECTIONS:
+            return
+        exclude_id = id(exclude) if exclude is not None else None
+        for entry in self._constraint_entries(candidate):
+            holder = self._unique_index.get(entry)
+            if holder is not None and holder != exclude_id:
+                raise DuplicateKeyError(entry[0])
 
     def find(self, query: dict[str, Any] | None = None) -> _InMemoryCursor:
         q = query or {}
@@ -215,10 +296,36 @@ class _InMemoryCollection:
         items = await cursor.to_list(length=1)
         return items[0] if items else None
 
+    async def count_documents(self, query: dict[str, Any], limit: int = 0) -> int:
+        cnt = sum(1 for d in self.docs if self._matches(d, query))
+        return min(cnt, limit) if limit > 0 else cnt
+
+    async def find_one_and_update(
+        self,
+        flt: dict[str, Any],
+        update: dict[str, Any],
+        return_document: Any = ReturnDocument.BEFORE,
+    ) -> dict[str, Any] | None:
+        target = next((d for d in self.docs if self._matches(d, flt)), None)
+        if target is None:
+            return None
+        before = copy.deepcopy(target)
+        set_payload = update.get("$set", {})
+        if set_payload:
+            candidate = {**target, **copy.deepcopy(set_payload)}
+            self._check_constraints(candidate, exclude=target)
+            self._unindex_doc(target)
+            target.update(copy.deepcopy(set_payload))
+            self._index_doc(target)
+        if return_document == ReturnDocument.AFTER:
+            return copy.deepcopy(target)
+        return before
+
     async def insert_one(self, doc: dict[str, Any]) -> None:
         stored = copy.deepcopy(doc)
         self._check_constraints(stored)
         self.docs.append(stored)
+        self._index_doc(stored)
 
     async def insert_many(self, docs: list[dict[str, Any]], ordered: bool = True) -> None:
         _ = ordered
@@ -234,7 +341,9 @@ class _InMemoryCollection:
         if target is not None:
             candidate = {**target, **copy.deepcopy(set_payload)}
             self._check_constraints(candidate, exclude=target)
+            self._unindex_doc(target)
             target.update(copy.deepcopy(set_payload))
+            self._index_doc(target)
             return _WriteResult(matched_count=1, modified_count=1)
         if upsert:
             new_doc = {
@@ -244,20 +353,45 @@ class _InMemoryCollection:
             }
             self._check_constraints(new_doc)
             self.docs.append(new_doc)
+            self._index_doc(new_doc)
             return _WriteResult(matched_count=0, modified_count=1)
         return _WriteResult(matched_count=0, modified_count=0)
 
     async def update_many(self, flt: dict[str, Any], update: dict[str, Any]) -> _WriteResult:
         payload = copy.deepcopy(update.get("$set", {}))
-        cnt = 0
-        for d in self.docs:
-            if self._matches(d, flt):
-                d.update(copy.deepcopy(payload))
-                cnt += 1
-        return _WriteResult(matched_count=cnt, modified_count=cnt)
+        matched = [d for d in self.docs if self._matches(d, flt)]
+        if not matched:
+            return _WriteResult(matched_count=0, modified_count=0)
+
+        # --- Multi-Document Unique Constraint Pre-Validation ---
+        # Validate candidate docs (including intra-batch collisions) before mutating self.docs
+        if self.name in _CONSTRAINED_COLLECTIONS and payload:
+            matched_ids = {id(d) for d in matched}
+            batch_keys: dict[tuple[str, tuple[Any, ...]], int] = {}
+            for doc in matched:
+                cand = {**doc, **copy.deepcopy(payload)}
+                doc_id = id(doc)
+                for entry in self._constraint_entries(cand):
+                    # Conflict with an existing unmodified document outside the matched batch
+                    holder = self._unique_index.get(entry)
+                    if holder is not None and holder not in matched_ids:
+                        raise DuplicateKeyError(entry[0])
+                    # Intra-batch conflict between two matched documents claiming the same key
+                    prev_holder = batch_keys.get(entry)
+                    if prev_holder is not None and prev_holder != doc_id:
+                        raise DuplicateKeyError(entry[0])
+                    batch_keys[entry] = doc_id
+
+        # Commit validated updates in-place and rebuild unique index once
+        for doc in matched:
+            doc.update(copy.deepcopy(payload))
+        if self.name in _CONSTRAINED_COLLECTIONS and payload:
+            self._rebuild_unique_index()
+        return _WriteResult(matched_count=len(matched), modified_count=len(matched))
 
     async def delete_many(self, flt: dict[str, Any]) -> None:
         self.docs = [d for d in self.docs if not self._matches(d, flt)]
+        self._rebuild_unique_index()
 
     async def bulk_write(self, ops: list[Any], ordered: bool = False) -> None:
         _ = ordered
@@ -310,6 +444,15 @@ class _InMemoryPipeline:
     def hgetall(self, key: str) -> None:
         self._ops.append(("hgetall", (key,)))
 
+    def incr(self, key: str) -> None:
+        self._ops.append(("incr", (key,)))
+
+    def expire(self, key: str, seconds: int) -> None:
+        self._ops.append(("expire", (key, seconds)))
+
+    def ttl(self, key: str) -> None:
+        self._ops.append(("ttl", (key,)))
+
     async def execute(self) -> list[Any]:
         results: list[Any] = []
         for cmd, args in self._ops:
@@ -317,31 +460,77 @@ class _InMemoryPipeline:
                 results.append(await self._rds.get(*args))
             elif cmd == "hgetall":
                 results.append(await self._rds.hgetall(*args))
+            elif cmd == "incr":
+                results.append(await self._rds.incr(*args))
+            elif cmd == "expire":
+                results.append(await self._rds.expire(*args))
+            elif cmd == "ttl":
+                results.append(await self._rds.ttl(*args))
         return results
 
 
 class _InMemoryAsyncRedis:
-    """Async Redis double supporting strings, hashes, lists, Lua lock release, and scan_iter."""
+    """Async Redis double supporting strings, hashes, lists, TTLs, and scan_iter."""
 
     def __init__(self) -> None:
         self.kv: dict[str, str] = {}
         self.hashes: dict[str, dict[str, str]] = {}
         self.lists: dict[str, list[str]] = {}
+        self._expiries: dict[str, float] = {}
+
+    def _purge_if_expired(self, key: str) -> None:
+        exp = self._expiries.get(key)
+        if exp is not None and pytime.monotonic() >= exp:
+            self._expiries.pop(key, None)
+            self.kv.pop(key, None)
+            self.hashes.pop(key, None)
+            self.lists.pop(key, None)
 
     async def ping(self) -> bool:
         return True
 
     async def get(self, key: str) -> str | None:
+        await asyncio.sleep(0)
+        self._purge_if_expired(key)
         return self.kv.get(key)
 
     async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
-        _ = ex
+        await asyncio.sleep(0)
+        self._purge_if_expired(key)
         if nx and key in self.kv:
             return False
         self.kv[key] = str(value)
+        if ex is not None:
+            self._expiries[key] = pytime.monotonic() + float(ex)
+        else:
+            self._expiries.pop(key, None)
         return True
 
+    async def setex(self, key: str, time: int, value: str) -> bool:
+        self.kv[key] = str(value)
+        self._expiries[key] = pytime.monotonic() + float(time)
+        return True
+
+    async def exists(self, *keys: str) -> int:
+        await asyncio.sleep(0)
+        cnt = 0
+        for key in keys:
+            self._purge_if_expired(key)
+            if key in self.kv or key in self.hashes or key in self.lists:
+                cnt += 1
+        return cnt
+
+    async def ttl(self, key: str) -> int:
+        self._purge_if_expired(key)
+        if key not in self.kv and key not in self.hashes and key not in self.lists:
+            return -2
+        exp = self._expiries.get(key)
+        if exp is None:
+            return -1
+        return max(1, math.ceil(exp - pytime.monotonic()))
+
     async def incr(self, key: str) -> int:
+        self._purge_if_expired(key)
         val = int(self.kv.get(key, "0")) + 1
         self.kv[key] = str(val)
         return val
@@ -349,6 +538,7 @@ class _InMemoryAsyncRedis:
     async def delete(self, *keys: str) -> int:
         cnt = 0
         for k in keys:
+            self._expiries.pop(k, None)
             if k in self.kv:
                 del self.kv[k]
                 cnt += 1
@@ -358,20 +548,26 @@ class _InMemoryAsyncRedis:
         return cnt
 
     async def hget(self, key: str, field: str) -> str | None:
+        self._purge_if_expired(key)
         return self.hashes.get(key, {}).get(field)
 
     async def hgetall(self, key: str) -> dict[str, str]:
+        self._purge_if_expired(key)
         return dict(self.hashes.get(key, {}))
 
     async def hset(self, key: str, mapping: dict[str, str] | None = None) -> int:
+        self._purge_if_expired(key)
         bucket = self.hashes.setdefault(key, {})
         if mapping:
             bucket.update({str(k): str(v) for k, v in mapping.items()})
         return len(mapping or {})
 
     async def expire(self, key: str, seconds: int) -> bool:
-        _ = key, seconds
-        return True
+        self._purge_if_expired(key)
+        if key in self.kv or key in self.hashes or key in self.lists:
+            self._expiries[key] = pytime.monotonic() + float(seconds)
+            return True
+        return False
 
     async def lpush(self, key: str, *values: str) -> int:
         lst = self.lists.setdefault(key, [])
@@ -388,19 +584,32 @@ class _InMemoryAsyncRedis:
         lst = self.lists.get(key, [])
         return lst[start : (None if end == -1 else end + 1)]
 
-    async def eval(self, script: str, numkeys: int, *keys_and_args: str) -> int:
-        _ = script, numkeys
-        key, token = keys_and_args[0], keys_and_args[1]
+    async def eval(self, script: str, numkeys: int, *keys_and_args: str) -> Any:
+        # Dispatch atomic fixed-window rate limiter script vs compare-and-delete lock release
+        if "INCR" in script.upper():
+            key = str(keys_and_args[0])
+            window_seconds = int(keys_and_args[int(numkeys)])
+            current = await self.incr(key)
+            if current == 1:
+                await self.expire(key, window_seconds)
+            ttl_val = await self.ttl(key)
+            if ttl_val < 0:
+                await self.expire(key, window_seconds)
+                ttl_val = window_seconds
+            return [current, ttl_val]
+
+        key, token = str(keys_and_args[0]), str(keys_and_args[1])
         if self.kv.get(key) == token:
             del self.kv[key]
+            self._expiries.pop(key, None)
             return 1
         return 0
 
     async def scan_iter(self, match: str = "*", count: int = 100) -> AsyncIterator[str]:
         _ = count
-        prefix = match.rstrip("*")
         for k in list(self.kv.keys()):
-            if k.startswith(prefix):
+            self._purge_if_expired(k)
+            if k in self.kv and fnmatch.fnmatchcase(k, match):
                 yield k
 
     def pipeline(self, transaction: bool = False) -> _InMemoryPipeline:
@@ -411,9 +620,74 @@ class _InMemoryAsyncRedis:
         self.kv.clear()
         self.hashes.clear()
         self.lists.clear()
+        self._expiries.clear()
 
     async def aclose(self) -> None:
         return None
+
+
+# --- Canonical Phase 5 Demo Users & Webhook Credentials ---
+TEST_DEMO_USERS: tuple[dict[str, Any], ...] = (
+    {
+        "user_id": "usr_hq_mei",
+        "chain_id": "chn_kopi_kawan",
+        "email": "meiling@kopikawan.my",
+        "full_name": "Mei Ling Tan",
+        "display_initials": "ML",
+        "role": "hq_ops",
+        "outlet_ids": [],
+    },
+    {
+        "user_id": "usr_sup_ali",
+        "chain_id": "chn_kopi_kawan",
+        "email": "ali@kopikawan.my",
+        "full_name": "Ali Rahman",
+        "display_initials": "AR",
+        "role": "supervisor",
+        "outlet_ids": ["out_bangsar_01", "out_ss2_05"],
+    },
+    {
+        "user_id": "usr_ds_admin",
+        "chain_id": "chn_kopi_kawan",
+        "email": "farid@kopikawan.my",
+        "full_name": "Farid Hakim",
+        "display_initials": "FH",
+        "role": "ds_admin",
+        "outlet_ids": [],
+    },
+    {
+        "user_id": "usr_mmj_hq",
+        "chain_id": "chn_mamak_maju",
+        "email": "hq@mamakmaju.my",
+        "full_name": "Mamak HQ Ops",
+        "display_initials": "MH",
+        "role": "hq_ops",
+        "outlet_ids": [],
+    },
+    {
+        "user_id": "usr_mmj_sup",
+        "chain_id": "chn_mamak_maju",
+        "email": "sup@mamakmaju.my",
+        "full_name": "Mamak Supervisor",
+        "display_initials": "MS",
+        "role": "supervisor",
+        "outlet_ids": ["out_mamak_kl_01"],
+    },
+    {
+        "user_id": "usr_mmj_ds",
+        "chain_id": "chn_mamak_maju",
+        "email": "ds@mamakmaju.my",
+        "full_name": "Mamak DS Admin",
+        "display_initials": "MD",
+        "role": "ds_admin",
+        "outlet_ids": [],
+    },
+)
+
+TEST_WEBHOOK_CREDENTIALS: dict[str, tuple[str, str]] = {
+    "chn_kopi_kawan": ("whk_chn_kopi_kawan_dev", "dev-only-webhook-secret-chn-kopi-kawan"),
+    "chn_mamak_maju": ("whk_chn_mamak_maju_dev", "dev-only-webhook-secret-chn-mamak-maju"),
+}
 
 
 # --- Session-Scoped Synthetic + ML Seed Bundle ---
@@ -428,6 +702,8 @@ class SeedBundle:
     model_versions: list[dict[str, Any]]
     forecasts: list[dict[str, Any]]
     prep_tasks: list[dict[str, Any]]
+    users: list[dict[str, Any]]
+    webhook_credentials: list[dict[str, Any]]
     today_str: str
     mlflow_uri: str
 
@@ -718,6 +994,32 @@ def seed_bundle(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SeedBundle
                 }
             )
 
+    # Hash demo password once per session to avoid repeated Argon2id cost in test_env
+    base_settings = Settings(_env_file=None, APP_ENV="test")
+    demo_pw_hash = hash_password(base_settings.demo_user_password)
+    seeded_ts = now_utc()
+    users_docs = [
+        {
+            **u,
+            "outlet_ids": list(u["outlet_ids"]),
+            "password_hash": demo_pw_hash,
+            "is_active": True,
+            "created_at": seeded_ts,
+            "updated_at": seeded_ts,
+        }
+        for u in TEST_DEMO_USERS
+    ]
+    webhook_creds_docs = [
+        {
+            "chain_id": cid,
+            "key_id": key_id,
+            "secret_ciphertext": encrypt_webhook_secret(secret, base_settings.webhook_master_key),
+            "is_active": True,
+            "created_at": seeded_ts,
+        }
+        for cid, (key_id, secret) in TEST_WEBHOOK_CREDENTIALS.items()
+    ]
+
     try:
         yield SeedBundle(
             outlets=outlets,
@@ -727,6 +1029,8 @@ def seed_bundle(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SeedBundle
             model_versions=model_docs,
             forecasts=forecasts_docs,
             prep_tasks=prep_docs,
+            users=users_docs,
+            webhook_credentials=webhook_creds_docs,
             today_str=run_date_str,
             mlflow_uri=mlflow_uri,
         )
@@ -772,6 +1076,10 @@ async def test_env(seed_bundle: SeedBundle) -> AsyncIterator[dict[str, Any]]:
         await db["forecasts"].insert_many(copy.deepcopy(seed_bundle.forecasts))
     if seed_bundle.prep_tasks:
         await db["prep_tasks"].insert_many(copy.deepcopy(seed_bundle.prep_tasks))
+    if seed_bundle.users:
+        await db["users"].insert_many(copy.deepcopy(seed_bundle.users))
+    if seed_bundle.webhook_credentials:
+        await db["webhook_credentials"].insert_many(copy.deepcopy(seed_bundle.webhook_credentials))
     if seed_bundle.sales_docs:
         for start in range(0, len(seed_bundle.sales_docs), 2000):
             await db["sales"].insert_many(
@@ -822,13 +1130,102 @@ async def api_client(test_env: dict[str, Any]) -> AsyncIterator[AsyncClient]:
         yield client
 
 
-def chain_headers(
+# --- JWT & Webhook Auth Test Helpers ---
+def _resolve_default_user(chain_id: str, role: str) -> tuple[str, list[str]]:
+    """Look up canonical seeded user_id and outlet_ids for (chain_id, role)."""
+    for user in TEST_DEMO_USERS:
+        if user["chain_id"] == chain_id and user["role"] == role:
+            return str(user["user_id"]), list(user["outlet_ids"])
+    return f"usr_{chain_id}_{role}", []
+
+
+def jwt_headers(
+    settings: Settings | None = None,
+    *,
     chain_id: str = "chn_kopi_kawan",
     role: str = "hq_ops",
     user_id: str | None = None,
+    outlet_ids: list[str] | tuple[str, ...] | None = None,
+    family_id: str | None = None,
 ) -> dict[str, str]:
-    """Build standard caller context headers for authenticated /v1 requests."""
-    headers = {"X-Sisa-Chain-Id": chain_id, "X-Sisa-Role": role}
-    if user_id:
-        headers["X-Sisa-User-Id"] = user_id
-    return headers
+    """Mint a valid HS256 Bearer JWT Authorization header for test requests."""
+    resolved_settings = settings or Settings(_env_file=None, APP_ENV="test")
+    default_uid, default_outlets = _resolve_default_user(chain_id, role)
+    token, _, _ = create_access_token(
+        user_id=user_id or default_uid,
+        chain_id=chain_id,
+        role=role,
+        outlet_ids=list(outlet_ids) if outlet_ids is not None else default_outlets,
+        settings=resolved_settings,
+        family_id=family_id,
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def login_headers(
+    api_client: AsyncClient,
+    *,
+    email: str,
+    password: str = "dev-only-sisa-demo-password",
+) -> dict[str, str]:
+    """Authenticate via POST /v1/auth/login and return a Bearer JWT header."""
+    resp = await api_client.post(
+        "/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert resp.status_code == 200, f"Login failed for {email}: {resp.text}"
+    return {"Authorization": f"Bearer {resp.json()['accessToken']}"}
+
+
+def webhook_headers(
+    raw_body: bytes,
+    *,
+    chain_id: str = "chn_kopi_kawan",
+    key_id: str | None = None,
+    secret: str | None = None,
+    use_alias_header: bool = False,
+) -> dict[str, str]:
+    """Sign exact raw_body bytes with HMAC-SHA256 for POS webhook requests."""
+    default_key_id, default_secret = TEST_WEBHOOK_CREDENTIALS[chain_id]
+    effective_key_id = key_id if key_id is not None else default_key_id
+    effective_secret = secret if secret is not None else default_secret
+    sig_hex = hmac.new(
+        effective_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    key_header = "X-Sisa-Webhook-Key-Id" if use_alias_header else "X-Sisa-Key-Id"
+    return {
+        key_header: effective_key_id,
+        "X-Sisa-Signature": f"sha256={sig_hex}",
+        "Content-Type": "application/json",
+    }
+
+
+async def post_signed_webhook(
+    api_client: AsyncClient,
+    payload: dict[str, Any] | bytes,
+    *,
+    chain_id: str = "chn_kopi_kawan",
+    path: str = "/v1/ingest/pos-webhook",
+    key_id: str | None = None,
+    secret: str | None = None,
+    use_alias_header: bool = False,
+    extra_headers: dict[str, str] | None = None,
+) -> Response:
+    """Serialize payload to exact bytes, sign with HMAC-SHA256, and POST to webhook."""
+    raw_body = (
+        bytes(payload)
+        if isinstance(payload, (bytes, bytearray))
+        else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    )
+    headers = webhook_headers(
+        raw_body,
+        chain_id=chain_id,
+        key_id=key_id,
+        secret=secret,
+        use_alias_header=use_alias_header,
+    )
+    if extra_headers:
+        headers.update(extra_headers)
+    return await api_client.post(path, content=raw_body, headers=headers)
