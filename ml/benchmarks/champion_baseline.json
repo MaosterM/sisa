@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "model_version_id": "lgbm_q_v2.5.0",
+  "feature_schema_version": "sisa_features_v1.3",
+  "dataset": {
+    "chain_id": "chn_kopi_kawan",
+    "days": 90,
+    "seed": 42,
+    "end_date": "2026-11-26"
+  },
+  "backtest": {
+    "n_folds": 4,
+    "stride_days": 7,
+    "horizon_hours": 168,
+    "ets_model": "ANA",
+    "lgbm_max_train_days": 42,
+    "lgbm_n_estimators": 50
+  },
+  "champion_wape": 0.209365,
+  "champion_pinball_loss": 1.864627,
+  "champion_bias": -0.039688,
+  "champion_coverage_80": 0.757589,
+  "max_wape_regression_pp": 0.02
+}
