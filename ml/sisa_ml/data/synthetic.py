@@ -10,6 +10,12 @@ import numpy as np
 import polars as pl
 
 from sisa_features.calendar import MYT_TZ, UTC_TZ, is_payday_date, is_weekend_date
+from sisa_features.contracts import (
+    validate_items_input,
+    validate_outlets_input,
+    validate_sales_input,
+    validate_weather_input,
+)
 from sisa_features.holidays import lookup_holiday_features, lookup_school_holiday_features
 from sisa_features.ramadan import lookup_ramadan_day
 from sisa_ml.newsvendor import compute_newsvendor_metrics
@@ -893,6 +899,12 @@ def generate_synthetic_dataset(
 
     sales_df = pl.concat(sales_frames, how="vertical")
     waste_logs = _build_initial_waste_logs(end_date=end_date, items_by_id=items_by_id)
+
+    # Enforce Pandera input contracts at synthetic generator exit
+    validate_outlets_input(outlets_df)
+    validate_items_input(items_df)
+    validate_sales_input(sales_df)
+    validate_weather_input(weather_df)
 
     return SyntheticDataset(
         outlets=outlets,

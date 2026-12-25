@@ -9,6 +9,7 @@ import pandas as pd  # type: ignore[import-untyped]
 import polars as pl
 
 from sisa_features.calendar import add_calendar_features, normalize_cutoff_utc
+from sisa_features.contracts import validate_feature_frame_pandera, validate_lgbm_matrix
 from sisa_features.holidays import add_holiday_and_school_features
 from sisa_features.lags import (
     build_horizon_lags_and_rolling,
@@ -19,7 +20,7 @@ from sisa_features.lags import (
     utc_horizon_bounds,
 )
 from sisa_features.ramadan import add_ramadan_features
-from sisa_features.schema import CATEGORICAL_COLUMNS, FEATURE_COLUMNS, validate_feature_frame
+from sisa_features.schema import CATEGORICAL_COLUMNS, FEATURE_COLUMNS
 from sisa_features.weather import add_weather_features
 
 
@@ -108,8 +109,7 @@ def build_feature_frame(
         horizon_hours=horizon_hours,
     )
     result = _enrich_static_features(lag_frame, series_df=series_df, weather_df=weather_df)
-    validate_feature_frame(result)
-    return result
+    return validate_feature_frame_pandera(result, require_target=False)
 
 
 def build_training_frame(
@@ -169,8 +169,7 @@ def build_training_frame(
         )
 
     result = _enrich_static_features(with_targets, series_df=series_df, weather_df=weather_df)
-    validate_feature_frame(result)
-    return result
+    return validate_feature_frame_pandera(result, require_target=True)
 
 
 # --- LightGBM Pandas Matrix Adapter ---
@@ -191,4 +190,4 @@ def to_lgbm_matrix(
         resolved_categories[col] = levels
         x_df[col] = pd.Categorical(series_str, categories=levels)
 
-    return x_df, resolved_categories
+    return validate_lgbm_matrix(x_df), resolved_categories

@@ -6,6 +6,8 @@ import math
 
 import polars as pl
 
+from sisa_features.contracts import validate_weather_input
+
 
 # --- Weather Join & Neutral Fallback ---
 def add_weather_features(
@@ -27,8 +29,10 @@ def add_weather_features(
             pl.lit(0.0, dtype=pl.Float64).alias("precip_roll_3h_mm"),
         )
 
+    validated_weather = validate_weather_input(weather_df)
+
     clean_weather = (
-        weather_df.select(
+        validated_weather.select(
             pl.col("weather_grid_id").cast(pl.String),
             pl.col("ts").cast(pl.Datetime("us", "UTC")).dt.truncate("1h"),
             pl.col("temp_c").cast(pl.Float64),
@@ -41,10 +45,12 @@ def add_weather_features(
         )
         .sort(["weather_grid_id", "ts"])
         .with_columns(
-            pl.col("precip_mm")
-            .rolling_sum(window_size=3, min_samples=1)
-            .over("weather_grid_id")
-            .alias("precip_roll_3h_mm")
+            pl.max_horizontal(
+                pl.lit(0.0),
+                pl.col("precip_mm")
+                .rolling_sum(window_size=3, min_samples=1)
+                .over("weather_grid_id"),
+            ).alias("precip_roll_3h_mm")
         )
     )
 

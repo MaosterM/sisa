@@ -7,11 +7,20 @@ from datetime import datetime, timedelta
 import polars as pl
 
 from sisa_features.calendar import MYT_TZ, UTC_TZ
+from sisa_features.contracts import (
+    validate_items_input,
+    validate_items_normalized,
+    validate_outlets_input,
+    validate_outlets_normalized,
+    validate_sales_hourly,
+    validate_sales_input,
+)
 
 
 # --- Input Normalization Helpers ---
 def normalize_sales_hourly(sales_df: pl.DataFrame) -> pl.DataFrame:
     """Aggregate raw sales (including negative void events) into clamped hourly UTC buckets."""
+    df = validate_sales_input(sales_df)
     empty_schema = pl.Schema(
         [
             ("chain_id", pl.String()),
@@ -21,12 +30,8 @@ def normalize_sales_hourly(sales_df: pl.DataFrame) -> pl.DataFrame:
             ("units_sold", pl.Float64()),
         ]
     )
-    if sales_df.is_empty():
-        return pl.DataFrame(schema=empty_schema)
-
-    df = sales_df
-    if "meta" in df.columns and "chain_id" not in df.columns:
-        df = df.unnest("meta")
+    if df.is_empty():
+        return validate_sales_hourly(pl.DataFrame(schema=empty_schema))
 
     ts_col = df["ts"]
     if isinstance(ts_col.dtype, pl.Datetime) and ts_col.dtype.time_zone is None:
@@ -34,7 +39,7 @@ def normalize_sales_hourly(sales_df: pl.DataFrame) -> pl.DataFrame:
     else:
         ts_expr = pl.col("ts").cast(pl.Datetime("us", "UTC"))
 
-    return (
+    result = (
         df.select(
             pl.col("chain_id").cast(pl.String),
             pl.col("outlet_id").cast(pl.String),
@@ -45,11 +50,12 @@ def normalize_sales_hourly(sales_df: pl.DataFrame) -> pl.DataFrame:
         .group_by(["chain_id", "outlet_id", "item_id", "ts"])
         .agg(pl.max_horizontal(pl.lit(0.0), pl.col("units_sold").sum()).alias("units_sold"))
     )
+    return validate_sales_hourly(result)
 
 
 def normalize_outlets(outlets_df: pl.DataFrame) -> pl.DataFrame:
     """Flatten nested outlet operating_hours and location structs into flat Polars columns."""
-    df = outlets_df
+    df = validate_outlets_input(outlets_df)
     if "is_active" in df.columns:
         df = df.filter(pl.col("is_active") == True)  # noqa: E712
 
@@ -134,20 +140,21 @@ def normalize_outlets(outlets_df: pl.DataFrame) -> pl.DataFrame:
             ]
         )
 
-    return df.select(exprs)
+    return validate_outlets_normalized(df.select(exprs))
 
 
 def normalize_items(items_df: pl.DataFrame) -> pl.DataFrame:
     """Select active item metadata required for feature generation."""
-    df = items_df
+    df = validate_items_input(items_df)
     if "is_active" in df.columns:
         df = df.filter(pl.col("is_active") == True)  # noqa: E712
-    return df.select(
+    result = df.select(
         pl.col("chain_id").cast(pl.String),
         pl.col("item_id").cast(pl.String),
         pl.col("category").cast(pl.String),
         pl.col("station").cast(pl.String),
     )
+    return validate_items_normalized(result)
 
 
 # --- Leakage-Free Lag & Origin Rolling Computations ---

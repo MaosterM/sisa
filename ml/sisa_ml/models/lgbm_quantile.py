@@ -15,8 +15,10 @@ from sisa_features import (
     FEATURE_COLUMNS,
     FEATURE_SCHEMA_VERSION,
     to_lgbm_matrix,
+    validate_feature_frame_pandera,
 )
 from sisa_features.calendar import UTC_TZ
+from sisa_ml.contracts import validate_forecast_output
 
 QUANTILE_ALPHAS: tuple[float, float, float] = (0.10, 0.50, 0.90)
 
@@ -48,6 +50,7 @@ def train_lgbm_quantile(
     """Train 3 global LightGBM quantile regressors (0.10, 0.50, 0.90) on sisa_features."""
     if "y" not in train_df.columns:
         raise ValueError("train_df must contain target column 'y'")
+    train_df = validate_feature_frame_pandera(train_df, require_target=True)
 
     # Derive global category levels before filtering so closed-hour categories stay registered
     _, full_categories = to_lgbm_matrix(train_df)
@@ -101,7 +104,7 @@ def predict_lgbm_quantile(
 ) -> pl.DataFrame:
     """Generate non-negative monotonic P10 <= P50 <= P90 forecasts from trained bundle."""
     if feature_df.is_empty():
-        return pl.DataFrame(
+        empty_df = pl.DataFrame(
             schema=pl.Schema(
                 [
                     ("chain_id", pl.String()),
@@ -115,6 +118,9 @@ def predict_lgbm_quantile(
                 ]
             )
         )
+        return validate_forecast_output(empty_df)
+
+    feature_df = validate_feature_frame_pandera(feature_df, require_target=False)
 
     x_eval, _ = to_lgbm_matrix(feature_df, categories_map=bundle.category_levels)
     raw_p10 = np.asarray(bundle.models[0.10].predict(x_eval), dtype=np.float64)
@@ -130,7 +136,7 @@ def predict_lgbm_quantile(
     # Enforce non-negative and monotonic P10 <= P50 <= P90 quantile crossing fix
     sorted_q = np.sort(np.maximum(0.0, np.column_stack([raw_p10, raw_p50, raw_p90])), axis=1)
 
-    return feature_df.select(
+    result = feature_df.select(
         pl.col("chain_id").cast(pl.String),
         pl.col("outlet_id").cast(pl.String),
         pl.col("item_id").cast(pl.String),
@@ -141,3 +147,4 @@ def predict_lgbm_quantile(
         pl.Series("p90", sorted_q[:, 2], dtype=pl.Float64),
         pl.lit(model_name, dtype=pl.String).alias("model_name"),
     )
+    return validate_forecast_output(result)

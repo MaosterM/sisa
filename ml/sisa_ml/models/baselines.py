@@ -18,6 +18,7 @@ from sisa_features.lags import (
     normalize_sales_hourly,
     utc_horizon_bounds,
 )
+from sisa_ml.contracts import validate_forecast_output
 
 
 # --- Output Schema Helper ---
@@ -78,12 +79,13 @@ def _enforce_open_hour_and_monotonic(
     stacked = np.nan_to_num(stacked, nan=0.0, posinf=0.0, neginf=0.0)
     sorted_q = np.sort(np.maximum(0.0, stacked), axis=1)
 
-    return joined.with_columns(
+    result = joined.with_columns(
         pl.Series("p10", sorted_q[:, 0], dtype=pl.Float64),
         pl.Series("p50", sorted_q[:, 1], dtype=pl.Float64),
         pl.Series("p90", sorted_q[:, 2], dtype=pl.Float64),
         pl.lit(model_name, dtype=pl.String).alias("model_name"),
     ).select(["chain_id", "outlet_id", "item_id", "ts", "p10", "p50", "p90", "model_name"])
+    return validate_forecast_output(result)
 
 
 # --- Contiguous Zero-Filled History Builder ---
@@ -258,7 +260,7 @@ def forecast_seasonal_naive(
         )
     )
     if series_meta.is_empty():
-        return _empty_forecast_df()
+        return validate_forecast_output(_empty_forecast_df())
 
     target_end_utc = horizon_start_utc + timedelta(hours=horizon_hours)
     target_ts_list = pl.datetime_range(
@@ -411,7 +413,7 @@ def forecast_ets(
         )
     )
     if series_meta.is_empty():
-        return _empty_forecast_df()
+        return validate_forecast_output(_empty_forecast_df())
 
     counts = history_df.group_by("unique_id").len()
     count_map = {str(r["unique_id"]): int(r["len"]) for r in counts.iter_rows(named=True)}
@@ -431,7 +433,9 @@ def forecast_ets(
 
     ets_uids = [uid for uid, cnt in count_map.items() if cnt >= 48]
     if not ets_uids:
-        return sn_fallback.with_columns(pl.lit("ets", dtype=pl.String).alias("model_name"))
+        return validate_forecast_output(
+            sn_fallback.with_columns(pl.lit("ets", dtype=pl.String).alias("model_name"))
+        )
 
     ets_hist = history_df.filter(pl.col("unique_id").is_in(ets_uids))
     sf_input = ets_hist.select(

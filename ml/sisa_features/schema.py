@@ -103,8 +103,7 @@ META_COLUMNS: tuple[str, ...] = (
 
 # --- Schema Validation Helper ---
 def validate_feature_frame(frame: pl.DataFrame) -> None:
-    """Verify all required schema columns exist in the generated feature frame."""
-    required = set(FEATURE_COLUMNS) | {"ts", "business_date", "is_open_hour"}
-    missing = sorted(required - set(frame.columns))
-    if missing:
-        raise ValueError(f"Feature frame missing required columns: {missing}")
+    """Verify all required schema columns and Pandera contracts on the generated feature frame."""
+    from sisa_features.contracts import validate_feature_frame_pandera
+
+    validate_feature_frame_pandera(frame, require_target=("y" in frame.columns))

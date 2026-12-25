@@ -12,6 +12,7 @@ import polars as pl
 from sisa_features import build_training_frame
 from sisa_features.calendar import MYT_TZ, UTC_TZ
 from sisa_features.lags import compute_first_sale_day_start, normalize_sales_hourly
+from sisa_ml.contracts import validate_backtest_eval_frame
 from sisa_ml.models.baselines import forecast_ets, forecast_seasonal_naive
 from sisa_ml.models.lgbm_quantile import (
     LGBMQuantileBundle,
@@ -288,7 +289,7 @@ def _build_eval_ground_truth(
 ) -> pl.DataFrame:
     """Attach zero-filled ground-truth y onto horizon evaluation rows."""
     first_sale_df = compute_first_sale_day_start(sales_hourly)
-    return (
+    gt = (
         feature_df.select(
             [
                 "chain_id",
@@ -317,6 +318,7 @@ def _build_eval_ground_truth(
         )
         .drop("first_sale_day_start_utc")
     )
+    return validate_backtest_eval_frame(gt, require_models=False)
 
 
 def _compute_slice_metrics(
@@ -546,6 +548,7 @@ def run_rolling_backtest(
                 how="left",
             )
         )
+        combined = validate_backtest_eval_frame(combined, require_models=True)
         eval_frames.append(combined)
 
         y_arr = combined["y"].to_numpy()
@@ -604,7 +607,9 @@ def run_rolling_backtest(
             )
         )
 
-    all_eval = pl.concat(eval_frames, how="vertical")
+    all_eval = validate_backtest_eval_frame(
+        pl.concat(eval_frames, how="vertical"), require_models=True
+    )
     y_all = all_eval["y"].to_numpy()
     open_all = all_eval["is_open_hour"].to_numpy()
 

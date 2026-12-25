@@ -21,7 +21,15 @@ from pymongo import ASCENDING, DESCENDING, IndexModel, MongoClient, UpdateOne
 from pymongo.errors import CollectionInvalid
 from redis import Redis
 
-from sisa_features import FEATURE_SCHEMA_VERSION, build_feature_frame, build_training_frame
+from sisa_features import (
+    FEATURE_SCHEMA_VERSION,
+    build_feature_frame,
+    build_training_frame,
+    validate_items_input,
+    validate_outlets_input,
+    validate_sales_input,
+    validate_weather_input,
+)
 from sisa_features.calendar import MYT_TZ, UTC_TZ
 from sisa_features.lags import normalize_sales_hourly
 from sisa_ml.backtest.engine import BacktestReport, run_rolling_backtest
@@ -395,6 +403,12 @@ def run_training_and_backtest(
     lgbm_version_id: str = "lgbm_q_v2.5.0",
 ) -> TrainingAndBacktestResult:
     """Run rolling-origin backtest, log to MLflow, and evaluate champion promotion."""
+    sales_df = validate_sales_input(sales_df)
+    outlets_df = validate_outlets_input(outlets_df)
+    items_df = validate_items_input(items_df)
+    if weather_df is not None and not weather_df.is_empty():
+        weather_df = validate_weather_input(weather_df)
+
     cutoff_utc = (
         cutoff_ts.astimezone(UTC_TZ)
         if cutoff_ts.tzinfo
@@ -1175,7 +1189,7 @@ def run_bootstrap(
             pred_df = predict_lgbm_quantile(
                 train_res.lgbm_bundle,
                 horizon_features,
-                model_name=train_res.champion_model_id,
+                model_name=train_res.champion_algorithm,
             )
         else:
             pred_df = forecast_seasonal_naive(
