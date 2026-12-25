@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
 import numpy as np
@@ -19,6 +19,7 @@ from sisa_ml.models.lgbm_quantile import (
     predict_lgbm_quantile,
     train_lgbm_quantile,
 )
+from sisa_ml.observability import compute_feature_drift_psi
 
 
 # --- Result Dataclasses ---
@@ -119,6 +120,8 @@ class BacktestReport:
     models: dict[str, ModelBacktestSummary]
     promotion_decision: PromotionDecision
     final_lgbm_bundle: LGBMQuantileBundle | None = None
+    outlet_metrics: dict[str, ForecastMetrics] = field(default_factory=dict)
+    feature_drift_psi: dict[str, float] = field(default_factory=dict)
 
 
 # --- Core Metric & Drift Computations ---
@@ -456,6 +459,8 @@ def run_rolling_backtest(
     drift_points: list[DriftPoint] = []
     eval_frames: list[pl.DataFrame] = []
     ref_p50_active: np.ndarray | None = None
+    earliest_fold_features: pl.DataFrame | None = None
+    latest_fold_features: pl.DataFrame | None = None
 
     for fold_idx, origin_date in enumerate(fold_origin_dates, start=1):
         fold_cutoff_ts = datetime.combine(origin_date, time(0, 30), tzinfo=MYT_TZ).astimezone(
@@ -504,6 +509,9 @@ def run_rolling_backtest(
         )
         # Reuse leakage-free eval features precomputed at fold_cutoff_ts
         eval_features = full_train_pool.filter(pl.col("cutoff_ts") == fold_cutoff_ts).drop("y")
+        if earliest_fold_features is None:
+            earliest_fold_features = eval_features
+        latest_fold_features = eval_features
         lgbm_fc = predict_lgbm_quantile(lgbm_bundle, eval_features)
 
         eval_gt = _build_eval_ground_truth(sales_hourly, eval_features)
@@ -681,6 +689,24 @@ def run_rolling_backtest(
         "lgbm_quantile": ModelBacktestSummary("lgbm_quantile", lgbm_overall, lgbm_slices),
     }
 
+    # Compute per-outlet accuracy/bias and feature-level PSI (earliest fold vs latest fold)
+    outlet_metrics: dict[str, ForecastMetrics] = {}
+    for (outlet_id_raw,), outlet_df in all_eval.group_by(["outlet_id"], maintain_order=True):
+        outlet_id = str(outlet_id_raw)
+        outlet_metrics[outlet_id] = compute_forecast_metrics(
+            outlet_df["y"].to_numpy(),
+            outlet_df["lgbm_quantile_p10"].to_numpy(),
+            outlet_df["lgbm_quantile_p50"].to_numpy(),
+            outlet_df["lgbm_quantile_p90"].to_numpy(),
+            outlet_df["is_open_hour"].to_numpy(),
+        )
+
+    feature_drift_psi = (
+        compute_feature_drift_psi(earliest_fold_features, latest_fold_features)
+        if earliest_fold_features is not None and latest_fold_features is not None
+        else {}
+    )
+
     return BacktestReport(
         start_date=fold_origin_dates[0].isoformat(),
         end_date=end_date.isoformat(),
@@ -691,4 +717,6 @@ def run_rolling_backtest(
         models=models_summary,
         promotion_decision=promotion_decision,
         final_lgbm_bundle=final_bundle,
+        outlet_metrics=outlet_metrics,
+        feature_drift_psi=feature_drift_psi,
     )

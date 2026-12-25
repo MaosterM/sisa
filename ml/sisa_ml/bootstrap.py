@@ -42,6 +42,7 @@ from sisa_ml.models.lgbm_quantile import (
     train_lgbm_quantile,
 )
 from sisa_ml.newsvendor import compute_freshness_wave_prep_qty, compute_newsvendor_metrics
+from sisa_ml.observability import record_ml_observability_metrics, start_ml_span
 
 logger = logging.getLogger("sisa_ml.bootstrap")
 
@@ -409,174 +410,200 @@ def run_training_and_backtest(
     if weather_df is not None and not weather_df.is_empty():
         weather_df = validate_weather_input(weather_df)
 
-    cutoff_utc = (
-        cutoff_ts.astimezone(UTC_TZ)
-        if cutoff_ts.tzinfo
-        else cutoff_ts.replace(tzinfo=MYT_TZ).astimezone(UTC_TZ)
-    )
-    cutoff_myt = cutoff_utc.astimezone(MYT_TZ)
-    eval_end_date = (cutoff_myt - timedelta(days=1)).date()
-
-    # Scope backtest benchmark to primary chain when multi-tenant data is passed
-    if benchmark_chain_id is not None:
-        bt_sales = sales_df.filter(pl.col("chain_id") == benchmark_chain_id)
-        bt_outlets = outlets_df.filter(pl.col("chain_id") == benchmark_chain_id)
-        bt_items = items_df.filter(pl.col("chain_id") == benchmark_chain_id)
-    else:
-        bt_sales, bt_outlets, bt_items = sales_df, outlets_df, items_df
-
-    report = run_rolling_backtest(
-        sales_df=bt_sales,
-        outlets_df=bt_outlets,
-        items_df=bt_items,
-        end_date=eval_end_date,
-        weather_df=weather_df,
-        n_folds=n_folds,
-        seed=seed,
-        train_final_lgbm=(benchmark_chain_id is None),
-    )
-
-    # Fit final LightGBM bundle across all active chains using only trailing 180d history
-    final_bundle = report.final_lgbm_bundle
-    if final_bundle is None:
-        lookback_start = cutoff_utc - timedelta(days=180)
-        sales_hourly = normalize_sales_hourly(
-            sales_df.filter((pl.col("ts") >= lookback_start) & (pl.col("ts") < cutoff_utc))
+    with start_ml_span(
+        "sisa.ml.train_and_backtest",
+        {"sisa.chain_id": chain_scope, "sisa.n_folds": n_folds},
+    ) as span:
+        cutoff_utc = (
+            cutoff_ts.astimezone(UTC_TZ)
+            if cutoff_ts.tzinfo
+            else cutoff_ts.replace(tzinfo=MYT_TZ).astimezone(UTC_TZ)
         )
-        first_origin = eval_end_date - timedelta(days=126)
-        origins: list[datetime] = []
-        cur = first_origin
-        while cur <= eval_end_date:
-            origins.append(datetime.combine(cur, time(0, 30), tzinfo=MYT_TZ).astimezone(UTC_TZ))
-            cur += timedelta(days=7)
-        train_pool = build_training_frame(
-            sales_df=sales_hourly,
-            outlets_df=outlets_df,
-            items_df=items_df,
-            origin_cutoffs=origins,
-            horizon_hours=168,
-            weather_df=weather_df,
-        ).filter(pl.col("ts") < cutoff_utc)
-        if not train_pool.is_empty():
-            final_bundle = train_lgbm_quantile(train_df=train_pool, seed=seed, n_estimators=75)
+        cutoff_myt = cutoff_utc.astimezone(MYT_TZ)
+        eval_end_date = (cutoff_myt - timedelta(days=1)).date()
 
-    registry = SisaMLflowRegistry(
-        tracking_uri=mlflow_uri,
-        experiment_name=experiment_name,
-        allow_local_fallback=allow_local_mlflow_fallback,
-    )
-
-    version_map = {
-        "seasonal_naive": ("seasonal_naive_v1.0.0", "SeasonalNaive (168h)"),
-        "ets": ("ets_mstl_v1.4.0", "AutoETS (24h)"),
-        "lgbm_quantile": (lgbm_version_id, "LightGBM Quantile v2.5"),
-    }
-
-    mlflow_results: dict[str, MLflowLogResult] = {}
-    for algo, (ver_id, _) in version_map.items():
-        mlflow_results[algo] = registry.log_model_run(
-            algorithm=algo,
-            model_version_id=ver_id,
-            report=report,
-            chain_scope=chain_scope,
-            lgbm_bundle=final_bundle if algo == "lgbm_quantile" else None,
-        )
-
-    sn_metrics = report.models["seasonal_naive"].metrics
-    lgbm_metrics = report.models["lgbm_quantile"].metrics
-    # SeasonalNaive starts as initial champion; LightGBM is promoted only if it beats WAPE & gates
-    promoted_lgbm = bool(
-        (lgbm_metrics.wape < sn_metrics.wape) and report.promotion_decision.eligible
-    )
-    champion_algo = "lgbm_quantile" if promoted_lgbm else "seasonal_naive"
-    champion_model_id = version_map[champion_algo][0]
-
-    trained_at = datetime.now(UTC_TZ)
-    folds_payload = [
-        {
-            "fold": f.fold,
-            "fold_origin_date": f.fold_origin_date,
-            "seasonal_naive_wape": f.seasonal_naive_wape,
-            "ets_wape": f.ets_wape,
-            "lgbm_wape": f.lgbm_wape,
-            "seasonal_naive_pinball": f.seasonal_naive_pinball,
-            "ets_pinball": f.ets_pinball,
-            "lgbm_pinball": f.lgbm_pinball,
-            "bias": f.bias,
-            "coverage_80": f.coverage_80,
-        }
-        for f in report.folds
-    ]
-    drift_payload = [
-        {
-            "fold": d.fold,
-            "fold_origin_date": d.fold_origin_date,
-            "bias": d.bias,
-            "coverage_80": d.coverage_80,
-            "psi": d.psi,
-        }
-        for d in report.drift
-    ]
-
-    model_docs: list[dict[str, Any]] = []
-    for algo in ("seasonal_naive", "ets", "lgbm_quantile"):
-        ver_id, display_name = version_map[algo]
-        m = report.models[algo].metrics
-        ml_res = mlflow_results[algo]
-        if algo == champion_algo:
-            status = "champion"
-            promoted_at: datetime | None = trained_at
-            promoted_by: str | None = "sisa_bootstrap"
-        elif algo == "lgbm_quantile":
-            status = "challenger"
-            promoted_at = None
-            promoted_by = None
+        # Scope backtest benchmark to primary chain when multi-tenant data is passed
+        if benchmark_chain_id is not None:
+            bt_sales = sales_df.filter(pl.col("chain_id") == benchmark_chain_id)
+            bt_outlets = outlets_df.filter(pl.col("chain_id") == benchmark_chain_id)
+            bt_items = items_df.filter(pl.col("chain_id") == benchmark_chain_id)
         else:
-            status = "archived"
-            promoted_at = None
-            promoted_by = None
+            bt_sales, bt_outlets, bt_items = sales_df, outlets_df, items_df
 
-        model_docs.append(
-            {
-                "model_version_id": ver_id,
-                "chain_id": chain_scope,
-                "name": display_name,
-                "algorithm": algo,
-                "mlflow_run_id": ml_res.run_id,
-                "artifact_uri": ml_res.artifact_uri,
-                "feature_schema_version": FEATURE_SCHEMA_VERSION,
-                "trained_at": trained_at,
-                "backtest_window": {
-                    "start_date": report.start_date,
-                    "end_date": report.end_date,
-                    "folds": report.n_folds,
-                },
-                "wape": round(m.wape, 4),
-                "bias": round(m.bias, 4),
-                "pinball_loss": round(m.pinball_loss, 4),
-                "metrics_detail": {
-                    "pinball_p10": round(m.pinball_p10, 4),
-                    "pinball_p50": round(m.pinball_p50, 4),
-                    "pinball_p90": round(m.pinball_p90, 4),
-                    "coverage_80": round(m.coverage_80, 4),
-                },
-                "status": status,
-                "promoted_at": promoted_at,
-                "promoted_by": promoted_by,
-                "backtest_folds": folds_payload,
-                "drift_series": drift_payload,
-            }
+        report = run_rolling_backtest(
+            sales_df=bt_sales,
+            outlets_df=bt_outlets,
+            items_df=bt_items,
+            end_date=eval_end_date,
+            weather_df=weather_df,
+            n_folds=n_folds,
+            seed=seed,
+            train_final_lgbm=(benchmark_chain_id is None),
         )
 
-    return TrainingAndBacktestResult(
-        report=report,
-        mlflow_results=mlflow_results,
-        model_version_docs=model_docs,
-        champion_model_id=champion_model_id,
-        champion_algorithm=champion_algo,
-        promoted_lgbm=promoted_lgbm,
-        lgbm_bundle=final_bundle,
-    )
+        # Fit final LightGBM bundle across all active chains using only trailing 180d history
+        final_bundle = report.final_lgbm_bundle
+        if final_bundle is None:
+            lookback_start = cutoff_utc - timedelta(days=180)
+            sales_hourly = normalize_sales_hourly(
+                sales_df.filter((pl.col("ts") >= lookback_start) & (pl.col("ts") < cutoff_utc))
+            )
+            first_origin = eval_end_date - timedelta(days=126)
+            origins: list[datetime] = []
+            cur = first_origin
+            while cur <= eval_end_date:
+                origins.append(datetime.combine(cur, time(0, 30), tzinfo=MYT_TZ).astimezone(UTC_TZ))
+                cur += timedelta(days=7)
+            train_pool = build_training_frame(
+                sales_df=sales_hourly,
+                outlets_df=outlets_df,
+                items_df=items_df,
+                origin_cutoffs=origins,
+                horizon_hours=168,
+                weather_df=weather_df,
+            ).filter(pl.col("ts") < cutoff_utc)
+            if not train_pool.is_empty():
+                final_bundle = train_lgbm_quantile(train_df=train_pool, seed=seed, n_estimators=75)
+
+        registry = SisaMLflowRegistry(
+            tracking_uri=mlflow_uri,
+            experiment_name=experiment_name,
+            allow_local_fallback=allow_local_mlflow_fallback,
+        )
+
+        version_map = {
+            "seasonal_naive": ("seasonal_naive_v1.0.0", "SeasonalNaive (168h)"),
+            "ets": ("ets_mstl_v1.4.0", "AutoETS (24h)"),
+            "lgbm_quantile": (lgbm_version_id, "LightGBM Quantile v2.5"),
+        }
+
+        mlflow_results: dict[str, MLflowLogResult] = {}
+        for algo, (ver_id, _) in version_map.items():
+            mlflow_results[algo] = registry.log_model_run(
+                algorithm=algo,
+                model_version_id=ver_id,
+                report=report,
+                chain_scope=chain_scope,
+                lgbm_bundle=final_bundle if algo == "lgbm_quantile" else None,
+            )
+
+        sn_metrics = report.models["seasonal_naive"].metrics
+        lgbm_metrics = report.models["lgbm_quantile"].metrics
+        # SeasonalNaive starts as initial champion; LightGBM promotes only if WAPE & gates pass
+        promoted_lgbm = bool(
+            (lgbm_metrics.wape < sn_metrics.wape) and report.promotion_decision.eligible
+        )
+        champion_algo = "lgbm_quantile" if promoted_lgbm else "seasonal_naive"
+        champion_model_id = version_map[champion_algo][0]
+
+        span.set_attribute("sisa.champion_model_id", champion_model_id)
+        span.set_attribute("sisa.lgbm_wape", round(lgbm_metrics.wape, 4))
+
+        outlet_metrics_payload = {
+            oid: {"wape": round(m.wape, 4), "bias": round(m.bias, 4)}
+            for oid, m in report.outlet_metrics.items()
+        }
+        feature_drift_psi_payload = {
+            feat: round(float(psi_val), 6) for feat, psi_val in report.feature_drift_psi.items()
+        }
+
+        # Emit Prometheus gauges for outlet accuracy/bias and feature/model drift PSI
+        record_ml_observability_metrics(
+            chain_id=benchmark_chain_id or chain_scope,
+            model_version_id=champion_model_id,
+            outlet_metrics=report.outlet_metrics,
+            feature_drift_psi=report.feature_drift_psi,
+            drift_points=report.drift,
+        )
+
+        trained_at = datetime.now(UTC_TZ)
+        folds_payload = [
+            {
+                "fold": f.fold,
+                "fold_origin_date": f.fold_origin_date,
+                "seasonal_naive_wape": f.seasonal_naive_wape,
+                "ets_wape": f.ets_wape,
+                "lgbm_wape": f.lgbm_wape,
+                "seasonal_naive_pinball": f.seasonal_naive_pinball,
+                "ets_pinball": f.ets_pinball,
+                "lgbm_pinball": f.lgbm_pinball,
+                "bias": f.bias,
+                "coverage_80": f.coverage_80,
+            }
+            for f in report.folds
+        ]
+        drift_payload = [
+            {
+                "fold": d.fold,
+                "fold_origin_date": d.fold_origin_date,
+                "bias": d.bias,
+                "coverage_80": d.coverage_80,
+                "psi": d.psi,
+            }
+            for d in report.drift
+        ]
+
+        model_docs: list[dict[str, Any]] = []
+        for algo in ("seasonal_naive", "ets", "lgbm_quantile"):
+            ver_id, display_name = version_map[algo]
+            m = report.models[algo].metrics
+            ml_res = mlflow_results[algo]
+            if algo == champion_algo:
+                status = "champion"
+                promoted_at: datetime | None = trained_at
+                promoted_by: str | None = "sisa_bootstrap"
+            elif algo == "lgbm_quantile":
+                status = "challenger"
+                promoted_at = None
+                promoted_by = None
+            else:
+                status = "archived"
+                promoted_at = None
+                promoted_by = None
+
+            model_docs.append(
+                {
+                    "model_version_id": ver_id,
+                    "chain_id": chain_scope,
+                    "name": display_name,
+                    "algorithm": algo,
+                    "mlflow_run_id": ml_res.run_id,
+                    "artifact_uri": ml_res.artifact_uri,
+                    "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                    "trained_at": trained_at,
+                    "backtest_window": {
+                        "start_date": report.start_date,
+                        "end_date": report.end_date,
+                        "folds": report.n_folds,
+                    },
+                    "wape": round(m.wape, 4),
+                    "bias": round(m.bias, 4),
+                    "pinball_loss": round(m.pinball_loss, 4),
+                    "metrics_detail": {
+                        "pinball_p10": round(m.pinball_p10, 4),
+                        "pinball_p50": round(m.pinball_p50, 4),
+                        "pinball_p90": round(m.pinball_p90, 4),
+                        "coverage_80": round(m.coverage_80, 4),
+                    },
+                    "status": status,
+                    "promoted_at": promoted_at,
+                    "promoted_by": promoted_by,
+                    "backtest_folds": folds_payload,
+                    "drift_series": drift_payload,
+                    "outlet_metrics": outlet_metrics_payload,
+                    "feature_drift_psi": feature_drift_psi_payload,
+                }
+            )
+
+        return TrainingAndBacktestResult(
+            report=report,
+            mlflow_results=mlflow_results,
+            model_version_docs=model_docs,
+            champion_model_id=champion_model_id,
+            champion_algorithm=champion_algo,
+            promoted_lgbm=promoted_lgbm,
+            lgbm_bundle=final_bundle,
+        )
 
 
 # --- MongoDB Seed & Model Persistence Helpers ---
@@ -1524,6 +1551,14 @@ def run_bootstrap(
                     )
 
             # Step 7: Record nightly bootstrap job_run per chain
+            outlet_metrics_summary = {
+                oid: {"wape": round(m.wape, 4), "bias": round(m.bias, 4)}
+                for oid, m in train_res.report.outlet_metrics.items()
+            }
+            feature_drift_summary = {
+                feat: round(float(psi_val), 6)
+                for feat, psi_val in train_res.report.feature_drift_psi.items()
+            }
             db["job_runs"].update_one(
                 {"chain_id": cid, "business_date": run_date_str},
                 {
@@ -1540,6 +1575,8 @@ def run_bootstrap(
                             "forecasts_upserted": len(forecast_ops),
                             "prep_tasks_upserted": len(prep_task_ops),
                             "promoted_lgbm": train_res.promoted_lgbm,
+                            "outlet_metrics": outlet_metrics_summary,
+                            "feature_drift_psi": feature_drift_summary,
                         },
                     }
                 },
