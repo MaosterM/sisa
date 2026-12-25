@@ -23,8 +23,14 @@ from app.db.redis import (
     today_key,
 )
 from app.services.forecast_helpers import PREP_WAVE_HOURS, compute_newsvendor_decimal
+from sisa_features import (
+    validate_items_normalized,
+    validate_outlets_normalized,
+    validate_sales_input,
+)
 from sisa_features.pipeline import build_feature_frame
 from sisa_ml.bootstrap import run_training_and_backtest
+from sisa_ml.contracts import validate_forecast_output
 from sisa_ml.mlflow_registry import SisaMLflowRegistry
 from sisa_ml.models.baselines import forecast_ets, forecast_seasonal_naive
 from sisa_ml.models.lgbm_quantile import predict_lgbm_quantile
@@ -56,7 +62,7 @@ def _mongo_outlets_to_polars(outlet_docs: list[dict[str, Any]]) -> pl.DataFrame:
             }
         )
     if not rows:
-        return pl.DataFrame(
+        empty_outlets = pl.DataFrame(
             schema={
                 "chain_id": pl.String,
                 "outlet_id": pl.String,
@@ -74,7 +80,8 @@ def _mongo_outlets_to_polars(outlet_docs: list[dict[str, Any]]) -> pl.DataFrame:
                 "is_active": pl.Boolean,
             }
         )
-    return pl.DataFrame(rows)
+        return validate_outlets_normalized(empty_outlets)
+    return validate_outlets_normalized(pl.DataFrame(rows))
 
 
 def _mongo_items_to_polars(item_docs: list[dict[str, Any]]) -> pl.DataFrame:
@@ -91,7 +98,7 @@ def _mongo_items_to_polars(item_docs: list[dict[str, Any]]) -> pl.DataFrame:
             }
         )
     if not rows:
-        return pl.DataFrame(
+        empty_items = pl.DataFrame(
             schema={
                 "chain_id": pl.String,
                 "item_id": pl.String,
@@ -100,7 +107,8 @@ def _mongo_items_to_polars(item_docs: list[dict[str, Any]]) -> pl.DataFrame:
                 "is_active": pl.Boolean,
             }
         )
-    return pl.DataFrame(rows)
+        return validate_items_normalized(empty_items)
+    return validate_items_normalized(pl.DataFrame(rows))
 
 
 def _mongo_sales_to_polars(sales_docs: list[dict[str, Any]]) -> pl.DataFrame:
@@ -124,7 +132,7 @@ def _mongo_sales_to_polars(sales_docs: list[dict[str, Any]]) -> pl.DataFrame:
             }
         )
     if not rows:
-        return pl.DataFrame(
+        empty_sales = pl.DataFrame(
             schema={
                 "chain_id": pl.String,
                 "outlet_id": pl.String,
@@ -133,7 +141,10 @@ def _mongo_sales_to_polars(sales_docs: list[dict[str, Any]]) -> pl.DataFrame:
                 "units_sold": pl.Float64,
             }
         )
-    return pl.DataFrame(rows).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
+        return validate_sales_input(empty_sales)
+    return validate_sales_input(
+        pl.DataFrame(rows).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
+    )
 
 
 def _derive_drivers(row: dict[str, Any]) -> list[str]:
@@ -230,6 +241,21 @@ def _run_sync_inference(
         .then(pl.col("p90").fill_null(0.0))
         .otherwise(pl.lit(0.0))
         .alias("p90"),
+    )
+    validated_algo = (
+        algo if algo in ("seasonal_naive", "ets", "lgbm_quantile") else "seasonal_naive"
+    )
+    validate_forecast_output(
+        joined.select(
+            "chain_id",
+            "outlet_id",
+            "item_id",
+            "ts",
+            "p10",
+            "p50",
+            "p90",
+            pl.lit(validated_algo, dtype=pl.String).alias("model_name"),
+        )
     )
     return (joined, mvid)
 
