@@ -1,0 +1,63 @@
+# --- Sisa Blue-Green Deployment & Observability Verification Workflow ---
+name: Deploy Blue-Green
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: deploy-bluegreen-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # --- Validate Configs, Alert Rules, Nginx & Blue-Green Cutover ---
+  bluegreen-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate blue-green Compose configuration
+        run: docker compose -f docker-compose.yml -f docker-compose.bluegreen.yml --env-file .env.example config -q
+
+      - name: Validate Prometheus alert rules with promtool
+        run: >-
+          docker run --rm --entrypoint promtool
+          -v "$PWD/infra/observability:/etc/prometheus:ro"
+          prom/prometheus:v2.55.1 check rules /etc/prometheus/alerts/sisa-alerts.yml
+
+      - name: Validate deploy script syntax
+        run: |
+          bash -n infra/deploy/blue-green.sh
+          python3 -m py_compile infra/deploy/blue_green.py
+
+      - name: Boot blue-green stack and verify switch + rollback
+        run: |
+          set -euo pipefail
+          COMPOSE_CMD=(docker compose -f docker-compose.yml -f docker-compose.bluegreen.yml --env-file .env.example)
+
+          # --- Build & Boot Blue-Green Stack with Cleanup Trap ---
+          "${COMPOSE_CMD[@]}" build
+          "${COMPOSE_CMD[@]}" up -d
+          trap '"${COMPOSE_CMD[@]}" logs --tail=50; "${COMPOSE_CMD[@]}" down -v' EXIT
+
+          # --- Wait for api-router Readiness ---
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8080/healthz; then
+              ready=1
+              break
+            fi
+            sleep 3
+          done
+          [ "$ready" -eq 1 ] || { echo "Timed out waiting for http://127.0.0.1:8080/healthz"; exit 1; }
+
+          # --- Verify Nginx Configuration Inside Router Container ---
+          "${COMPOSE_CMD[@]}" exec -T api-router nginx -t
+
+          # --- Verify Blue -> Green -> Blue Rollback ---
+          bash infra/deploy/blue-green.sh status
+          bash infra/deploy/blue-green.sh verify
