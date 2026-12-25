@@ -1,0 +1,15 @@
+# --- Grafana Provisioned Dashboard Providers ---
+apiVersion: 1
+
+providers:
+  # --- Sisa Operational & ML Observability Dashboards ---
+  - name: Sisa Dashboards
+    orgId: 1
+    folder: Sisa # Logical folder in Grafana UI
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30 # Reload JSON changes automatically
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards # Container mount point for ./infra/observability/grafana/dashboards
+      foldersFromFilesStructure: false

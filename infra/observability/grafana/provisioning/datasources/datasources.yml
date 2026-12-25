@@ -1,0 +1,15 @@
+# --- Grafana Provisioned Datasources ---
+apiVersion: 1
+
+datasources:
+  # --- Primary Prometheus Datasource ---
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus # Fixed UID referenced by all provisioned dashboards and alerts
+    access: proxy
+    url: http://prometheus:9090 # Internal Docker Compose network endpoint
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s # Matches Prometheus global scrape_interval
