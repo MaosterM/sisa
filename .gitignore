@@ -61,3 +61,6 @@ pnpm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .eslintcache
+
+# Blue-Green Deployment State
+.sisa-last-bluegreen-color
