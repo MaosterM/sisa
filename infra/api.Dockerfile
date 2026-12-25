@@ -13,17 +13,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# --- Python Package Installation ---
+# --- Python Package Installation (/app/ml + /app/api) ---
 COPY ml /app/ml
 COPY api /app/api
 
+# Install FastAPI, ARQ, Pandera, OpenTelemetry, and Prometheus dependencies
 RUN pip install --no-cache-dir --upgrade pip \
   && pip install --no-cache-dir -e /app/ml -e /app/api
 
 WORKDIR /app/api
 
-# --- Network, Healthcheck & Runtime ---
-EXPOSE 8000
+# --- Network Ports, Healthcheck & Runtime ---
+# 8000: FastAPI HTTP + /metrics; 9101: ARQ worker Prometheus exporter
+EXPOSE 8000 9101
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=5 \
   CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]

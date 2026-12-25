@@ -13,9 +13,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# --- ML Package Installation ---
+# --- ML Package Installation (/app/ml) ---
 COPY ml /app/ml
 
+# Install sisa_features, sisa_ml, Pandera, OpenTelemetry, and Prometheus dependencies
 RUN pip install --no-cache-dir --upgrade pip \
   && pip install --no-cache-dir -e /app/ml
 
