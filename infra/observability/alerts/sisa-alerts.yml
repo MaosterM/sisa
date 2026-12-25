@@ -1,0 +1,68 @@
+# --- Sisa Prometheus Alert Rules ---
+groups:
+  - name: sisa-observability-alerts
+    rules:
+      # --- Nightly Forecast Pipeline Failure ---
+      - alert: NightlyForecastFailed
+        expr: increase(sisa_nightly_forecast_failures_total[15m]) > 0 # Any failure counter increment in 15m
+        for: 1m
+        labels:
+          severity: critical
+          service: sisa-worker
+        annotations:
+          summary: "Nightly forecast job failed for chain {{ $labels.chain_id }}"
+          description: "Nightly forecast pipeline recorded failures at stage {{ $labels.stage }} in the last 15 minutes."
+          runbook_url: "docs/runbooks/nightly-forecast-failed.md"
+          repo_runbook_path: "docs/runbooks/nightly-forecast-failed.md"
+
+      # --- Nightly Forecast 04:00 MYT SLA Breach ---
+      - alert: NightlyForecastSlaMissed
+        expr: (time() - max by (chain_id) (sisa_nightly_forecast_last_success_timestamp_seconds)) > 93600 # > 26h since last successful nightly run
+        for: 5m
+        labels:
+          severity: warning
+          service: sisa-worker
+        annotations:
+          summary: "Nightly forecast SLA missed for chain {{ $labels.chain_id }}"
+          description: "More than 26 hours have elapsed since the last successful nightly forecast run."
+          runbook_url: "docs/runbooks/nightly-forecast-failed.md"
+          repo_runbook_path: "docs/runbooks/nightly-forecast-failed.md"
+
+      # --- API NFR-2 p95 Latency Degradation (> 300ms) ---
+      - alert: HighApiP95Latency
+        expr: histogram_quantile(0.95, sum by (le, route) (rate(sisa_api_request_duration_seconds_bucket[5m]))) > 0.3 # NFR-2 300ms p95 budget
+        for: 5m
+        labels:
+          severity: warning
+          service: sisa-api
+        annotations:
+          summary: "High API p95 latency on route {{ $labels.route }}"
+          description: "API p95 latency exceeded 300ms (0.3s) for 5 minutes on {{ $labels.route }}."
+          runbook_url: "docs/runbooks/nightly-forecast-failed.md#api-latency-degradation"
+          repo_runbook_path: "docs/runbooks/nightly-forecast-failed.md"
+
+      # --- Outlet Signed Forecast Bias Out of Bounds (|Bias| > 3%) ---
+      - alert: ForecastBiasOutOfBounds
+        expr: abs(avg by (chain_id, outlet_id, model_version_id) (sisa_forecast_bias_by_outlet)) > 0.03 # Promotion gate +/-3% threshold
+        for: 10m
+        labels:
+          severity: warning
+          service: sisa-ml
+        annotations:
+          summary: "Forecast bias out of bounds for outlet {{ $labels.outlet_id }}"
+          description: "Absolute forecast bias exceeded 3% for chain {{ $labels.chain_id }}, outlet {{ $labels.outlet_id }} (model {{ $labels.model_version_id }})."
+          runbook_url: "docs/runbooks/nightly-forecast-failed.md#forecast-bias-or-drift-breach"
+          repo_runbook_path: "docs/runbooks/nightly-forecast-failed.md"
+
+      # --- Feature Drift PSI High (> 0.25) ---
+      - alert: FeatureDriftPsiHigh
+        expr: max by (chain_id, feature_name, model_version_id) (sisa_feature_drift_psi) > 0.25 # Standard significant population shift threshold
+        for: 10m
+        labels:
+          severity: warning
+          service: sisa-ml
+        annotations:
+          summary: "Feature drift PSI high for {{ $labels.feature_name }}"
+          description: "Feature {{ $labels.feature_name }} PSI exceeded 0.25 for chain {{ $labels.chain_id }} (model {{ $labels.model_version_id }})."
+          runbook_url: "docs/runbooks/nightly-forecast-failed.md#forecast-bias-or-drift-breach"
+          repo_runbook_path: "docs/runbooks/nightly-forecast-failed.md"

@@ -1,0 +1,283 @@
+# --- Grafana 11 Unified Alerting Provisioned Rules ---
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: sisa-unified-alerts
+    folder: Sisa Alerts
+    interval: 1m # Evaluation interval for Grafana-managed rules
+    rules:
+      # --- Nightly Forecast Failure ---
+      - uid: sisa-nightly-forecast-failed
+        title: NightlyForecastFailed
+        condition: C
+        for: 1m
+        noDataState: OK # Avoid false alarms before initial failure counter exists
+        execErrState: Error
+        annotations:
+          summary: Nightly forecast job failed
+          description: Nightly forecast pipeline recorded one or more failures in the last 15 minutes.
+          runbook_url: docs/runbooks/nightly-forecast-failed.md
+        labels:
+          severity: critical
+          service: sisa-worker
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: sum by (chain_id, stage) (increase(sisa_nightly_forecast_failures_total[15m]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0
+                    type: gt # Trigger whenever failures > 0
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - C
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+
+      # --- Nightly Forecast SLA Missed (> 26h) ---
+      - uid: sisa-nightly-forecast-sla
+        title: NightlyForecastSlaMissed
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: Nightly forecast SLA missed (> 26h since last success)
+          description: More than 26 hours (93600s) elapsed since the last successful nightly forecast run.
+          runbook_url: docs/runbooks/nightly-forecast-failed.md
+        labels:
+          severity: warning
+          service: sisa-worker
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: time() - max by (chain_id) (sisa_nightly_forecast_last_success_timestamp_seconds)
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 93600 # 26 hours in seconds
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - C
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+
+      # --- API NFR-2 p95 Latency Breach (> 300ms) ---
+      - uid: sisa-high-api-p95-latency
+        title: HighApiP95Latency
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: High API p95 latency (> 300ms)
+          description: FastAPI p95 request duration exceeded NFR-2 budget of 0.3 seconds.
+          runbook_url: docs/runbooks/nightly-forecast-failed.md#api-latency-degradation
+        labels:
+          severity: warning
+          service: sisa-api
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: histogram_quantile(0.95, sum by (le, route) (rate(sisa_api_request_duration_seconds_bucket[5m])))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.3 # 300ms NFR-2 threshold
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - C
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+
+      # --- Forecast Bias Out of Bounds (|Bias| > 3%) ---
+      - uid: sisa-forecast-bias-bounds
+        title: ForecastBiasOutOfBounds
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: Forecast bias out of +/-3% bounds
+          description: Absolute forecast bias by outlet exceeded 0.03 promotion gate bound.
+          runbook_url: docs/runbooks/nightly-forecast-failed.md#forecast-bias-or-drift-breach
+        labels:
+          severity: warning
+          service: sisa-ml
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: abs(avg by (chain_id, outlet_id, model_version_id) (sisa_forecast_bias_by_outlet))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.03 # +/-3% signed bias bound
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - C
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+
+      # --- Feature Drift PSI High (> 0.25) ---
+      - uid: sisa-feature-drift-psi-high
+        title: FeatureDriftPsiHigh
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: Feature drift PSI > 0.25
+          description: Population Stability Index exceeded 0.25 on one or more model features.
+          runbook_url: docs/runbooks/nightly-forecast-failed.md#forecast-bias-or-drift-breach
+        labels:
+          severity: warning
+          service: sisa-ml
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              expr: max by (chain_id, feature_name, model_version_id) (sisa_feature_drift_psi)
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.25 # Standard PSI shift alert threshold
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - C
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
