@@ -34,6 +34,7 @@ from sisa_ml.contracts import validate_forecast_output
 from sisa_ml.mlflow_registry import SisaMLflowRegistry
 from sisa_ml.models.baselines import forecast_ets, forecast_seasonal_naive
 from sisa_ml.models.lgbm_quantile import predict_lgbm_quantile
+from sisa_ml.observability import record_ml_observability_metrics, start_ml_span
 
 
 # --- MongoDB -> Polars Conversion Helpers ---
@@ -280,50 +281,55 @@ async def infer_and_persist_chain_forecasts(
     cutoff_utc = datetime.combine(ref_date, time(0, 0), tzinfo=MYT_TZ).astimezone(UTC_TZ)
     lookback_start = cutoff_utc - timedelta(days=45)
 
-    outlet_docs = (
-        await db["outlets"].find({"chain_id": chain_id, "is_active": True}).to_list(length=500)
-    )
-    item_docs = (
-        await db["items"].find({"chain_id": chain_id, "is_active": True}).to_list(length=1000)
-    )
-    if not outlet_docs or not item_docs:
-        return {"forecasts_upserted": 0, "prep_tasks_upserted": 0, "model_version_id": None}
-
-    sales_docs = (
-        await db["sales"]
-        .find(
-            {
-                "meta.chain_id": chain_id,
-                "ts": {"$gte": lookback_start, "$lt": cutoff_utc},
-            }
+    with start_ml_span(
+        "sisa.ml.infer_chain_forecasts",
+        {"sisa.chain_id": chain_id, "sisa.business_date": run_date_str},
+    ) as span:
+        outlet_docs = (
+            await db["outlets"].find({"chain_id": chain_id, "is_active": True}).to_list(length=500)
         )
-        .to_list(length=200_000)
-    )
-
-    if model_version_doc is None:
-        model_version_doc = await db["model_versions"].find_one(
-            {"chain_id": chain_id, "status": "champion"}
+        item_docs = (
+            await db["items"].find({"chain_id": chain_id, "is_active": True}).to_list(length=1000)
         )
+        if not outlet_docs or not item_docs:
+            return {"forecasts_upserted": 0, "prep_tasks_upserted": 0, "model_version_id": None}
+
+        sales_docs = (
+            await db["sales"]
+            .find(
+                {
+                    "meta.chain_id": chain_id,
+                    "ts": {"$gte": lookback_start, "$lt": cutoff_utc},
+                }
+            )
+            .to_list(length=200_000)
+        )
+
         if model_version_doc is None:
             model_version_doc = await db["model_versions"].find_one(
-                {"chain_id": "__global__", "status": "champion"}
+                {"chain_id": chain_id, "status": "champion"}
             )
+            if model_version_doc is None:
+                model_version_doc = await db["model_versions"].find_one(
+                    {"chain_id": "__global__", "status": "champion"}
+                )
 
-    outlets_df = _mongo_outlets_to_polars(outlet_docs)
-    items_df = _mongo_items_to_polars(item_docs)
-    sales_df = _mongo_sales_to_polars(sales_docs)
+        outlets_df = _mongo_outlets_to_polars(outlet_docs)
+        items_df = _mongo_items_to_polars(item_docs)
+        sales_df = _mongo_sales_to_polars(sales_docs)
 
-    joined_fc, mvid = await asyncio.to_thread(
-        _run_sync_inference,
-        sales_df,
-        outlets_df,
-        items_df,
-        cutoff_utc,
-        model_version_doc,
-        mlflow_uri,
-        experiment_name,
-        allow_local_mlflow_fallback,
-    )
+        joined_fc, mvid = await asyncio.to_thread(
+            _run_sync_inference,
+            sales_df,
+            outlets_df,
+            items_df,
+            cutoff_utc,
+            model_version_doc,
+            mlflow_uri,
+            experiment_name,
+            allow_local_mlflow_fallback,
+        )
+        span.set_attribute("sisa.model_version_id", mvid)
 
     outlets_by_id = {str(o["outlet_id"]): o for o in outlet_docs}
     items_by_id = {str(it["item_id"]): it for it in item_docs}
@@ -616,10 +622,24 @@ async def infer_and_persist_chain_forecasts(
                     ex=172800,
                 )
 
+    # Emit ML drift/accuracy gauges from the active model version metadata
+    outlet_metrics_doc = (model_version_doc or {}).get("outlet_metrics") or {}
+    feature_drift_doc = (model_version_doc or {}).get("feature_drift_psi") or {}
+    drift_series_doc = (model_version_doc or {}).get("drift_series") or []
+    record_ml_observability_metrics(
+        chain_id=chain_id,
+        model_version_id=mvid,
+        outlet_metrics=outlet_metrics_doc,
+        feature_drift_psi=feature_drift_doc,
+        drift_points=drift_series_doc,
+    )
+
     return {
         "forecasts_upserted": len(forecast_ops),
         "prep_tasks_upserted": len(prep_task_ops),
         "model_version_id": mvid,
+        "outlet_metrics": outlet_metrics_doc,
+        "feature_drift_psi": feature_drift_doc,
     }
 
 
@@ -633,69 +653,91 @@ async def run_chain_backtest_and_persist(
     allow_local_mlflow_fallback: bool = True,
 ) -> dict[str, Any]:
     """Train & evaluate SeasonalNaive, ETS, and LightGBM on chain sales via sisa_ml."""
-    outlet_docs = (
-        await db["outlets"].find({"chain_id": chain_id, "is_active": True}).to_list(length=500)
-    )
-    item_docs = (
-        await db["items"].find({"chain_id": chain_id, "is_active": True}).to_list(length=1000)
-    )
-    sales_docs = await db["sales"].find({"meta.chain_id": chain_id}).to_list(length=500_000)
-    if not outlet_docs or not item_docs or not sales_docs:
-        raise ValueError(f"Insufficient chain data for backtest ({chain_id})")
+    with start_ml_span(
+        "sisa.ml.run_chain_backtest",
+        {"sisa.chain_id": chain_id, "sisa.n_folds": n_folds},
+    ) as span:
+        outlet_docs = (
+            await db["outlets"].find({"chain_id": chain_id, "is_active": True}).to_list(length=500)
+        )
+        item_docs = (
+            await db["items"].find({"chain_id": chain_id, "is_active": True}).to_list(length=1000)
+        )
+        sales_docs = await db["sales"].find({"meta.chain_id": chain_id}).to_list(length=500_000)
+        if not outlet_docs or not item_docs or not sales_docs:
+            raise ValueError(f"Insufficient chain data for backtest ({chain_id})")
 
-    outlets_df = _mongo_outlets_to_polars(outlet_docs)
-    items_df = _mongo_items_to_polars(item_docs)
-    sales_df = _mongo_sales_to_polars(sales_docs)
+        outlets_df = _mongo_outlets_to_polars(outlet_docs)
+        items_df = _mongo_items_to_polars(item_docs)
+        sales_df = _mongo_sales_to_polars(sales_docs)
 
-    max_ts = sales_df["ts"].max()
-    if isinstance(max_ts, datetime):
-        max_myt = (
-            max_ts.replace(tzinfo=UTC_TZ) if max_ts.tzinfo is None else max_ts.astimezone(UTC_TZ)
-        ).astimezone(MYT_TZ)
-        cutoff_utc = (
-            max_myt.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-        ).astimezone(UTC_TZ)
-    else:
-        cutoff_utc = datetime.combine(today_myt_date(), time(0, 0), tzinfo=MYT_TZ).astimezone(
-            UTC_TZ
+        max_ts = sales_df["ts"].max()
+        if isinstance(max_ts, datetime):
+            max_myt = (
+                max_ts.replace(tzinfo=UTC_TZ)
+                if max_ts.tzinfo is None
+                else max_ts.astimezone(UTC_TZ)
+            ).astimezone(MYT_TZ)
+            cutoff_utc = (
+                max_myt.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+            ).astimezone(UTC_TZ)
+        else:
+            cutoff_utc = datetime.combine(today_myt_date(), time(0, 0), tzinfo=MYT_TZ).astimezone(
+                UTC_TZ
+            )
+
+        train_res = await asyncio.to_thread(
+            run_training_and_backtest,
+            sales_df,
+            outlets_df,
+            items_df,
+            cutoff_utc,
+            mlflow_uri,
+            None,
+            n_folds,
+            42,
+            chain_id,
+            chain_id,
+            experiment_name,
+            allow_local_mlflow_fallback,
         )
 
-    train_res = await asyncio.to_thread(
-        run_training_and_backtest,
-        sales_df,
-        outlets_df,
-        items_df,
-        cutoff_utc,
-        mlflow_uri,
-        None,
-        n_folds,
-        42,
-        chain_id,
-        chain_id,
-        experiment_name,
-        allow_local_mlflow_fallback,
-    )
-
-    existing_champ = await db["model_versions"].find_one(
-        {"chain_id": chain_id, "status": "champion"}
-    )
-    for doc in train_res.model_version_docs:
-        doc_copy = dict(doc)
-        if existing_champ is not None and doc_copy.get("status") == "champion":
-            doc_copy["status"] = "challenger"
-            doc_copy["promoted_at"] = None
-            doc_copy["promoted_by"] = None
-        await db["model_versions"].update_one(
-            {"chain_id": chain_id, "model_version_id": doc_copy["model_version_id"]},
-            {"$set": doc_copy},
-            upsert=True,
+        existing_champ = await db["model_versions"].find_one(
+            {"chain_id": chain_id, "status": "champion"}
         )
+        for doc in train_res.model_version_docs:
+            doc_copy = dict(doc)
+            if existing_champ is not None and doc_copy.get("status") == "champion":
+                doc_copy["status"] = "challenger"
+                doc_copy["promoted_at"] = None
+                doc_copy["promoted_by"] = None
+            await db["model_versions"].update_one(
+                {"chain_id": chain_id, "model_version_id": doc_copy["model_version_id"]},
+                {"$set": doc_copy},
+                upsert=True,
+            )
 
-    return {
-        "champion_model_id": (
+        champion_id = (
             str(existing_champ["model_version_id"])
             if existing_champ is not None
             else train_res.champion_model_id
-        ),
-        "models_count": len(train_res.model_version_docs),
-    }
+        )
+        span.set_attribute("sisa.champion_model_id", champion_id)
+        record_ml_observability_metrics(
+            chain_id=chain_id,
+            model_version_id=champion_id,
+            outlet_metrics=train_res.report.outlet_metrics,
+            feature_drift_psi=train_res.report.feature_drift_psi,
+            drift_points=train_res.report.drift,
+        )
+
+        outlet_metrics_summary = {
+            oid: {"wape": round(m.wape, 4), "bias": round(m.bias, 4)}
+            for oid, m in train_res.report.outlet_metrics.items()
+        }
+        return {
+            "champion_model_id": champion_id,
+            "models_count": len(train_res.model_version_docs),
+            "outlet_metrics": outlet_metrics_summary,
+            "feature_drift_psi": dict(train_res.report.feature_drift_psi),
+        }

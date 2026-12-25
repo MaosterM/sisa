@@ -99,6 +99,16 @@ class Settings(BaseSettings):
     )
     rate_limit_csv_per_min: int = Field(default=20, ge=1, alias="RATE_LIMIT_CSV_PER_MIN")
 
+    # Phase 7 observability & blue-green release configuration
+    otel_service_name: str = Field(default="sisa-api", alias="OTEL_SERVICE_NAME")
+    otel_exporter_otlp_endpoint: str | None = Field(
+        default=None,
+        alias="OTEL_EXPORTER_OTLP_ENDPOINT",
+    )
+    metrics_enabled: bool = Field(default=True, alias="SISA_METRICS_ENABLED")
+    worker_metrics_port: int = Field(default=9101, alias="WORKER_METRICS_PORT")
+    sisa_release_color: str = Field(default="standard", alias="SISA_RELEASE_COLOR")
+
     @property
     def is_production(self) -> bool:
         """Return True when APP_ENV resolves to production (case/whitespace-insensitive)."""

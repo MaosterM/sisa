@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel
 
 from app.config import get_settings
@@ -41,9 +41,10 @@ async def _ping_mlflow(tracking_uri: str, timeout_s: float = 0.5) -> str:
 
 # --- Health Route ---
 @router.get("/healthz", response_model=HealthResponse)
-async def healthz(request: Request) -> HealthResponse:
+async def healthz(request: Request, response: Response) -> HealthResponse:
     """Return service liveness and live Mongo/Redis/MLflow probe statuses."""
     settings = getattr(request.app.state, "settings", None) or get_settings()
+    response.headers["X-Sisa-Release-Color"] = settings.sisa_release_color
     db = getattr(request.app.state, "db", None)
     rds = getattr(request.app.state, "redis", None)
 
