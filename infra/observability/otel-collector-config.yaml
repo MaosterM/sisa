@@ -1,0 +1,43 @@
+# --- OpenTelemetry Collector Receivers ---
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317 # Standard gRPC OTLP ingest
+      http:
+        endpoint: 0.0.0.0:4318 # Standard HTTP OTLP ingest used by Python OTLP HTTP exporter
+
+# --- Processors ---
+processors:
+  batch:
+    timeout: 5s # Flush batches periodically to bound export latency
+    send_batch_size: 512
+
+# --- Exporters ---
+exporters:
+  debug:
+    verbosity: basic # Lightweight span/metric diagnostics in container logs
+  prometheus:
+    endpoint: 0.0.0.0:8889 # Expose OTLP-received metrics for Prometheus scraping
+    namespace: sisa_otel
+
+# --- Extensions ---
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133 # Liveness/readiness HTTP probe for Docker Compose
+
+# --- Service Pipelines & Self-Telemetry ---
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      address: 0.0.0.0:8888 # Collector internal metrics scraped by Prometheus
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus, debug]
